@@ -3,6 +3,7 @@
 #include "audio_player.h"
 #include "album_art.h"
 #include "photos.h"
+#include "video_player.h"
 #include "hangul_ime.h"
 #include "lang.h"
 #include "liby1.h"
@@ -33,6 +34,8 @@ enum screen_id {
     SCR_PLAYLISTS,
     SCR_PHOTOS,
     SCR_PHOTO_VIEW,
+    SCR_VIDEOS,
+    SCR_VIDEO_PLAY,
     SCR_FILTERED_SONGS,
     SCR_QUEUE,
     SCR_NOW_PLAYING,
@@ -85,6 +88,17 @@ static int      g_scroll_last_dir = 0;
 static bool     g_abc_active = false;
 static uint64_t g_abc_until_ms = 0;
 static char     g_abc_label[8] = "";
+
+#define ABC_SCROLL_MIN_VELOCITY_STEPS_S_X10 125
+
+static bool meui_scroll_velocity_is_fast(uint64_t elapsed_ms)
+{
+    if (elapsed_ms == 0)
+        return false;
+
+    uint64_t velocity_steps_s_x10 = 10000ULL / elapsed_ms;
+    return velocity_steps_s_x10 >= ABC_SCROLL_MIN_VELOCITY_STEPS_S_X10;
+}
 
 /* Safe Volume Warning Modal (> 60 dB) */
 static bool     g_vol_warn_open = false;
@@ -536,10 +550,25 @@ static void update_cpu_power_state(bool ui_burst, bool bt_stream)
     }
 }
 
-static void apply_base_low_power(void)
+static bool     g_vol_save_pending = false;
+static uint64_t g_vol_save_at_ms = 0;
+static bool     g_wp_art_deferred = false;
+
+static void schedule_volume_save(void)
+{
+    g_vol_save_pending = true;
+    g_vol_save_at_ms = now_ms() + 2500ULL;
+}
+
+static void invalidate_cpu_cache(void)
 {
     g_cur_cpu_mode = -1;
     g_cur_dual_core = -1;
+}
+
+static void apply_base_low_power(void)
+{
+    invalidate_cpu_cache();
     y1_fb_set_eco_mode(true);
     update_cpu_power_state(false, false);
 }
@@ -580,6 +609,8 @@ static void init_bluetooth_callbacks(void)
     static const struct y1_bt_callbacks cbs = {
         .on_audio_connect = bt_on_connect,
         .on_audio_disconnect = bt_on_disconnect,
+        .on_receiver_stream_state = player_receiver_set_active,
+        .on_receiver_pcm = player_receiver_write_pcm,
         .on_avrcp_passthrough = bt_on_avrcp,
     };
     y1_bt_init();
@@ -778,7 +809,7 @@ static void request_volume_delta(int delta)
         if (st.volume_pct <= SAFE_VOL_LIMIT - 10)
             g_safe_vol_acked = false;
         g_vol_hud_until_ms = now_ms() + 1500;
-        save_resume_state();
+        schedule_volume_save();
         return;
     }
 
@@ -803,7 +834,7 @@ static void request_volume_delta(int delta)
 
     player_adjust_volume(delta);
     g_vol_hud_until_ms = now_ms() + 1500;
-    save_resume_state();
+    schedule_volume_save();
 }
 
 static bool has_image_ext(const char *name)
@@ -1054,6 +1085,7 @@ static void load_library_with_ui(bool initial_boot)
         player_stop();
         album_art_shutdown();
     photos_shutdown();
+    videos_shutdown();
         album_art_init();
     }
     y1_ipod_native_invalidate();
@@ -1089,20 +1121,24 @@ static void enter_screen_off(void)
 
     fade_backlight(g_brightness, 0);
     y1_display_enter_early_suspend();
-    y1_input_set_touch_scanning(false);
 
     struct player_status st;
     player_get_status(&st);
-    if (st.playing) {
-        /* Keep audio playing smoothly when screen turns off! */
+    bool keep_awake = st.playing || player_is_rx_active();
+    if (keep_awake) {
+        /* Keep audio playing smoothly when screen turns off; clamp wired playback to 390MHz single-core */
         y1_power_set_idle_sleep(false);
         y1_audio_wake_lock(true);
-        y1_cpu_set_screen_off_clamp(false);
-        update_cpu_power_state(false, y1_bt_a2dp_is_streaming());
+        bool bt_stream = y1_bt_a2dp_is_streaming();
+        y1_cpu_set_screen_off_clamp(!bt_stream);
+        invalidate_cpu_cache();
+        if (bt_stream)
+            update_cpu_power_state(false, true);
     } else {
+        player_wait_audio_closed(200);
         y1_cpu_set_screen_off_clamp(true);
+        invalidate_cpu_cache();
         y1_power_set_idle_sleep(true);
-        update_cpu_power_state(false, false);
     }
 }
 
@@ -1115,9 +1151,14 @@ static void exit_screen_off(const struct player_status *st)
     g_last_activity_ms = now_ms();
     y1_power_set_idle_sleep(false);
     y1_cpu_set_screen_off_clamp(false);
+    invalidate_cpu_cache();
     update_cpu_power_state(true, y1_bt_a2dp_is_streaming());
     y1_display_exit_early_suspend();
     y1_input_set_touch_scanning(true);
+    if (g_wp_art_deferred && g_wp_album_art && st) {
+        g_wp_art_deferred = false;
+        sync_album_art_wallpaper(st, false);
+    }
     if (st) render_current_frame(st);
     fade_backlight(0, g_brightness);
 }
@@ -1220,9 +1261,9 @@ static void launch_system_settings(void)
         while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
     }
 
-    /* Re-open input and flush any residual key events */
-    y1_input_init();
+    /* Re-open input (reloads smooth clickwheel config & kernel state) and flush any residual key events */
     y1_input_set_touch_scanning(true);
+    y1_input_init();
     struct y1_input_event flush_ev;
     while (y1_input_poll(&flush_ev, 0) > 0) {}
 
@@ -1232,8 +1273,18 @@ static void launch_system_settings(void)
     g_last_activity_ms = now_ms();
 }
 
+static bool bt_rx_is_playing(void)
+{
+    uint8_t s = y1_bt_receiver_get_play_status();
+    return (s == 1 || s == 3 || s == 4);
+}
+
 static void trigger_play_pause(void)
 {
+    if (y1_bt_is_receiver_mode()) {
+        y1_bt_receiver_send_control(Y1_BT_RECEIVER_PLAY_PAUSE);
+        return;
+    }
     struct player_status st;
     player_get_status(&st);
     if (!st.has_track && g_db.track_count > 0) {
@@ -1266,11 +1317,15 @@ static const char *active_status_icon(const struct player_status *st)
         if (g_media_held_btn == Y1_BTN_RIGHT) return "fast-forward";
         if (g_media_held_btn == Y1_BTN_LEFT)  return "rewind";
     }
+    if (y1_bt_is_receiver_mode())
+        return bt_rx_is_playing() ? "play" : "pause";
     return (st && st->playing) ? "play" : "pause";
 }
 
 static void draw_header(const char *title, const char *icon_name, const struct player_status *st)
 {
+    bool rx_mode = y1_bt_is_receiver_mode();
+    bool rx_playing = rx_mode && bt_rx_is_playing();
     gfx_reset_clip();
     gfx_fill_round_rect(8, 6, UI_W - 16, 48, 24, COL_SURFACE);
 
@@ -1283,26 +1338,30 @@ static void draw_header(const char *title, const char *icon_name, const struct p
     rx -= 58 + 10;
     gfx_draw_battery_icon(rx, 14, g_cached_bat_pct, g_cached_bat_chg, 0);
 
-    if (g_cached_bt_conn) {
+    if (g_cached_bt_conn || rx_mode) {
         rx -= 38;
-        gfx_fill_round_rect(rx, 13, 34, 34, 17, COL_ACCENT);
-        gfx_draw_icon("bluetooth", rx + 7, 20, 20, COL_ACCENT_TEXT);
+        gfx_fill_round_rect(rx, 13, 34, 34, 17, g_cached_bt_conn ? COL_ACCENT : COL_SURFACE_HI);
+        gfx_draw_icon("bluetooth", rx + 7, 20, 20, g_cached_bt_conn ? COL_ACCENT_TEXT : COL_TEXT_DIM);
     }
 
-    if (st && st->has_track && g_screen != SCR_NOW_PLAYING) {
+    if (rx_mode && g_cached_bt_conn && g_screen != SCR_NOW_PLAYING) {
+        rx -= 38;
+        gfx_fill_round_rect(rx, 13, 34, 34, 17, rx_playing ? COL_SUCCESS : COL_WARN);
+        gfx_draw_icon(active_status_icon(st), rx + 7, 20, 20, COL_SWITCH_ICON);
+    } else if (!rx_mode && st && st->has_track && g_screen != SCR_NOW_PLAYING) {
         rx -= 38;
         gfx_fill_round_rect(rx, 13, 34, 34, 17, st->playing ? COL_SUCCESS : COL_WARN);
         gfx_draw_icon(active_status_icon(st), rx + 7, 20, 20, COL_SWITCH_ICON);
     }
 
-    if (st && st->repeat != REPEAT_OFF) {
+    if (!rx_mode && st && st->repeat != REPEAT_OFF) {
         rx -= 38;
         gfx_fill_round_rect(rx, 13, 34, 34, 17, COL_SURFACE_HI);
         gfx_draw_icon(st->repeat == REPEAT_ONE ? "repeat-1" : "repeat",
                       rx + 7, 20, 20, COL_TEXT);
     }
 
-    if (st && st->shuffle) {
+    if (!rx_mode && st && st->shuffle) {
         rx -= 38;
         gfx_fill_round_rect(rx, 13, 34, 34, 17, COL_SURFACE_HI);
         gfx_draw_icon("shuffle", rx + 7, 20, 20, COL_TEXT);
@@ -1310,13 +1369,14 @@ static void draw_header(const char *title, const char *icon_name, const struct p
 
     uint32_t pill_bg = COL_ACCENT;
     uint32_t pill_fg = COL_ACCENT_TEXT;
-    if (g_screen == SCR_NOW_PLAYING && st && st->has_track) {
+    if (g_screen == SCR_NOW_PLAYING && (rx_mode ? g_cached_bt_conn : (st && st->has_track))) {
         bool seeking = g_media_seek_fired &&
                        (g_media_held_btn == Y1_BTN_LEFT || g_media_held_btn == Y1_BTN_RIGHT);
+        bool is_play = rx_mode ? rx_playing : (st && st->playing);
         if (seeking) {
             pill_bg = COL_ACCENT;
             pill_fg = COL_ACCENT_TEXT;
-        } else if (st->playing) {
+        } else if (is_play) {
             pill_bg = COL_SUCCESS;
             pill_fg = COL_SWITCH_ICON;
         } else {
@@ -1524,6 +1584,7 @@ static int current_list_count(void)
 {
     if (g_screen == SCR_COVERFLOW) return g_db.album_count;
     if (g_screen == SCR_PHOTOS) return photos_count();
+    if (g_screen == SCR_VIDEOS) return videos_count();
     if (g_screen == SCR_SONGS) return g_db.track_count;
     if (g_screen == SCR_ARTISTS) return g_db.artist_count;
     if (g_screen == SCR_ALBUMS) return g_db.album_count;
@@ -1553,6 +1614,7 @@ static void render_list_screen(const struct player_status *st, int ox)
     if (g_screen == SCR_ARTISTS) { hdr = TR_ID(STR_ARTISTS); ico = "user"; }
     else if (g_screen == SCR_ALBUMS) { hdr = TR_ID(STR_ALBUMS); ico = "disc-3"; }
     else if (g_screen == SCR_PLAYLISTS) { hdr = TR_ID(STR_PLAYLISTS); ico = "list-music"; }
+    else if (g_screen == SCR_VIDEOS) { hdr = TR_ID(STR_VIDEOS); ico = "film"; }
     else if (g_screen == SCR_FILTERED_SONGS) { hdr = g_filter_title; ico = "music"; }
     else if (g_screen == SCR_QUEUE) { hdr = TR_ID(STR_QUEUE); ico = "list-ordered"; }
     else if (g_screen == SCR_SETTINGS) { hdr = TR_ID(STR_SETTINGS); ico = "settings"; }
@@ -1571,7 +1633,8 @@ static void render_list_screen(const struct player_status *st, int ox)
         gfx_fill_round_rect(24 + ox, 110, UI_W - 48, 120, 34, COL_SURFACE);
         const char *msg = (g_screen == SCR_BT_NEW && y1_bt_is_scanning())
                           ? TR_ID(STR_SCANNING_FOR_BLUETOOTH_DEVICES)
-                          : TR_ID(STR_NOTHING_HERE_YET);
+                          : (g_screen == SCR_VIDEOS ? TR_ID(STR_NO_VIDEOS_FOUND)
+                                                    : TR_ID(STR_NOTHING_HERE_YET));
         int mw = gfx_text_width(msg, 23.0f, UI_FONT_SEMIBOLD);
         gfx_draw_text((UI_W - mw) / 2 + ox, 154, msg, 23.0f, UI_FONT_SEMIBOLD, COL_TEXT_DIM);
         return;
@@ -1680,6 +1743,33 @@ static void render_list_screen(const struct player_status *st, int ox)
             snprintf(sub, sizeof(sub), TR_ID(STR_N_SONGS), pl->track_count);
             gfx_draw_text(x + 52, y + 39, sub, 19.0f, UI_FONT_REGULAR, COL_TEXT_DIM);
             gfx_draw_icon("chevron-right", x + w - 36, y + 22, 24, COL_TEXT);
+        } else if (g_screen == SCR_VIDEOS) {
+            const struct video_item *vi = videos_get(idx);
+            if (vi) {
+                gfx_draw_icon("film", x + 14, y + 20, 28, COL_TEXT);
+                gfx_draw_text_ellipsize(x + 52, y + 7, w - 98, vi->title, 24.5f, UI_FONT_SEMIBOLD, COL_TEXT);
+                char sub[128] = "";
+                if (vi->category == VID_CAT_TVSHOW && vi->tv_show[0]) {
+                    if (vi->season > 0 || vi->episode > 0)
+                        snprintf(sub, sizeof(sub), "%s  S%02dE%02d", vi->tv_show, vi->season, vi->episode);
+                    else
+                        snprintf(sub, sizeof(sub), "%s", vi->tv_show);
+                } else if (vi->category == VID_CAT_MOVIE) {
+                    snprintf(sub, sizeof(sub), "%s", TR_ID(STR_MOVIE));
+                } else if (vi->category == VID_CAT_MUSICVID) {
+                    snprintf(sub, sizeof(sub), "%s", TR_ID(STR_MUSIC_VIDEO));
+                } else {
+                    snprintf(sub, sizeof(sub), "%s", TR_ID(STR_VIDEOS));
+                }
+                if (vi->duration_ms > 0) {
+                    char dur[24];
+                    format_mmss(vi->duration_ms, dur, sizeof(dur));
+                    size_t sl = strlen(sub);
+                    snprintf(sub + sl, sizeof(sub) - sl, "  •  %s", dur);
+                }
+                gfx_draw_text_ellipsize(x + 52, y + 39, w - 98, sub, 19.0f, UI_FONT_REGULAR, COL_TEXT_DIM);
+                gfx_draw_icon("play", x + w - 36, y + 22, 24, COL_ACCENT);
+            }
         } else if (g_screen == SCR_BT_PAIRED || g_screen == SCR_BT_NEW || g_screen == SCR_BT_FORGET) {
             const struct y1_bt_device *dev = &g_bt_devs[idx];
             const char *name = dev->name[0] ? dev->name : TR_ID(STR_UNKNOWN_DEVICE);
@@ -1863,6 +1953,108 @@ static void render_list_screen(const struct player_status *st, int ox)
 static void render_now_playing(const struct player_status *st, int ox)
 {
     gfx_set_text_shadow(false);
+    if (y1_bt_is_receiver_mode()) {
+        uint8_t rx_status = 0;
+        uint32_t rx_pos = 0, rx_dur = 0;
+        y1_bt_get_receiver_play_info(&rx_status, &rx_pos, &rx_dur);
+        bool rx_conn = y1_bt_is_connected();
+        bool rx_playing = (rx_status == 1 || rx_status == 3 || rx_status == 4);
+
+        const char *hdr_title = TR_ID(STR_BT_RECEIVER);
+        const char *hdr_ico = "bluetooth";
+        if (rx_conn) {
+            if (g_media_seek_fired && (g_media_held_btn == Y1_BTN_LEFT || g_media_held_btn == Y1_BTN_RIGHT)) {
+                hdr_title = TR_ID(STR_SEEKING);
+                hdr_ico = (g_media_held_btn == Y1_BTN_RIGHT) ? "chevron-right" : "chevron-left";
+            } else if (rx_playing) {
+                hdr_title = TR_ID(STR_PLAYING);
+                hdr_ico = "play";
+            } else {
+                hdr_title = TR_ID(STR_PAUSED);
+                hdr_ico = "pause";
+            }
+        }
+        draw_header(hdr_title, hdr_ico, st);
+
+        if (!rx_conn) {
+            gfx_set_text_shadow(gfx_has_wallpaper() && g_bg_blur_anim < 0.5f);
+            gfx_fill_round_rect((UI_W - 84) / 2 + ox, 98, 84, 84, 26, COL_SURFACE_HI);
+            gfx_draw_icon("bluetooth", (UI_W - 44) / 2 + ox, 118, 44, COL_ACCENT);
+            const char *msg = TR_ID(STR_BT_RECEIVER_WAITING);
+            int mw = gfx_text_width(msg, 24.0f, UI_FONT_SEMIBOLD);
+            gfx_draw_text((UI_W - mw) / 2 + ox, 200, msg, 24.0f, UI_FONT_SEMIBOLD, COL_TEXT);
+            const char *hint = TR_ID(STR_BT_RECEIVER_HOLD_EXIT);
+            int hw = gfx_text_width(hint, 19.5f, UI_FONT_REGULAR);
+            gfx_draw_text((UI_W - hw) / 2 + ox, 238, hint, 19.5f, UI_FONT_REGULAR, COL_TEXT_MUTED);
+            gfx_set_text_shadow(false);
+            return;
+        }
+
+        char rx_title[128] = "", rx_artist[128] = "", rx_album[128] = "";
+        y1_bt_get_receiver_metadata(rx_title, sizeof(rx_title),
+                                    rx_artist, sizeof(rx_artist),
+                                    rx_album, sizeof(rx_album));
+        const char *dev_name = y1_bt_get_connected_name();
+        if (!rx_title[0])
+            snprintf(rx_title, sizeof(rx_title), "%s",
+                     (dev_name && dev_name[0]) ? dev_name : TR_ID(STR_BT_RECEIVER));
+
+        int ax = 26 + ox, ay = 94, asz = 168;
+        const struct art_bitmap *art = album_art_get_for_file(Y1_BT_RECEIVER_ART_PATH,
+                                                              y1_bt_receiver_art_generation());
+        if (art) {
+            gfx_blit_rgb565_squircle(ax, ay, asz, asz, 28, art->rgb565, art->w, art->h);
+        } else {
+            gfx_fill_round_rect(ax, ay, asz, asz, 32, COL_SURFACE_HI);
+            gfx_draw_icon("bluetooth", ax + (asz - 64) / 2, ay + (asz - 64) / 2, 64, COL_ACCENT);
+        }
+        int tx = ax + asz + 16;
+        int tw = (12 + ox + UI_W - 24) - 16 - tx;
+
+        gfx_set_text_shadow(gfx_has_wallpaper() && g_bg_blur_anim < 0.5f);
+        const char *src_lbl = (dev_name && dev_name[0]) ? dev_name : TR_ID(STR_BT_RECEIVER);
+        gfx_draw_text_ellipsize(tx, 112, tw, src_lbl, 21.5f, UI_FONT_SEMIBOLD, COL_TEXT_MUTED);
+        gfx_draw_text_ellipsize(tx, 144, tw, rx_title, 30.0f, UI_FONT_SEMIBOLD, COL_TEXT);
+        if (rx_artist[0])
+            gfx_draw_text_ellipsize(tx, 184, tw, rx_artist, 24.5f, UI_FONT_REGULAR, COL_TEXT_DIM);
+        if (rx_album[0])
+            gfx_draw_text_ellipsize(tx, 218, tw, rx_album, 21.5f, UI_FONT_REGULAR, COL_TEXT_MUTED);
+
+        int bx = 26 + ox, by = 294, bw = UI_W - 52, bh = 18;
+        if (now_ms() < g_vol_hud_until_ms) {
+            gfx_fill_round_rect(bx, by, bw, bh, 9, COL_SURFACE_HI);
+            int vw = (bw * st->volume_pct) / 100;
+            uint32_t vcol = (st->volume_pct > SAFE_VOL_LIMIT) ? COL_DANGER : COL_SUCCESS;
+            if (vw > 0) gfx_fill_round_rect(bx, by, vw < 18 ? 18 : vw, bh, 9, vcol);
+            char vstr[32];
+            snprintf(vstr, sizeof(vstr), "%s %d%%", TR_ID(STR_VOLUME), st->volume_pct);
+            gfx_draw_icon("volume-2", bx, by + 24, 24, vcol);
+            gfx_draw_text(bx + 30, by + 23, vstr, 22.5f, UI_FONT_SEMIBOLD, COL_TEXT);
+        } else if (rx_dur > 0) {
+            if (rx_pos > rx_dur) rx_pos = rx_dur;
+            gfx_fill_round_rect(bx, by, bw, bh, 9, COL_SURFACE_HI);
+            int fill_w = (int)(((uint64_t)rx_pos * (uint64_t)bw) / rx_dur);
+            if (fill_w > bw) fill_w = bw;
+            if (fill_w > 0) gfx_fill_round_rect(bx, by, fill_w < 18 ? 18 : fill_w, bh, 9, COL_ACCENT);
+
+            char t_cur[16], t_rem[16], rem_lbl[20];
+            format_mmss(rx_pos, t_cur, sizeof(t_cur));
+            uint32_t rem = (rx_dur > rx_pos) ? (rx_dur - rx_pos) : 0;
+            format_mmss(rem, t_rem, sizeof(t_rem));
+            snprintf(rem_lbl, sizeof(rem_lbl), "-%s", t_rem);
+
+            gfx_draw_text(bx, by + 24, t_cur, 22.5f, UI_FONT_SEMIBOLD, COL_TEXT);
+            int rw = gfx_text_width(rem_lbl, 22.5f, UI_FONT_SEMIBOLD);
+            gfx_draw_text(bx + bw - rw, by + 24, rem_lbl, 22.5f, UI_FONT_SEMIBOLD, COL_TEXT_DIM);
+        } else {
+            const char *hint = TR_ID(STR_BT_RECEIVER_HOLD_EXIT);
+            int hw = gfx_text_width(hint, 19.5f, UI_FONT_REGULAR);
+            gfx_draw_text((UI_W - hw) / 2 + ox, by + 18, hint, 19.5f, UI_FONT_REGULAR, COL_TEXT_MUTED);
+        }
+        gfx_set_text_shadow(false);
+        return;
+    }
+
     const char *hdr_title = TR_ID(STR_NOW_PLAYING);
     const char *hdr_ico = active_status_icon(st);
     if (st && st->has_track) {
@@ -2589,8 +2781,70 @@ static void render_photo_view(void)
     }
 }
 
+static uint64_t g_video_hud_until_ms = 0;
+static uint16_t g_video_fb[480 * 360];
+
+static void render_video_play(const struct player_status *st)
+{
+    gfx_reset_clip();
+    if (video_player_copy_frame(g_video_fb)) {
+        gfx_blit_rgb565_fit_zoom(g_video_fb, 480, 360, 1.0f);
+    } else {
+        gfx_clear(0xFF000000U);
+    }
+
+    struct video_playback_status vs;
+    video_player_get_status(&vs);
+    uint64_t tnow = now_ms();
+    bool show_vol = (tnow < g_vol_hud_until_ms);
+    bool show_hud = (!vs.playing || tnow < g_video_hud_until_ms || show_vol);
+    if (!show_hud)
+        return;
+
+    /* Top translucent title bar */
+    gfx_fill_round_rect(12, 10, UI_W - 24, 44, 18, 0xB8141418U);
+    gfx_draw_icon(vs.playing ? "play" : "pause", 24, 21, 22, vs.playing ? 0xFF69E484U : 0xFFF5B74EU);
+    char hdr[160];
+    if (vs.height > 0)
+        snprintf(hdr, sizeof(hdr), "%s  (%dp)", vs.title, vs.height);
+    else
+        snprintf(hdr, sizeof(hdr), "%s", vs.title);
+    gfx_draw_text_ellipsize(54, 19, UI_W - 80, hdr, 21.0f, UI_FONT_SEMIBOLD, 0xFFFFFFFFU);
+
+    /* Bottom translucent progress / volume bar */
+    gfx_fill_round_rect(12, UI_H - 64, UI_W - 24, 54, 18, 0xB8141418U);
+    int bx = 28, by = UI_H - 50, bw = UI_W - 56, bh = 12;
+    if (show_vol && st) {
+        gfx_fill_round_rect(bx, by, bw, bh, 6, 0xFF3A3A44U);
+        int vw = (bw * st->volume_pct) / 100;
+        uint32_t vcol = (st->volume_pct > SAFE_VOL_LIMIT) ? COL_DANGER : COL_SUCCESS;
+        if (vw > 0) gfx_fill_round_rect(bx, by, vw < 12 ? 12 : vw, bh, 6, vcol);
+        char vstr[32];
+        snprintf(vstr, sizeof(vstr), "%s %d%%", TR_ID(STR_VOLUME), st->volume_pct);
+        gfx_draw_text(bx, by + 18, vstr, 18.5f, UI_FONT_SEMIBOLD, 0xFFFFFFFFU);
+    } else {
+        gfx_fill_round_rect(bx, by, bw, bh, 6, 0xFF3A3A44U);
+        int fill_w = (vs.dur_ms > 0) ? (int)((vs.pos_ms * (int64_t)bw) / vs.dur_ms) : 0;
+        if (fill_w < 0) fill_w = 0;
+        if (fill_w > bw) fill_w = bw;
+        if (fill_w > 0) gfx_fill_round_rect(bx, by, fill_w < 12 ? 12 : fill_w, bh, 6, COL_ACCENT);
+        char t_cur[16], t_dur[16];
+        format_mmss((uint32_t)(vs.pos_ms > 0 ? vs.pos_ms : 0), t_cur, sizeof(t_cur));
+        format_mmss((uint32_t)(vs.dur_ms > 0 ? vs.dur_ms : 0), t_dur, sizeof(t_dur));
+        gfx_draw_text(bx, by + 18, t_cur, 18.5f, UI_FONT_SEMIBOLD, 0xFFFFFFFFU);
+        int dw = gfx_text_width(t_dur, 18.5f, UI_FONT_SEMIBOLD);
+        gfx_draw_text(bx + bw - dw, by + 18, t_dur, 18.5f, UI_FONT_SEMIBOLD, 0xFFD0D0D8U);
+    }
+}
+
 static void render_current_frame(const struct player_status *st)
 {
+    if (g_screen == SCR_VIDEO_PLAY && !g_usb_active) {
+        render_video_play(st);
+        render_toast();
+        gfx_present();
+        return;
+    }
     if (g_screen == SCR_PHOTO_VIEW && !g_usb_active) {
         render_photo_view();
         render_toast();
@@ -2722,7 +2976,15 @@ static void handle_short_select(const struct player_status *st)
     if (g_pl_pick_open) { execute_playlist_pick(); return; }
     if (g_ctx_open) { execute_context_action(st); return; }
 
+    if (g_screen == SCR_VIDEO_PLAY) {
+        video_player_toggle_pause();
+        g_video_hud_until_ms = now_ms() + 2500;
+        return;
+    }
+
     if (g_screen == SCR_NOW_PLAYING) {
+        if (y1_bt_is_receiver_mode())
+            return;
         if (st->has_track && st->track_idx >= 0) {
             g_ctx_track_idx = st->track_idx;
             g_ctx_sel = 0;
@@ -2773,12 +3035,25 @@ static void handle_short_select(const struct player_status *st)
             push_screen(SCR_PHOTOS);
         }
         else if (g_home_sel == 7) {
+            videos_scan();
+            push_screen(SCR_VIDEOS);
+        }
+        else if (g_home_sel == 8) {
             g_search_len = 0; g_search_buf[0] = '\0'; g_search_sel = 10;
             hime_reset(&g_search_ime);
             push_screen(SCR_SEARCH);
         }
-        else if (g_home_sel == 8) start_shuffle_all();
-        else if (g_home_sel == 9) push_screen(SCR_SETTINGS);
+        else if (g_home_sel == 9) {
+            if (y1_bt_is_receiver_mode()) y1_bt_set_receiver_mode(false);
+            start_shuffle_all();
+        }
+        else if (g_home_sel == 10) {
+            player_pause();
+            y1_bt_set_enabled(true);
+            y1_bt_set_receiver_mode(true);
+            push_screen(SCR_NOW_PLAYING);
+        }
+        else if (g_home_sel == 11) push_screen(SCR_SETTINGS);
         return;
     }
 
@@ -2790,17 +3065,33 @@ static void handle_short_select(const struct player_status *st)
         g_photo_zoom = 1.0f;
         g_photo_slideshow = false;
         push_screen(SCR_PHOTO_VIEW);
+    } else if (g_screen == SCR_VIDEOS) {
+        const struct video_item *vi = videos_get(g_list_sel);
+        if (vi) {
+            player_pause();
+            player_wait_audio_closed(200);
+            if (y1_bt_is_receiver_mode()) y1_bt_set_receiver_mode(false);
+            if (video_player_open(vi, st ? st->volume_pct : 70)) {
+                g_video_hud_until_ms = now_ms() + 2500;
+                push_screen(SCR_VIDEO_PLAY);
+            } else {
+                show_toast(TR_ID(STR_CANNOT_PLAY_VIDEO), 1800);
+            }
+        }
     } else if (g_screen == SCR_COVERFLOW || g_screen == SCR_ALBUMS) {
         open_album_tracks(g_db.albums[g_list_sel].name);
     } else if (g_screen == SCR_SONGS) {
+        if (y1_bt_is_receiver_mode()) y1_bt_set_receiver_mode(false);
         play_all_tracks(g_list_sel);
         save_resume_state();
         push_screen(SCR_NOW_PLAYING);
     } else if (g_screen == SCR_FILTERED_SONGS) {
+        if (y1_bt_is_receiver_mode()) y1_bt_set_receiver_mode(false);
         player_play_queue(g_filter_indices, g_filter_count, g_list_sel);
         save_resume_state();
         push_screen(SCR_NOW_PLAYING);
     } else if (g_screen == SCR_QUEUE) {
+        if (y1_bt_is_receiver_mode()) y1_bt_set_receiver_mode(false);
         player_jump_queue_pos(g_list_sel);
         save_resume_state();
         push_screen(SCR_NOW_PLAYING);
@@ -2940,6 +3231,34 @@ static void handle_short_select(const struct player_status *st)
 static void handle_non_select_button(uint32_t btn, int ev_value)
 {
     /* Photo Full View controls: clickwheel = zoom, Menu = back, Prev/Next = photo, Play = 1m slideshow */
+    if (g_screen == SCR_VIDEO_PLAY && !g_ctx_open && !g_pl_pick_open && !g_vol_warn_open) {
+        if (ev_value < 1) return;
+        if (btn == Y1_BTN_MENU) {
+            video_player_close();
+            pop_screen();
+        } else if (btn == Y1_BTN_PLAY) {
+            video_player_toggle_pause();
+            g_video_hud_until_ms = now_ms() + 2500;
+        } else if (btn == Y1_BTN_RIGHT) {
+            video_player_seek_delta_ms((int64_t)g_seek_sec * 1000LL);
+            g_video_hud_until_ms = now_ms() + 2500;
+        } else if (btn == Y1_BTN_LEFT) {
+            video_player_seek_delta_ms(-(int64_t)g_seek_sec * 1000LL);
+            g_video_hud_until_ms = now_ms() + 2500;
+        } else if (btn == Y1_BTN_SCROLL_FWD) {
+            request_volume_delta(g_vol_step);
+            struct player_status vst; player_get_status(&vst);
+            video_player_set_volume(vst.volume_pct);
+            g_video_hud_until_ms = now_ms() + 2500;
+        } else if (btn == Y1_BTN_SCROLL_BACK) {
+            request_volume_delta(-g_vol_step);
+            struct player_status vst; player_get_status(&vst);
+            video_player_set_volume(vst.volume_pct);
+            g_video_hud_until_ms = now_ms() + 2500;
+        }
+        return;
+    }
+
     if (g_screen == SCR_PHOTO_VIEW && !g_ctx_open && !g_pl_pick_open && !g_vol_warn_open) {
         if (ev_value < 1) return;
         int pcnt = photos_count();
@@ -3020,9 +3339,15 @@ static void handle_non_select_button(uint32_t btn, int ev_value)
             g_media_last_seek_ms = g_media_press_ms;
         } else if (ev_value == 0) {
             if (g_media_held_btn == btn && !g_media_seek_fired) {
-                if (btn == Y1_BTN_RIGHT) player_next();
-                else player_prev();
-                save_resume_state();
+                if (y1_bt_is_receiver_mode()) {
+                    y1_bt_receiver_send_control(btn == Y1_BTN_RIGHT
+                                                ? Y1_BT_RECEIVER_NEXT
+                                                : Y1_BT_RECEIVER_PREVIOUS);
+                } else {
+                    if (btn == Y1_BTN_RIGHT) player_next();
+                    else player_prev();
+                    save_resume_state();
+                }
             }
             g_media_held_btn = Y1_BTN_NONE;
             g_media_seek_fired = false;
@@ -3104,17 +3429,34 @@ static void handle_non_select_button(uint32_t btn, int ev_value)
     if (btn == Y1_BTN_SCROLL_FWD || btn == Y1_BTN_SCROLL_BACK) {
         int dir = (btn == Y1_BTN_SCROLL_FWD) ? 1 : -1;
         uint64_t tnow = now_ms();
-        if (dir == g_scroll_last_dir && (tnow - g_scroll_last_ms) <= 95)
+        bool smooth = y1_wheel_pads_is_enabled();
+        uint64_t fast_win_ms = 95;
+        uint64_t elapsed_ms = tnow - g_scroll_last_ms;
+        bool same_dir = dir == g_scroll_last_dir && g_scroll_last_ms != 0;
+        bool fast_by_velocity = smooth && same_dir &&
+                                meui_scroll_velocity_is_fast(elapsed_ms);
+        if (!smooth && same_dir && elapsed_ms <= fast_win_ms)
             g_scroll_fast_streak++;
-        else
+        else if (!smooth)
             g_scroll_fast_streak = 1;
+        else
+            g_scroll_fast_streak = 0;
         g_scroll_last_dir = dir;
         g_scroll_last_ms = tnow;
 
+        static int s_abc_div = 0;
+        if (!g_abc_active) s_abc_div = 0;
+        int abc_thresh = 16;
         if (screen_is_abc_sortable(g_screen) && total >= 20 &&
-            (g_abc_active || g_scroll_fast_streak >= 16)) {
+            (g_abc_active ||
+             (smooth ? fast_by_velocity : g_scroll_fast_streak >= abc_thresh))) {
+            bool was_active = g_abc_active;
             g_abc_active = true;
             g_abc_until_ms = tnow + 1100;
+            if (was_active && smooth) {
+                s_abc_div ^= 1;
+                if (s_abc_div) return;
+            }
             char cur_l[8] = "";
             int cur_b = meui_abc_bucket(list_item_sort_name(g_list_sel), cur_l, sizeof(cur_l));
             int next_idx = (g_list_sel + total + dir) % total;
@@ -3133,7 +3475,7 @@ static void handle_non_select_button(uint32_t btn, int ev_value)
                 meui_abc_bucket(list_item_sort_name(g_list_sel), g_abc_label, sizeof(g_abc_label));
         } else {
             int accel = 1;
-            if (total >= 12 && g_scroll_fast_streak >= 4) {
+            if (!smooth && total >= 12 && g_scroll_fast_streak >= 4) {
                 if (g_scroll_fast_streak >= 12) accel = (total >= 200) ? 8 : 5;
                 else if (g_scroll_fast_streak >= 8) accel = 3;
                 else accel = 2;
@@ -3164,8 +3506,16 @@ int main(void)
     gfx_init();
     album_art_init();
     photos_init();
+    videos_init();
     load_prefs();
     y1_backlight_set_percent(g_brightness);
+    {
+        struct y1_wheel_config wcfg;
+        y1_wheel_reload_config();
+        y1_wheel_get_config(&wcfg);
+        if (wcfg.smooth_enabled && y1_wheel_pads_available())
+            y1_wheel_pads_set_enabled(true);
+    }
 
     ipod_db_init(&g_db);
     load_library_with_ui(true);
@@ -3267,26 +3617,28 @@ int main(void)
                 dirty = true;
             }
 
-            /* Live status change detection (cached for zero sysfs I/O during rendering) */
-            int  bp = y1_battery_percent();
-            bool bc = y1_battery_is_charging();
-            bool btc = y1_bt_is_connected();
-            bool bte = y1_bt_is_enabled();
-            g_cached_bat_pct = bp;
-            g_cached_bat_chg = bc;
-            g_cached_bt_conn = btc;
-            if (bp != last_bat_pct || bc != last_bat_chg || btc != last_bt_conn || bte != last_bt_en) {
-                last_bat_pct = bp;
-                last_bat_chg = bc;
-                last_bt_conn = btc;
-                last_bt_en = bte;
-                dirty = true;
-            }
-            if (g_screen == SCR_BT_NEW || g_screen == SCR_BT_PAIRED || g_screen == SCR_BT_FORGET) {
-                refresh_bt_sublist();
-                if (g_bt_dev_count != last_bt_cnt) {
-                    last_bt_cnt = g_bt_dev_count;
+            /* Live status change detection (skip UI-only sysfs reads when screen is off) */
+            if (!g_screen_off) {
+                int  bp = y1_battery_percent();
+                bool bc = y1_battery_is_charging();
+                bool btc = y1_bt_is_connected();
+                bool bte = y1_bt_is_enabled();
+                g_cached_bat_pct = bp;
+                g_cached_bat_chg = bc;
+                g_cached_bt_conn = btc;
+                if (bp != last_bat_pct || bc != last_bat_chg || btc != last_bt_conn || bte != last_bt_en) {
+                    last_bat_pct = bp;
+                    last_bat_chg = bc;
+                    last_bt_conn = btc;
+                    last_bt_en = bte;
                     dirty = true;
+                }
+                if (g_screen == SCR_BT_NEW || g_screen == SCR_BT_PAIRED || g_screen == SCR_BT_FORGET) {
+                    refresh_bt_sublist();
+                    if (g_bt_dev_count != last_bt_cnt) {
+                        last_bt_cnt = g_bt_dev_count;
+                        dirty = true;
+                    }
                 }
             }
         }
@@ -3333,14 +3685,29 @@ int main(void)
             last_has_track = st.has_track;
             last_track_idx = st.track_idx;
             dirty = true;
-            if (g_wp_album_art)
-                sync_album_art_wallpaper(&st, true);
+            if (g_wp_album_art) {
+                if (g_screen_off)
+                    g_wp_art_deferred = true;
+                else
+                    sync_album_art_wallpaper(&st, true);
+            }
             if (g_screen_off) {
-                y1_power_set_idle_sleep(!st.playing);
-                y1_cpu_set_screen_off_clamp(!st.playing);
+                bool keep_awake = st.playing || player_is_rx_active();
+                if (!keep_awake)
+                    player_wait_audio_closed(200);
+                bool bt_stream = keep_awake && y1_bt_a2dp_is_streaming();
+                y1_cpu_set_screen_off_clamp(!bt_stream);
+                invalidate_cpu_cache();
+                if (bt_stream)
+                    update_cpu_power_state(false, true);
+                y1_power_set_idle_sleep(!keep_awake);
             }
         }
-        if (g_wp_album_art && g_last_wp_art_track == -2) {
+        if (g_vol_save_pending && tnow >= g_vol_save_at_ms) {
+            g_vol_save_pending = false;
+            save_resume_state();
+        }
+        if (g_wp_album_art && !g_screen_off && g_last_wp_art_track == -2) {
             sync_album_art_wallpaper(&st, false);
             dirty = true;
         }
@@ -3362,18 +3729,29 @@ int main(void)
                              item_pill_any_active() || sw_anim_any_active() || gfx_wallpaper_is_fading());
 
         bool ui_burst = (!g_screen_off && (anim_pending || (tnow - g_last_activity_ms) < 1200));
-        update_cpu_power_state(ui_burst, y1_bt_a2dp_is_streaming());
+        if (!g_screen_off || (y1_bt_a2dp_is_streaming() && (st.playing || player_is_rx_active())))
+            update_cpu_power_state(ui_burst, y1_bt_a2dp_is_streaming());
 
         static uint64_t last_render_dur_ms = 0;
         int wait_ms;
-        if (g_mfb_clicks > 0)
+        if (g_screen == SCR_VIDEO_PLAY && video_player_is_active()) {
+            struct video_playback_status vs;
+            video_player_get_status(&vs);
+            if (vs.playing && !vs.eof) {
+                g_last_activity_ms = tnow;
+                wait_ms = 16;
+                dirty = true;
+            } else {
+                wait_ms = 500;
+            }
+        } else if (g_mfb_clicks > 0)
             wait_ms = 40;
         else if (g_screen_off)
-            wait_ms = st.playing ? 1000 : 5000;
+            wait_ms = (st.playing || player_is_rx_active()) ? 1000 : 30000;
         else if (dirty || anim_pending)
             wait_ms = (last_render_dur_ms < 15) ? (16 - (int)last_render_dur_ms) : 1;
         else if (home_art_anim)
-            wait_ms = (last_render_dur_ms < 49) ? (50 - (int)last_render_dur_ms) : 1;
+            wait_ms = (last_render_dur_ms < 199) ? (200 - (int)last_render_dur_ms) : 1;
         else if (st.playing && g_screen == SCR_NOW_PLAYING)
             wait_ms = 500;
         else
@@ -3406,16 +3784,18 @@ int main(void)
                 }
 
                 if (g_screen_off) {
-                    if (ev.button == Y1_BTN_SELECT && ev.value == 1) {
+                    if (ev.button != Y1_BTN_NONE && ev.value == 1) {
                         player_get_status(&st);
                         exit_screen_off(&st);
-                        g_wake_swallow_select = true;
+                        if (ev.button == Y1_BTN_SELECT)
+                            g_wake_swallow_select = true;
                         dirty = false;
                     }
                     continue;
                 }
 
-                g_last_activity_ms = now_ms();
+                if (ev.button != Y1_BTN_NONE)
+                    g_last_activity_ms = now_ms();
 
                 if (g_wake_swallow_select && ev.button == Y1_BTN_SELECT) {
                     if (ev.value == 0) g_wake_swallow_select = false;
@@ -3450,11 +3830,50 @@ int main(void)
             } while (y1_input_poll(&ev, 0) > 0);
         }
 
+        /* Detect resume from kernel mem suspend: only wake display if an actual
+         * wake key arrives within 20ms; ignore PMIC/RTC/battery maintenance IRQs
+         * and immediately re-enter mem suspend so display-off standby stays low power. */
+        if (g_screen_off) {
+            static bool have_prev_delta = false;
+            static int64_t prev_delta_ns = 0;
+            bool mem_resumed = false;
+            struct timespec rt, mt;
+            if (clock_gettime(CLOCK_REALTIME, &rt) == 0 &&
+                clock_gettime(CLOCK_MONOTONIC, &mt) == 0) {
+                int64_t delta_ns =
+                    ((int64_t)rt.tv_sec - (int64_t)mt.tv_sec) * 1000000000LL +
+                    ((int64_t)rt.tv_nsec - (int64_t)mt.tv_nsec);
+                if (have_prev_delta && (delta_ns - prev_delta_ns) > 200000000LL) {
+                    mem_resumed = true;
+                    struct y1_input_event wev;
+                    if (y1_input_poll(&wev, 20) > 0 &&
+                        wev.button != Y1_BTN_NONE && wev.value == 1) {
+                        player_get_status(&st);
+                        exit_screen_off(&st);
+                        if (wev.button == Y1_BTN_SELECT)
+                            g_wake_swallow_select = true;
+                        dirty = false;
+                    }
+                }
+                prev_delta_ns = delta_ns;
+                have_prev_delta = true;
+            }
+            if (mem_resumed && g_screen_off && !st.playing && !player_is_rx_active()) {
+                player_wait_audio_closed(100);
+                y1_power_set_idle_sleep(true);
+            }
+        }
+
         /* Hold Play/Pause (>= 1000ms) -> Stop playback (refresh tnow AFTER poll to avoid uint64 underflow!) */
         tnow = now_ms();
         if (!g_screen_off && !g_usb_active && g_play_held && !g_play_hold_fired &&
             tnow >= g_play_press_ms && (tnow - g_play_press_ms >= 1000)) {
-            player_stop();
+            if (y1_bt_is_receiver_mode()) {
+                y1_bt_set_receiver_mode(false);
+                show_toast(TR_ID(STR_BT_RECEIVER_MODE_OFF), 1200);
+            } else {
+                player_stop();
+            }
             g_play_hold_fired = true;
             y1_vibrate(25);
             dirty = true;
@@ -3465,8 +3884,14 @@ int main(void)
             (g_media_held_btn == Y1_BTN_LEFT || g_media_held_btn == Y1_BTN_RIGHT) &&
             tnow >= g_media_press_ms && (tnow - g_media_press_ms >= 450)) {
             if (!g_media_seek_fired || (tnow >= g_media_last_seek_ms && tnow - g_media_last_seek_ms >= 300)) {
-                int delta_ms = (g_media_held_btn == Y1_BTN_RIGHT) ? 5000 : -5000;
-                player_seek_delta_ms(delta_ms);
+                if (y1_bt_is_receiver_mode()) {
+                    y1_bt_receiver_send_control(g_media_held_btn == Y1_BTN_RIGHT
+                                                ? Y1_BT_RECEIVER_SEEK_FORWARD
+                                                : Y1_BT_RECEIVER_SEEK_BACKWARD);
+                } else {
+                    int delta_ms = (g_media_held_btn == Y1_BTN_RIGHT) ? 5000 : -5000;
+                    player_seek_delta_ms(delta_ms);
+                }
                 g_media_seek_fired = true;
                 g_media_last_seek_ms = tnow;
                 dirty = true;
@@ -3580,7 +4005,40 @@ int main(void)
         }
 
         /* 5. Live clock & playback progress updates */
-        if (g_screen == SCR_NOW_PLAYING && st.playing) {
+        if (g_screen == SCR_NOW_PLAYING && y1_bt_is_receiver_mode()) {
+            static uint64_t last_rx_poll_ms = 0;
+            static char last_rx_title[128] = "";
+            static char last_rx_artist[128] = "";
+            static char last_rx_album[128] = "";
+            static uint8_t last_rx_status = 0xFF;
+            static uint32_t last_rx_sec = 0xFFFFFFFFu;
+            static uint32_t last_rx_dur = 0xFFFFFFFFu;
+            static uint32_t last_rx_art_gen = 0xFFFFFFFFu;
+            if (tnow - last_rx_poll_ms >= 250) {
+                last_rx_poll_ms = tnow;
+                char rt[128], ra[128], rb[128];
+                uint8_t rs = 0;
+                uint32_t rp = 0, rd = 0;
+                y1_bt_get_receiver_metadata(rt, sizeof(rt), ra, sizeof(ra), rb, sizeof(rb));
+                y1_bt_get_receiver_play_info(&rs, &rp, &rd);
+                uint32_t rsec = rp / 1000;
+                uint32_t rgen = y1_bt_receiver_art_generation();
+                if (strcmp(rt, last_rx_title) != 0 ||
+                    strcmp(ra, last_rx_artist) != 0 ||
+                    strcmp(rb, last_rx_album) != 0 ||
+                    rs != last_rx_status || rsec != last_rx_sec ||
+                    rd != last_rx_dur || rgen != last_rx_art_gen) {
+                    snprintf(last_rx_title, sizeof(last_rx_title), "%s", rt);
+                    snprintf(last_rx_artist, sizeof(last_rx_artist), "%s", ra);
+                    snprintf(last_rx_album, sizeof(last_rx_album), "%s", rb);
+                    last_rx_status = rs;
+                    last_rx_sec = rsec;
+                    last_rx_dur = rd;
+                    last_rx_art_gen = rgen;
+                    dirty = true;
+                }
+            }
+        } else if (g_screen == SCR_NOW_PLAYING && st.playing) {
             uint32_t cur_sec = st.pos_ms / 1000;
             if (cur_sec != last_sec) {
                 last_sec = cur_sec;
@@ -3618,6 +4076,7 @@ int main(void)
     if (g_usb_active) y1_usb_detach_mass_storage();
     album_art_shutdown();
     photos_shutdown();
+    videos_shutdown();
     player_shutdown();
     ipod_db_free(&g_db);
     free(g_filter_indices);

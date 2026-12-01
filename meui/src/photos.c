@@ -1,4 +1,5 @@
 #include "photos.h"
+#include "liby1.h"
 #include "stb_image.h"
 
 #include <stdio.h>
@@ -249,6 +250,18 @@ void photos_scan(void)
     g_photo_count = 0;
     scan_photo_dir("/mnt/sdcard/Photos", 0);
     scan_photo_dir("/mnt/sdcard/iPod_Control/Photos", 0);
+
+    /* Also include iTunes-synced Photo Database (.ithmb) photos */
+    int ipod_cnt = y1_ipod_photo_count();
+    for (int i = 0; i < ipod_cnt; i++) {
+        struct y1_ipod_photo_info pi;
+        if (y1_ipod_photo_get_info(i, &pi)) {
+            char vpath[64];
+            snprintf(vpath, sizeof(vpath), "ipodphoto:%d", i);
+            push_photo(vpath, pi.name, (uint64_t)pi.timestamp);
+        }
+    }
+
     if (g_photo_count > 1)
         qsort(g_photos, (size_t)g_photo_count, sizeof(struct photo_item), cmp_photo_asc);
 }
@@ -386,6 +399,33 @@ static uint8_t *load_image_rgb(const char *path, int *sw, int *sh)
     return img;
 }
 
+static uint16_t *rgb565_to_rgb565_thumb_cover(const uint16_t *src, int sw, int sh, int dw, int dh)
+{
+    uint16_t *out = malloc((size_t)dw * (size_t)dh * 2);
+    if (!out) return NULL;
+    float sx_r = (float)sw / (float)dw;
+    float sy_r = (float)sh / (float)dh;
+    float sc = (sx_r < sy_r) ? sx_r : sy_r;
+    float crop_w = (float)dw * sc;
+    float crop_h = (float)dh * sc;
+    float off_x = ((float)sw - crop_w) * 0.5f;
+    float off_y = ((float)sh - crop_h) * 0.5f;
+    for (int y = 0; y < dh; y++) {
+        int sy = (int)(off_y + ((float)y + 0.5f) * sc);
+        if (sy < 0) sy = 0;
+        if (sy >= sh) sy = sh - 1;
+        const uint16_t *srow = src + sy * sw;
+        uint16_t *drow = out + y * dw;
+        for (int x = 0; x < dw; x++) {
+            int sx = (int)(off_x + ((float)x + 0.5f) * sc);
+            if (sx < 0) sx = 0;
+            if (sx >= sw) sx = sw - 1;
+            drow[x] = srow[sx];
+        }
+    }
+    return out;
+}
+
 const struct photo_bitmap *photos_get_thumb(int idx)
 {
     static struct photo_bitmap ret;
@@ -407,20 +447,32 @@ const struct photo_bitmap *photos_get_thumb(int idx)
         }
     }
 
-    struct stat st;
-    uint32_t cur_mtime = (stat(g_photos[idx].path, &st) == 0) ? (uint32_t)st.st_mtime : 0;
-    uint16_t *bmp = try_load_disk_thumb(g_photos[idx].path, cur_mtime);
-    if (!bmp) {
+    uint16_t *bmp = NULL;
+    if (strncmp(g_photos[idx].path, "ipodphoto:", 10) == 0) {
+        int pidx = atoi(g_photos[idx].path + 10);
+        uint16_t *raw565 = NULL;
         int sw = 0, sh = 0;
-        uint8_t *img = load_image_rgb(g_photos[idx].path, &sw, &sh);
-        if (!img || sw <= 0 || sh <= 0) {
-            if (img) stbi_image_free(img);
-            return NULL;
+        if (y1_ipod_photo_load_rgb565(pidx, &raw565, &sw, &sh) && raw565) {
+            bmp = rgb565_to_rgb565_thumb_cover(raw565, sw, sh, THUMB_W, THUMB_H);
+            free(raw565);
         }
-        bmp = rgb888_to_rgb565_thumb_cover(img, sw, sh, THUMB_W, THUMB_H);
-        stbi_image_free(img);
         if (!bmp) return NULL;
-        save_disk_thumb(g_photos[idx].path, cur_mtime, bmp);
+    } else {
+        struct stat st;
+        uint32_t cur_mtime = (stat(g_photos[idx].path, &st) == 0) ? (uint32_t)st.st_mtime : 0;
+        bmp = try_load_disk_thumb(g_photos[idx].path, cur_mtime);
+        if (!bmp) {
+            int sw = 0, sh = 0;
+            uint8_t *img = load_image_rgb(g_photos[idx].path, &sw, &sh);
+            if (!img || sw <= 0 || sh <= 0) {
+                if (img) stbi_image_free(img);
+                return NULL;
+            }
+            bmp = rgb888_to_rgb565_thumb_cover(img, sw, sh, THUMB_W, THUMB_H);
+            stbi_image_free(img);
+            if (!bmp) return NULL;
+            save_disk_thumb(g_photos[idx].path, cur_mtime, bmp);
+        }
     }
 
     free(g_thumbs[lru].rgb565);
@@ -447,6 +499,19 @@ const struct photo_bitmap *photos_get_full(int idx)
     g_full_bmp.w = 0;
     g_full_bmp.h = 0;
     g_full_idx = -1;
+
+    if (strncmp(g_photos[idx].path, "ipodphoto:", 10) == 0) {
+        int pidx = atoi(g_photos[idx].path + 10);
+        uint16_t *raw565 = NULL;
+        int sw = 0, sh = 0;
+        if (!y1_ipod_photo_load_rgb565(pidx, &raw565, &sw, &sh) || !raw565)
+            return NULL;
+        g_full_bmp.rgb565 = raw565;
+        g_full_bmp.w = sw;
+        g_full_bmp.h = sh;
+        g_full_idx = idx;
+        return &g_full_bmp;
+    }
 
     int sw = 0, sh = 0;
     uint8_t *img = load_image_rgb(g_photos[idx].path, &sw, &sh);

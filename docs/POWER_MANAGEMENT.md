@@ -29,6 +29,8 @@ stateDiagram-v2
   - Unlocks `"rockbox_active"` and `"y1play"` in `/sys/power/wake_unlock` and writes `"mem\n"` to `/sys/power/state`, allowing the kernel to enter `mem` suspend (RAM retention, userspace frozen) when audio DMA is idle.
 - **Resume (`y1_power_set_idle_sleep(false)` + `y1_display_exit_early_suspend()`):**
   - Re-acquires `"rockbox_active"` in `/sys/power/wake_lock` and writes `"on\n"` to `/sys/power/state`.
+- **Startup State Reset (`y1_fb_init()`):**
+  - Acquires `"rockbox_active"` and writes `"on\n"` to `/sys/power/state` before `MTKFB_POWERON` so `CG_MMSYS1` display clocks always gate off cleanly on the next `early_suspend` / SPM Deep Idle transition, even if a prior app left `/sys/power/state` in `"mem"`.
 
 ### 1.2 Audio Playback Wakelock & SPM Deep-Idle
 
@@ -47,10 +49,10 @@ stateDiagram-v2
 
 | Mode | Constant | Behavior |
 | :--- | :--- | :--- |
-| Dynamic | `Y1_CPU_MODE_DYNAMIC` (`0`) | `ondemand` governor (598 MHz – 1001 MHz) |
-| Powersave | `Y1_CPU_MODE_POWERSAVE` (`1`) | Fixed 598 MHz |
+| Dynamic | `Y1_CPU_MODE_DYNAMIC` (`0`) | `ondemand` governor (390 MHz – 1001 MHz) |
+| Powersave | `Y1_CPU_MODE_POWERSAVE` (`1`) | Fixed 390 MHz (`userspace` governor, lowest 1.05 V OPP, no governor timer wakeups) |
 | Balanced | `Y1_CPU_MODE_BALANCED` (`2`) | Fixed 1001 MHz |
-| Performance | `Y1_CPU_MODE_PERFORMANCE` (`3`) | Fixed 1196 MHz |
+| Performance | `Y1_CPU_MODE_PERFORMANCE` (`3`) | Fixed 1209 MHz |
 | Turbo | `Y1_CPU_MODE_TURBO` (`4`) | Fixed 1300 MHz |
 
 - `y1_cpu_set_dual_core(bool dual_core)` enables or offlines CPU1 via `/sys/devices/system/cpu/cpu1/online`.

@@ -775,6 +775,24 @@ if [[ "$BUILD_VIDEO_LIB" -eq 1 ]]; then
         -R .comment \
         -R .note.gnu.build-id \
         "$VIDEO_SO_OUT"
+
+    # Build standalone Bionic MT6572 HW VDEC helper (y1_vdec_hw -> /dev/Vcodec)
+    if [[ -f "$SCRIPT_DIR/video/y1_vdec_hw.c" && -f "$SCRIPT_DIR/video/mtk_bionic/lib/libc.so" ]]; then
+        echo "[4/6] Building Bionic MT6572 HW VDEC helper (y1_vdec_hw)..."
+        mkdir -p "$SCRIPT_DIR/video/mtk_bionic/bin"
+        "${CROSS_COMPILE}gcc" -O2 -marm -march=armv7-a -mfloat-abi=softfp -mfpu=vfpv3 \
+            -fPIE -pie -nostdinc -nostdlib -fno-builtin \
+            -Wl,--hash-style=sysv -Wl,-z,max-page-size=4096 \
+            -Wl,-dynamic-linker,/mnt/sdcard/.system/mtk_bionic/bin/linker \
+            -Wl,-rpath,/mnt/sdcard/.system/mtk_bionic/lib \
+            -Wl,--entry=_start \
+            "$SCRIPT_DIR/video/y1_vdec_hw.c" \
+            "$SCRIPT_DIR/video/mtk_bionic/lib/libc.so" \
+            "$SCRIPT_DIR/video/mtk_bionic/lib/libdl.so" \
+            -o "$SCRIPT_DIR/video/mtk_bionic/bin/y1_vdec_hw"
+        chmod +x "$SCRIPT_DIR/video/mtk_bionic/bin/y1_vdec_hw"
+        "$STRIP" --strip-unneeded "$SCRIPT_DIR/video/mtk_bionic/bin/y1_vdec_hw"
+    fi
 else
     echo "[4/6] Skipping liby1video.so build (BUILD_VIDEO_LIB=0)."
 fi
@@ -825,6 +843,13 @@ if [[ "$PACKAGE_SDCARD" -eq 1 ]]; then
     # Stage liby1video.so into /.system/lib/
     if [[ -f "$VIDEO_SO_OUT" ]]; then
         cp "$VIDEO_SO_OUT" "$SD_STAGE/.system/lib/liby1video.so"
+    fi
+
+    # Stage minimal Android Bionic + MT6572 HW VDEC runtime into /.system/mtk_bionic/
+    if [[ -d "$SCRIPT_DIR/video/mtk_bionic" ]]; then
+        mkdir -p "$SD_STAGE/.system/mtk_bionic"
+        cp -a "$SCRIPT_DIR/video/mtk_bionic/." "$SD_STAGE/.system/mtk_bionic/"
+        chmod +x "$SD_STAGE/.system/mtk_bionic/bin/"* 2>/dev/null || true
     fi
 
     # Bundle optional ARMHF FFmpeg / codec shared libraries into /.system/lib/
@@ -989,6 +1014,15 @@ if [[ "$BUILD_BOOTIMG" -eq 1 ]]; then
             -c "$SCRIPT_DIR/kernel_mods/ipod_vpd.c" \
             -o "$ROOTFS_DIR/lib/modules/ipod_vpd.ko"
     fi
+    for kmod in nugget_wheel_fw nugget_wheel_pads; do
+        if [[ -f "$SCRIPT_DIR/kernel_mods/${kmod}.c" ]]; then
+            mkdir -p "$ROOTFS_DIR/lib/modules"
+            "${CC[@]}" -O2 -Wall -Wextra -marm -march=armv7-a -mfloat-abi=soft \
+                -fno-stack-protector -fno-pic -mlong-calls -ffreestanding -nostdlib \
+                -c "$SCRIPT_DIR/kernel_mods/${kmod}.c" \
+                -o "$ROOTFS_DIR/lib/modules/${kmod}.ko"
+        fi
+    done
 
     python3 "$SCRIPT_DIR/tools/build_initramfs.py" \
         "$ROOTFS_DIR" \

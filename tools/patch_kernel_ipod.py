@@ -27,39 +27,63 @@ import zlib
 
 KERNEL_BASE = 0xc0008000
 
-ADDR_GET_MAX_LUN = 0xc02eb3b4
+# Verified MT6572 3.1.2 stock kernel (Linux 3.4.5 #1 Sat Jun 6 2026) addresses
+ADDR_GET_MAX_LUN = 0xc02eb294
 ORIG_GET_MAX_LUN = 0x02433001  # subeq r3, r3, #1
 NEW_GET_MAX_LUN  = 0x03a03000  # moveq r3, #0
 
-ADDR_INQ_CLAMP   = 0xc02fab1c
+ADDR_INQ_CLAMP   = 0xc02fa9fc
 ORIG_INQ_CLAMP   = 0xe5d4c05c  # ldrb ip, [r4, #0x5c]
 
-ADDR_INQ_MASK    = 0xc02fab30
+ADDR_INQ_MASK    = 0xc02faa10
 ORIG_INQ_MASK    = 0xe3a03010  # mov r3, #0x10
 NEW_INQ_MASK     = 0xe3a0301e  # mov r3, #0x1e (allow cmnd[1..4]: EVPD, Page, 16-bit AllocLen)
 
-ADDR_INQ_EVPD    = 0xc02fab54
+ADDR_INQ_EVPD    = 0xc02faa34
 ORIG_INQ_EVPD    = 0xe5dc3018  # ldrb r3, [ip, #0x18]
 
-ADDR_CAVE_HOOK   = 0xc05a3a70
-ADDR_CAVE_CLAMP  = 0xc05a3a74
-ADDR_CAVE_EVPD   = 0xc05a3a90
-ADDR_INQ_RESUME  = 0xc02fab58
-ADDR_SCSI_DONE   = 0xc02f9cc0
+ADDR_CAVE_HOOK   = 0xc05a1300
+ADDR_CAVE_CLAMP  = 0xc05a1304
+ADDR_CAVE_EVPD   = 0xc05a1320
+ADDR_INQ_RESUME  = 0xc02faa38
+ADDR_SCSI_DONE   = 0xc02f9ba0
 
 # composite.c (bNumConfigurations = 2 + Config 2 Mass Storage + HID when ipod_vpd is loaded)
-ADDR_DT_DEV_NUMCFG    = 0xc02f595c
+ADDR_DT_DEV_NUMCFG    = 0xc02f583c
 ORIG_DT_DEV_NUMCFG    = 0xe5c60022  # strb r0, [r6, #0x22]
-ADDR_DT_DEV_RESUME    = 0xc02f5960
+ADDR_DT_DEV_RESUME    = 0xc02f5840
 
-ADDR_DT_CFG_NOTFOUND  = 0xc02f5c4c
+ADDR_DT_CFG_NOTFOUND  = 0xc02f5b2c
 ORIG_DT_CFG_NOTFOUND  = 0xe3a0a000  # mov sl, #0
-ADDR_DT_CFG_NF_RESUME = 0xc02f5c54
-ADDR_DT_CFG_BUILD     = 0xc02f5c80
+ADDR_DT_CFG_NF_RESUME = 0xc02f5b34
+ADDR_DT_CFG_BUILD     = 0xc02f5b60
 
-ADDR_DT_SEND          = 0xc02f5620
+ADDR_DT_SEND          = 0xc02f5500
 ORIG_DT_SEND          = 0xe5980004  # ldr r0, [r8, #4]
-ADDR_DT_SEND_RESUME   = 0xc02f5624
+ADDR_DT_SEND_RESUME   = 0xc02f5504
+
+# 3.1.2 spt511x clickwheel keycode tables (remapped from 3.0.7 UP/DOWN to LEFT/RIGHT)
+ADDR_TPD_KEYS_LOCAL   = 0xc080f754
+ORIG_TPD_KEYS_LOCAL   = (105, 104, 106, 109, 164, 163, 158, 165)
+NEW_TPD_KEYS_LOCAL    = (103, 104, 108, 109, 164, 106, 158, 105)
+
+ADDR_WHEEL_KEYS       = 0xc05edd6c
+ORIG_WHEEL_KEYS       = (105, 105, 106, 106)
+NEW_WHEEL_KEYS        = (103, 103, 108, 108)
+
+# 3.1.2 spt511x hardcoded input_event(EV_KEY, 165/163, val) instructions for PREV/NEXT
+# Patch 165 (KEY_PREVIOUSSONG) -> 105 (KEY_LEFT) and 163 (KEY_NEXTSONG) -> 106 (KEY_RIGHT)
+SPT511X_KEY_PATCHES = (
+    (0xc03ab1ac, 0xe3a020a5, 0xe3a02069),  # mov r2, #165 -> #105 (KEY_LEFT)
+    (0xc03ab2f0, 0xe3a020a5, 0xe3a02069),  # mov r2, #165 -> #105 (KEY_LEFT)
+    (0xc03ab334, 0xe3a020a3, 0xe3a0206a),  # mov r2, #163 -> #106 (KEY_RIGHT)
+    (0xc03ab3e4, 0xe3a020a3, 0xe3a0206a),  # mov r2, #163 -> #106 (KEY_RIGHT)
+    (0xc03ab448, 0xe3a020a3, 0xe3a0206a),  # mov r2, #163 -> #106 (KEY_RIGHT)
+    (0xc03ab460, 0xe3a020a3, 0xe3a0206a),  # mov r2, #163 -> #106 (KEY_RIGHT)
+    (0xc03ab488, 0xe3a020a5, 0xe3a02069),  # mov r2, #165 -> #105 (KEY_LEFT)
+    (0xc03ab4c8, 0xe3a020a3, 0xe3a0206a),  # mov r2, #163 -> #106 (KEY_RIGHT)
+    (0xc03ab510, 0xe3a020a3, 0xe3a0206a),  # mov r2, #163 -> #106 (KEY_RIGHT)
+)
 
 
 def arm_b(src_va: int, dst_va: int, link: bool = False, cond: int = 0xe) -> int:
@@ -239,10 +263,30 @@ def patch_kernel(in_path: str, out_path: str) -> None:
     wr32(ADDR_DT_SEND, arm_b(ADDR_DT_SEND, va_dt_send, link=False))
     image[cave_off : cave_off + len(cave_bytes)] = cave_bytes
 
-    # Lower lowest mt_cpufreq OPP [4] (598000 KHz @ 1150 mV -> 390000 KHz @ 1050 mV)
-    # for longer screen-off music playback battery life.
+    # Restore 3.0.7 clickwheel keycodes (UP/DOWN for wheel, LEFT/RIGHT for buttons)
+    tpd_off = ADDR_TPD_KEYS_LOCAL - KERNEL_BASE
+    cur_tpd = struct.unpack_from("<8I", image, tpd_off)
+    if cur_tpd != ORIG_TPD_KEYS_LOCAL:
+        raise RuntimeError(f"TPD_KEYS_LOCAL @ {hex(ADDR_TPD_KEYS_LOCAL)}: expected {ORIG_TPD_KEYS_LOCAL}, got {cur_tpd}")
+    struct.pack_into("<8I", image, tpd_off, *NEW_TPD_KEYS_LOCAL)
+
+    whl_off = ADDR_WHEEL_KEYS - KERNEL_BASE
+    cur_whl = struct.unpack_from("<4I", image, whl_off)
+    if cur_whl != ORIG_WHEEL_KEYS:
+        raise RuntimeError(f"WHEEL_KEYS @ {hex(ADDR_WHEEL_KEYS)}: expected {ORIG_WHEEL_KEYS}, got {cur_whl}")
+    struct.pack_into("<4I", image, whl_off, *NEW_WHEEL_KEYS)
+
+    for va, expected_insn, new_insn in SPT511X_KEY_PATCHES:
+        off = va - KERNEL_BASE
+        cur_insn = struct.unpack_from("<I", image, off)[0]
+        if cur_insn != expected_insn:
+            raise RuntimeError(f"SPT511X key patch @ {hex(va)}: expected {hex(expected_insn)}, got {hex(cur_insn)}")
+        struct.pack_into("<I", image, off, new_insn)
+
+    # Lower lowest mt_cpufreq OPP [4] (598000 KHz @ 1150 mV -> 299000 KHz @ 1000 mV)
+    # for longer screen-off music playback battery life (1196 MHz ARMPLL VCO / 4).
     opp_old = struct.pack("<IIII", 806000, 1150, 598000, 1150)
-    opp_new = struct.pack("<IIII", 806000, 1150, 390000, 1050)
+    opp_new = struct.pack("<IIII", 806000, 1150, 299000, 1000)
     opp_hits = 0
     search_pos = 0
     while True:

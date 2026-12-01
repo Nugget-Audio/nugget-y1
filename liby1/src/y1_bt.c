@@ -267,6 +267,8 @@ static bool receiver_art_connect_pending;
 static uint8_t receiver_art_data[65536];
 static size_t receiver_art_data_size;
 static uint8_t receiver_play_status;
+static uint32_t receiver_duration_ms;
+static uint32_t receiver_position_ms;
 static bool bip_local_conf_done;
 static bool bip_remote_conf_done;
 static bool bip_obex_connected;
@@ -634,6 +636,8 @@ static void reset_bt_session(void)
     unlink(Y1_BT_RECEIVER_ART_PATH);
     pthread_mutex_lock(&bt_mtx);
     receiver_play_status = 0;
+    receiver_duration_ms = 0;
+    receiver_position_ms = 0;
     receiver_art_generation++;
     receiver_title[0] = '\0';
     receiver_artist[0] = '\0';
@@ -1458,7 +1462,7 @@ static void request_receiver_metadata(void)
         receiver_metadata_request_pending)
         return;
 
-    uint8_t request[38] = { 0 };
+    uint8_t request[42] = { 0 };
     receiver_metadata_request_label = avrcp_tx_label++ & 0x0F;
     request[0] = (uint8_t)(receiver_metadata_request_label << 4);
     request[1] = 0x11;
@@ -1472,17 +1476,19 @@ static void request_receiver_metadata(void)
     request[9] = 0x20;
     request[10] = 0x00;
     request[11] = 0x00;
-    request[12] = 0x19;
+    request[12] = 0x1D;
     memset(&request[13], 0xFF, 8);
-    request[21] = 4;
+    request[21] = 5;
     request[22] = 0x00; request[23] = 0x00;
-    request[24] = 0x00; request[25] = 0x01;
+    request[24] = 0x00; request[25] = 0x01; /* Title */
     request[26] = 0x00; request[27] = 0x00;
-    request[28] = 0x00; request[29] = 0x02;
+    request[28] = 0x00; request[29] = 0x02; /* Artist */
     request[30] = 0x00; request[31] = 0x00;
-    request[32] = 0x00; request[33] = 0x03;
+    request[32] = 0x00; request[33] = 0x03; /* Album */
     request[34] = 0x00; request[35] = 0x00;
-    request[36] = 0x00; request[37] = 0x08;
+    request[36] = 0x00; request[37] = 0x07; /* Playing Time (ms) */
+    request[38] = 0x00; request[39] = 0x00;
+    request[40] = 0x00; request[41] = 0x08; /* Cover Art Handle */
 
     if (l2cap_send_pdu(cid_avctp_remote, request, sizeof(request)) >= 0) {
         struct timespec now;
@@ -1750,9 +1756,13 @@ bool y1_bt_receiver_send_control(enum y1_bt_receiver_command command)
     uint8_t op_id;
     switch (command)
     {
-        case Y1_BT_RECEIVER_PLAY_PAUSE:
-            op_id = y1_bt_a2dp_is_streaming() ? 0x46 : 0x44;
+        case Y1_BT_RECEIVER_PLAY_PAUSE: {
+            uint8_t status = y1_bt_receiver_get_play_status();
+            bool is_playing = (status == 1 || status == 3 || status == 4) ||
+                              (status == 0xFF && y1_bt_a2dp_is_streaming());
+            op_id = is_playing ? 0x46 : 0x44;
             break;
+        }
         case Y1_BT_RECEIVER_NEXT:
             op_id = 0x4B;
             break;
@@ -1787,6 +1797,9 @@ bool y1_bt_receiver_send_control(enum y1_bt_receiver_command command)
         return false;
     }
 
+    /* Promptly re-query metadata and play status after user control */
+    last_receiver_metadata_query_ms = 0;
+    last_receiver_play_status_query_ms = 0;
     return true;
 }
 
@@ -1958,7 +1971,21 @@ static void handle_avctp_pdu(const uint8_t *pdu, uint16_t len)
             len >= 22 && pdu[5] == 0x00 && pdu[9] == 0x30) {
             uint16_t params_len = ((uint16_t)pdu[11] << 8) | pdu[12];
             if (params_len >= 9 && len >= 22) {
+                uint32_t song_len = ((uint32_t)pdu[13] << 24) |
+                                    ((uint32_t)pdu[14] << 16) |
+                                    ((uint32_t)pdu[15] << 8) |
+                                    pdu[16];
+                uint32_t song_pos = ((uint32_t)pdu[17] << 24) |
+                                    ((uint32_t)pdu[18] << 16) |
+                                    ((uint32_t)pdu[19] << 8) |
+                                    pdu[20];
                 pthread_mutex_lock(&bt_mtx);
+                if (song_len != 0xFFFFFFFFu)
+                    receiver_duration_ms = song_len;
+                if (song_pos != 0xFFFFFFFFu)
+                    receiver_position_ms = song_pos;
+                else
+                    receiver_position_ms = 0;
                 receiver_play_status = pdu[21];
                 pthread_mutex_unlock(&bt_mtx);
             }
@@ -1969,12 +1996,16 @@ static void handle_avctp_pdu(const uint8_t *pdu, uint16_t len)
             uint16_t params_len = ((uint16_t)pdu[11] << 8) | pdu[12];
             size_t pos = 13;
             size_t end = pos + params_len;
+            char new_title[sizeof(receiver_title)] = "";
+            char new_artist[sizeof(receiver_artist)] = "";
+            char new_album[sizeof(receiver_album)] = "";
             char cover_handle[sizeof(receiver_art_handle)] = "";
+            uint32_t parsed_dur_ms = 0;
+            bool parsed_any = false;
             if (end > len)
                 end = len;
             if (pos < end) {
                 uint8_t attr_count = pdu[pos++];
-                pthread_mutex_lock(&bt_mtx);
                 for (uint8_t i = 0; i < attr_count && pos + 8 <= end; i++) {
                     uint32_t attr_id = ((uint32_t)pdu[pos] << 24) |
                                        ((uint32_t)pdu[pos + 1] << 16) |
@@ -1987,27 +2018,61 @@ static void handle_avctp_pdu(const uint8_t *pdu, uint16_t len)
                     pos += 8;
                     if (text_len > end - pos)
                         break;
-                    if (charset == 0x006A) {
-                        if (attr_id == 1)
-                            copy_receiver_attribute(receiver_title,
-                                                    sizeof(receiver_title),
+                    /* Accept UTF-8 (0x006A), US-ASCII (0x0003), ISO-8859-1 (0x0004), or unspecified (0) */
+                    if (charset == 0x006A || charset == 0x0003 ||
+                        charset == 0x0004 || charset == 0x0000) {
+                        if (attr_id == 1) {
+                            copy_receiver_attribute(new_title,
+                                                    sizeof(new_title),
                                                     &pdu[pos], text_len);
-                        else if (attr_id == 2)
-                            copy_receiver_attribute(receiver_artist,
-                                                    sizeof(receiver_artist),
+                            parsed_any = true;
+                        } else if (attr_id == 2) {
+                            copy_receiver_attribute(new_artist,
+                                                    sizeof(new_artist),
                                                     &pdu[pos], text_len);
-                        else if (attr_id == 3)
-                            copy_receiver_attribute(receiver_album,
-                                                    sizeof(receiver_album),
+                            parsed_any = true;
+                        } else if (attr_id == 3) {
+                            copy_receiver_attribute(new_album,
+                                                    sizeof(new_album),
                                                     &pdu[pos], text_len);
-                        else if (attr_id == 8)
+                            parsed_any = true;
+                        } else if (attr_id == 7 && text_len > 0) {
+                            char dur_buf[24];
+                            copy_receiver_attribute(dur_buf, sizeof(dur_buf),
+                                                    &pdu[pos], text_len);
+                            unsigned long val = strtoul(dur_buf, NULL, 10);
+                            if (val > 0 && val < 0xFFFFFFFFUL)
+                                parsed_dur_ms = (uint32_t)val;
+                        } else if (attr_id == 8) {
                             copy_receiver_attribute(cover_handle,
                                                     sizeof(cover_handle),
                                                     &pdu[pos], text_len);
+                        }
                     }
                     pos += text_len;
                 }
-                pthread_mutex_unlock(&bt_mtx);
+                if (parsed_any || attr_count > 0) {
+                    pthread_mutex_lock(&bt_mtx);
+                    /* Replace all three so missing artist/album on a new track clears stale values */
+                    if (strcmp(receiver_title, new_title) != 0 ||
+                        strcmp(receiver_artist, new_artist) != 0 ||
+                        strcmp(receiver_album, new_album) != 0) {
+                        copy_receiver_attribute(receiver_title,
+                                                sizeof(receiver_title),
+                                                (const uint8_t *)new_title, strlen(new_title));
+                        copy_receiver_attribute(receiver_artist,
+                                                sizeof(receiver_artist),
+                                                (const uint8_t *)new_artist, strlen(new_artist));
+                        copy_receiver_attribute(receiver_album,
+                                                sizeof(receiver_album),
+                                                (const uint8_t *)new_album, strlen(new_album));
+                        if (parsed_dur_ms > 0)
+                            receiver_duration_ms = parsed_dur_ms;
+                    } else if (parsed_dur_ms > 0 && receiver_duration_ms == 0) {
+                        receiver_duration_ms = parsed_dur_ms;
+                    }
+                    pthread_mutex_unlock(&bt_mtx);
+                }
             }
             receiver_metadata_request_pending = false;
             if (cover_handle[0])
@@ -3021,6 +3086,38 @@ void y1_bt_ensure_wmt_ready(void)
     }
 }
 
+static void bt_write_owner_file(void)
+{
+    char comm[64] = "app";
+    FILE *cf = fopen("/proc/self/comm", "r");
+    if (cf) {
+        if (fgets(comm, sizeof(comm), cf)) {
+            char *nl = strchr(comm, '\n');
+            if (nl) *nl = '\0';
+        }
+        fclose(cf);
+    }
+    FILE *f = fopen("/tmp/y1_bt_owner", "w");
+    if (f) {
+        fprintf(f, "%d\n%s\n", (int)getpid(), comm);
+        fclose(f);
+    }
+}
+
+static void bt_clear_owner_file(void)
+{
+    FILE *f = fopen("/tmp/y1_bt_owner", "r");
+    if (!f)
+        return;
+    int pid = 0;
+    if (fscanf(f, "%d", &pid) == 1 && pid == (int)getpid()) {
+        fclose(f);
+        unlink("/tmp/y1_bt_owner");
+        return;
+    }
+    fclose(f);
+}
+
 static bool mt6572_bt_hw_open_and_init(void)
 {
     reset_bt_session();
@@ -3040,6 +3137,7 @@ static bool mt6572_bt_hw_open_and_init(void)
     int flags = fcntl(stpbt_fd, F_GETFL, 0);
     fcntl(stpbt_fd, F_SETFL, flags | O_NONBLOCK);
     pthread_mutex_unlock(&stpbt_io_mtx);
+    bt_write_owner_file();
 
     /* 1. MT6572 Vendor GORM Init Script (from libbluetooth_mtk.so @ 0x4024) */
     static const uint8_t bdaddr_y1[6]   = { 0x59, 0x31, 0x72, 0x65, 0x46, 0x00 }; /* 00:46:65:72:31:59 */
@@ -3347,6 +3445,7 @@ static void *bt_worker_thread(void *arg)
                 pthread_mutex_unlock(&stpbt_io_mtx);
                 if (fd_to_close >= 0) {
                     close(fd_to_close);
+                    bt_clear_owner_file();
                     usleep(150000); /* 150ms settle delay for MT6572 kernel WMT driver */
                 }
                 reset_bt_session();
@@ -3484,17 +3583,20 @@ static void *bt_worker_thread(void *arg)
             clock_gettime(CLOCK_MONOTONIC, &now);
             uint32_t now_ms = (uint32_t)(now.tv_sec * 1000 +
                                          now.tv_nsec / 1000000);
+            uint32_t poll_iv_ms = y1_display_is_early_suspended() ? 3000U : 1000U;
             if (receiver_metadata_request_pending &&
-                now_ms - last_receiver_metadata_query_ms >= 750)
+                now_ms - last_receiver_metadata_query_ms >= 1500)
                 receiver_metadata_request_pending = false;
             if (receiver_play_status_request_pending &&
-                now_ms - last_receiver_play_status_query_ms >= 750)
+                now_ms - last_receiver_play_status_query_ms >= 1500)
                 receiver_play_status_request_pending = false;
             if (!receiver_metadata_request_pending &&
-                now_ms - last_receiver_metadata_query_ms >= 250)
+                (last_receiver_metadata_query_ms == 0 ||
+                 now_ms - last_receiver_metadata_query_ms >= poll_iv_ms))
                 request_receiver_metadata();
             if (!receiver_play_status_request_pending &&
-                now_ms - last_receiver_play_status_query_ms >= 250)
+                (last_receiver_play_status_query_ms == 0 ||
+                 now_ms - last_receiver_play_status_query_ms >= poll_iv_ms))
                 request_receiver_play_status();
         }
 
@@ -3562,12 +3664,14 @@ static void *bt_worker_thread(void *arg)
             if (next_a2dp_tx_us > now_us) {
                 uint64_t rem_ms = (next_a2dp_tx_us - now_us + 999ULL) / 1000ULL;
                 timeout_ms = (rem_ms > 20ULL) ? 20 : (rem_ms < 1ULL ? 1 : (int)rem_ms);
+            } else if (pcm_ring_r == pcm_ring_w) {
+                timeout_ms = 15;
             } else {
                 timeout_ms = 2;
             }
         }
         else if (in_sniff_mode || acl_handle == 0xFFFF)
-            timeout_ms = 1000;
+            timeout_ms = 5000;
         else
             timeout_ms = 100;
 
@@ -3708,6 +3812,23 @@ void y1_bt_get_receiver_metadata(char *title, size_t title_size,
                             strlen(receiver_artist));
     copy_receiver_attribute(album, album_size, receiver_album,
                             strlen(receiver_album));
+    pthread_mutex_unlock(&bt_mtx);
+}
+
+void y1_bt_get_receiver_play_info(uint8_t *play_status, uint32_t *position_ms,
+                                  uint32_t *duration_ms)
+{
+    if (!bt_receiver_mode) {
+        if (play_status) *play_status = 0;
+        if (position_ms) *position_ms = 0;
+        if (duration_ms) *duration_ms = 0;
+        return;
+    }
+
+    pthread_mutex_lock(&bt_mtx);
+    if (play_status) *play_status = receiver_play_status;
+    if (position_ms) *position_ms = receiver_position_ms;
+    if (duration_ms) *duration_ms = receiver_duration_ms;
     pthread_mutex_unlock(&bt_mtx);
 }
 

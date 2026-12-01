@@ -13,7 +13,7 @@
 #include <stddef.h>
 #include "../liby1/src/ipod_sysinfo_5g.h"
 
-#define IPOD_VPD_HOOK_ADDR  0xc05a3a70UL
+#define IPOD_VPD_HOOK_ADDR  0xc05a1300UL
 #define IPOD_XML_PAGE       0xf8
 #define IPOD_XML_FIRST_PAGE 0xc2
 #define IPOD_XML_MAX_PAGES  (0x100 - IPOD_XML_FIRST_PAGE)

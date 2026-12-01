@@ -15,6 +15,7 @@
 #include <sys/types.h>
 #include <sys/sysmacros.h>
 #include <poll.h>
+#include <pthread.h>
 
 #ifndef makedev
 #define makedev(maj, min) (((maj) << 8) | (min))
@@ -54,6 +55,7 @@ struct y1_reg_ctl {
     uint32_t mask;
 };
 
+static pthread_mutex_t audio_mtx = PTHREAD_MUTEX_INITIALIZER;
 static int eac_fd = -1;
 static unsigned long current_sampr = 44100;
 static unsigned long programmed_sampr = 0;
@@ -62,8 +64,6 @@ static int current_hp_idx_r = -1;
 static int saved_hp_idx_l = 7;
 static int saved_hp_idx_r = 7;
 static bool dma_is_running = false;
-static bool deep_idle_enabled = false;
-static bool cpu_powerdown_enabled = false;
 static int wakelock_fd = -1;
 
 static inline int set_afereg(int fd, uint32_t offset, uint32_t val, uint32_t mask)
@@ -172,35 +172,73 @@ static void calc_rate_params(unsigned long sampr, uint32_t *dac_con1, uint32_t *
 
 int y1_pmic_read_reg(uint32_t offset)
 {
-    if (eac_fd < 0)
-        return -1;
-    struct y1_reg_ctl reg = { offset, 0, ~0U };
-    if (ioctl(eac_fd, AUDDRV_GET_ANAREG, &reg) == 0)
-        return (int)reg.value;
-    return -1;
+    pthread_mutex_lock(&audio_mtx);
+    int fd = eac_fd;
+    bool temp_fd = false;
+    if (fd < 0) {
+        ensure_eac_node();
+        fd = open("/dev/eac", O_RDWR | O_CLOEXEC);
+        temp_fd = (fd >= 0);
+    }
+    int ret = -1;
+    if (fd >= 0) {
+        struct y1_reg_ctl reg = { offset, 0, ~0U };
+        if (ioctl(fd, AUDDRV_GET_ANAREG, &reg) == 0)
+            ret = (int)reg.value;
+        if (temp_fd)
+            close(fd);
+    }
+    pthread_mutex_unlock(&audio_mtx);
+    return ret;
 }
 
 int y1_pmic_write_reg(uint32_t offset, uint32_t val, uint32_t mask)
 {
-    if (eac_fd < 0)
-        return -1;
-    return set_anareg(eac_fd, offset, val, mask);
+    pthread_mutex_lock(&audio_mtx);
+    int fd = eac_fd;
+    bool temp_fd = false;
+    if (fd < 0) {
+        ensure_eac_node();
+        fd = open("/dev/eac", O_RDWR | O_CLOEXEC);
+        temp_fd = (fd >= 0);
+    }
+    int ret = -1;
+    if (fd >= 0) {
+        ret = set_anareg(fd, offset, val, mask);
+        if (temp_fd)
+            close(fd);
+    }
+    pthread_mutex_unlock(&audio_mtx);
+    return ret;
 }
 
 int y1_afe_write_reg(uint32_t offset, uint32_t val, uint32_t mask)
 {
-    if (eac_fd < 0)
-        return -1;
-    return set_afereg(eac_fd, offset, val, mask);
+    pthread_mutex_lock(&audio_mtx);
+    int ret = (eac_fd >= 0) ? set_afereg(eac_fd, offset, val, mask) : -1;
+    pthread_mutex_unlock(&audio_mtx);
+    return ret;
 }
 
-void y1_pmic_tune_accdet_debounce(void)
+static bool read_h2w_has_mic_direct(void)
+{
+    int state = 0;
+    if (y1_sysfs_read_int("/sys/class/switch/h2w/state", &state))
+        return state == 1;
+    return false;
+}
+
+static void pmic_tune_accdet_debounce_locked(void)
 {
     static int accdet_fd = -1;
+    /* Read h2w sysfs directly instead of calling y1_jack_has_mic():
+     * y1_jack_get_raw_state() calls y1_pmic_tune_accdet_debounce() when
+     * state transitions to 1, which would re-enter audio_mtx and deadlock. */
+    bool has_mic = read_h2w_has_mic_direct();
     if (accdet_fd < 0) {
-        accdet_fd = open("/dev/accdet", O_RDWR);
+        accdet_fd = open("/dev/accdet", O_RDWR | O_CLOEXEC);
         if (accdet_fd < 0) {
-            int dfd = open("/sys/class/misc/accdet/dev", O_RDONLY);
+            int dfd = open("/sys/class/misc/accdet/dev", O_RDONLY | O_CLOEXEC);
             if (dfd >= 0) {
                 char buf[32];
                 ssize_t n = read(dfd, buf, sizeof(buf) - 1);
@@ -211,7 +249,7 @@ void y1_pmic_tune_accdet_debounce(void)
                     if (sscanf(buf, "%u:%u", &maj, &min) == 2 && maj > 0) {
                         dev_t dev = (dev_t)(((maj & 0xfffU) << 8) | (min & 0xffU));
                         mknod("/dev/accdet", S_IFCHR | 0666, dev);
-                        accdet_fd = open("/dev/accdet", O_RDWR);
+                        accdet_fd = open("/dev/accdet", O_RDWR | O_CLOEXEC);
                     }
                 }
             }
@@ -222,24 +260,56 @@ void y1_pmic_tune_accdet_debounce(void)
          * polling active past 5s idle and across screen-off/suspend when a
          * 4-pole mic headset is inserted; clear it to 0 otherwise to avoid
          * unnecessary MICBIAS drain in deep sleep. */
-        ioctl(accdet_fd, 0x4101, y1_jack_has_mic() ? 1 : 0);
+        ioctl(accdet_fd, 0x4101, has_mic ? 1 : 0);
     }
 
     int fd = eac_fd;
     bool temp_fd = false;
     if (fd < 0) {
-        fd = open("/dev/eac", O_RDWR);
+        ensure_eac_node();
+        fd = open("/dev/eac", O_RDWR | O_CLOEXEC);
         temp_fd = (fd >= 0);
     }
     if (fd >= 0) {
-        set_anareg(fd, 0x010c, 0x0200, 0x0200); /* Clear RG_ACCDET_CK_PDN */
-        set_anareg(fd, 0x077e, 0x0007, 0x0007); /* Enable ACCDET PWM & MICBIAS */
-        set_anareg(fd, 0x077c, 0x0001, 0x0001); /* Enable ACCDET module */
-        set_anareg(fd, 0x0786, 0x0180, 0xffff); /* Fast hook-key debounce0 (~12ms) */
-        set_anareg(fd, 0x0788, 0x0180, 0xffff); /* Fast hook-key debounce1 (~12ms) */
+        static bool boot_analog_pdn_done = false;
+        if (temp_fd && !boot_analog_pdn_done) {
+            /* Preloader/kernel leaves MT6323 AUDTOP_CON0..6 and PMIC DL (0x4014)
+             * non-zero at boot. Power them down once at startup so idle and BT-only
+             * sessions don't keep analog DAC/charge-pump/HP mux rails energized. */
+            set_anareg(fd, 0x4014, 0x0000, 0x0001);
+            set_anareg(fd, 0x4000, 0x0000, 0x0001);
+            set_anareg(fd, 0x070a, 0x0000, 0xffff);
+            set_anareg(fd, 0x0708, 0x0000, 0xffff);
+            set_anareg(fd, 0x070c, 0x0000, 0xffff);
+            set_anareg(fd, 0x0704, 0x0000, 0x00ff);
+            set_anareg(fd, 0x0702, 0x0000, 0x0700);
+            set_anareg(fd, 0x0700, 0x0000, 0xfffa);
+            set_anareg(fd, 0x0710, 0x0000, 0x0008);
+            set_anareg(fd, 0x010a, 0x0100, 0x0100);
+            boot_analog_pdn_done = true;
+        }
+        if (has_mic) {
+            set_anareg(fd, 0x010c, 0x0200, 0x0200); /* Clear RG_ACCDET_CK_PDN */
+            set_anareg(fd, 0x077e, 0x0007, 0x0007); /* Enable ACCDET PWM & MICBIAS */
+            set_anareg(fd, 0x077c, 0x0001, 0x0001); /* Enable ACCDET module */
+            set_anareg(fd, 0x0786, 0x0180, 0xffff); /* Fast hook-key debounce0 (~12ms) */
+            set_anareg(fd, 0x0788, 0x0180, 0xffff); /* Fast hook-key debounce1 (~12ms) */
+        } else {
+            /* No 4-pole mic headset: power down ACCDET PWM, MICBIAS, and ACCDET clock */
+            set_anareg(fd, 0x077e, 0x0000, 0x0007);
+            set_anareg(fd, 0x077c, 0x0000, 0x0001);
+            set_anareg(fd, 0x010a, 0x0200, 0x0200); /* Set RG_ACCDET_CK_PDN */
+        }
         if (temp_fd)
             close(fd);
     }
+}
+
+void y1_pmic_tune_accdet_debounce(void)
+{
+    pthread_mutex_lock(&audio_mtx);
+    pmic_tune_accdet_debounce_locked();
+    pthread_mutex_unlock(&audio_mtx);
 }
 
 bool y1_audio_is_open(void)
@@ -252,7 +322,9 @@ int y1_audio_get_fd(void)
     return eac_fd;
 }
 
-int y1_audio_open(unsigned long sample_rate)
+static bool audio_set_sample_rate_locked(unsigned long sampr);
+
+static int audio_open_locked(unsigned long sample_rate)
 {
     if (sample_rate == 0)
         sample_rate = current_sampr ? current_sampr : 44100;
@@ -269,14 +341,15 @@ int y1_audio_open(unsigned long sample_rate)
     }
     y1_logf("[liby1-audio] open(/dev/eac) SUCCESS (fd=%d)\n", eac_fd);
 
-    /* 1. Turn on Audio Clocks and allocate coherent DL1 DMA ring buffer */
+    /* 1. Turn on Audio Clocks ONCE (reference-counted in kernel AudDrv_Clk_On)
+     *    and allocate coherent DL1 DMA ring buffer */
     audio_clocks(1);
     ioctl(eac_fd, FREE_MEMIF_FP, 0);
     ioctl(eac_fd, AUDDRV_FREE_DL1_BUF, 0);
     ioctl(eac_fd, FREE_MEMIF_BUF, 0);
 
-    int ret_alloc = ioctl(eac_fd, AUDDRV_ALLOCATE_DL1_BUF, 32768);
-    y1_logf("[liby1-audio] AUDDRV_ALLOCATE_DL1_BUF(32768) returned %d (errno=%d %s)\n",
+    int ret_alloc = ioctl(eac_fd, AUDDRV_ALLOCATE_DL1_BUF, 65536);
+    y1_logf("[liby1-audio] AUDDRV_ALLOCATE_DL1_BUF(65536) returned %d (errno=%d %s)\n",
             ret_alloc, errno, ret_alloc < 0 ? strerror(errno) : "OK");
 
     int ret_fp = ioctl(eac_fd, SET_MEMIF_FP, 0);
@@ -297,10 +370,9 @@ int y1_audio_open(unsigned long sample_rate)
     set_anareg(eac_fd, 0x106, 1, 0xffff);       /* PMIC TOP_CKPDN_CON0: Power on audio clock */
     set_anareg(eac_fd, 0x10c, 0x100, 0x100);    /* PMIC TOP_CKG_CON1 bit 8: Audio 13M clock gating */
     set_afereg(eac_fd, 0x10, 1, 1);             /* Enable AFE_ON (bit 0) */
-    audio_clocks(1);
 
     /* 4. Program hardware sample rate & wake PMIC digital clock domain (0x4014, top_ctl_trigger, 0x4000) */
-    y1_audio_set_sample_rate(current_sampr);
+    audio_set_sample_rate_locked(current_sampr);
 
     /* Keep PMIC digital downlink muted while analog DAC & HP amp power up */
     set_anareg(eac_fd, 0x4006, 0xffff, 0xffff);
@@ -352,10 +424,21 @@ int y1_audio_open(unsigned long sample_rate)
     return 0;
 }
 
+int y1_audio_open(unsigned long sample_rate)
+{
+    pthread_mutex_lock(&audio_mtx);
+    int ret = audio_open_locked(sample_rate);
+    pthread_mutex_unlock(&audio_mtx);
+    return ret;
+}
+
 void y1_audio_close(void)
 {
-    if (eac_fd < 0)
+    pthread_mutex_lock(&audio_mtx);
+    if (eac_fd < 0) {
+        pthread_mutex_unlock(&audio_mtx);
         return;
+    }
 
     /* Mute PMIC digital downlink and ramp down headphone amp with depop before power-off */
     set_anareg(eac_fd, 0x4006, 0xffff, 0xffff);
@@ -378,8 +461,10 @@ void y1_audio_close(void)
     set_anareg(eac_fd, 0x700, 0x0000, 0xfffa);
     set_anareg(eac_fd, 0x710, 0x0000, 0x0008);
 
-    /* Keep PMIC ACCDET clock active for headset MFB while screen/audio is off */
-    y1_pmic_tune_accdet_debounce();
+    /* Only keep PMIC ACCDET/MICBIAS active if a 4-pole mic headset is actually inserted */
+    pmic_tune_accdet_debounce_locked();
+    /* Power down MT6323 PMIC 13MHz audio clock (matches 0x10c bit 8 CLR in audio_open_locked) */
+    set_anareg(eac_fd, 0x010a, 0x0100, 0x0100);
     set_afereg(eac_fd, 0x10, 0, 1 << 0);
 
     /* Release DL1 DMA buffer and close /dev/eac so AudDrv_release() drops kernel audio wakelocks */
@@ -394,9 +479,10 @@ void y1_audio_close(void)
     current_hp_idx_l = -1;
     current_hp_idx_r = -1;
     dma_is_running = false;
+    pthread_mutex_unlock(&audio_mtx);
 }
 
-bool y1_audio_set_sample_rate(unsigned long sampr)
+static bool audio_set_sample_rate_locked(unsigned long sampr)
 {
     current_sampr = sampr;
     if (eac_fd < 0)
@@ -444,7 +530,9 @@ bool y1_audio_set_sample_rate(unsigned long sampr)
     bool ok = true;
     if (set_afereg(eac_fd, 0x14, rate_code, 0x0f) < 0) ok = false;
     if (set_afereg(eac_fd, 0x3a0, (rate_code << 4) | 1, 0xf1) < 0) ok = false;
-    if (set_afereg(eac_fd, 0x3ac, 1024, ~0U) < 0) ok = false;
+    /* Program AFE IRQ1 counter to 4096 stereo frames (~92.9ms @ 44.1kHz, 1/4 of
+     * the 64KB DL1 DMA ring) to halve screen-off playback CPU & SPM dpidle wakeups. */
+    if (set_afereg(eac_fd, 0x3ac, 4096, ~0U) < 0) ok = false;
     if (set_anareg(eac_fd, 0x4024, (pmic_newif_rate << 12) | 0x330, 0xffff) < 0) ok = false;
     if (set_anareg(eac_fd, 0x4002, rate_code, 0x0f) < 0) ok = false;
     if (set_afereg(eac_fd, 0x34, (rate_code << 8) | 0x09, ~0U) < 0) ok = false;
@@ -468,6 +556,14 @@ bool y1_audio_set_sample_rate(unsigned long sampr)
     return ok;
 }
 
+bool y1_audio_set_sample_rate(unsigned long sampr)
+{
+    pthread_mutex_lock(&audio_mtx);
+    bool ok = audio_set_sample_rate_locked(sampr);
+    pthread_mutex_unlock(&audio_mtx);
+    return ok;
+}
+
 unsigned long y1_audio_get_sample_rate(void)
 {
     return current_sampr;
@@ -480,14 +576,19 @@ void y1_audio_set_hp_analog_gain(int idx_l, int idx_r)
     if (idx_r < 0) idx_r = 0;
     if (idx_r > 7) idx_r = 7;
 
+    pthread_mutex_lock(&audio_mtx);
     saved_hp_idx_l = idx_l;
     saved_hp_idx_r = idx_r;
 
-    if (eac_fd < 0)
+    if (eac_fd < 0) {
+        pthread_mutex_unlock(&audio_mtx);
         return;
+    }
 
-    if (idx_l == current_hp_idx_l && idx_r == current_hp_idx_r)
+    if (idx_l == current_hp_idx_l && idx_r == current_hp_idx_r) {
+        pthread_mutex_unlock(&audio_mtx);
         return;
+    }
 
     if (current_hp_idx_l < 0 || current_hp_idx_r < 0) {
         current_hp_idx_l = idx_l;
@@ -495,6 +596,7 @@ void y1_audio_set_hp_analog_gain(int idx_l, int idx_r)
         uint32_t con5_gain = ((uint32_t)(idx_l & 0x7) << 12) |
                              ((uint32_t)(idx_r & 0x7) << 8);
         set_anareg(eac_fd, MT6323_AUDTOP_CON5, con5_gain, 0x7700);
+        pthread_mutex_unlock(&audio_mtx);
         return;
     }
 
@@ -513,31 +615,41 @@ void y1_audio_set_hp_analog_gain(int idx_l, int idx_r)
         if (current_hp_idx_l != idx_l || current_hp_idx_r != idx_r)
             usleep(500);
     }
+    pthread_mutex_unlock(&audio_mtx);
 }
 
 void y1_audio_set_dma_running(bool running)
 {
+    pthread_mutex_lock(&audio_mtx);
+    bool changed = (dma_is_running != running);
     dma_is_running = running;
-    if (eac_fd < 0)
-        return;
-    if (running)
-        set_afereg(eac_fd, 0x10, (1 << 0) | (1 << 1), (1 << 0) | (1 << 1));
-    else
-        set_afereg(eac_fd, 0x10, 0, 1 << 1);
+    if (eac_fd >= 0 && changed) {
+        if (running)
+            set_afereg(eac_fd, 0x10, (1 << 0) | (1 << 1), (1 << 0) | (1 << 1));
+        else
+            set_afereg(eac_fd, 0x10, 0, 1 << 1);
+    }
+    pthread_mutex_unlock(&audio_mtx);
 }
 
 ssize_t y1_audio_write_pcm(const void *pcm_stereo_s16, size_t bytes)
 {
-    if (eac_fd < 0 || !pcm_stereo_s16 || bytes == 0)
+    if (!pcm_stereo_s16 || bytes == 0)
         return -1;
 
-    ssize_t written = write(eac_fd, pcm_stereo_s16, bytes);
+    pthread_mutex_lock(&audio_mtx);
+    int fd = eac_fd;
+    pthread_mutex_unlock(&audio_mtx);
+    if (fd < 0)
+        return -1;
+
+    ssize_t written = write(fd, pcm_stereo_s16, bytes);
     if (written > 0) {
         size_t unaligned = (size_t)written & 3;
         if (unaligned != 0) {
             static const uint8_t pad[4] = {0, 0, 0, 0};
             size_t pad_len = 4 - unaligned;
-            (void)!write(eac_fd, pad, pad_len);
+            (void)!write(fd, pad, pad_len);
         }
     }
     return written;
@@ -546,31 +658,21 @@ ssize_t y1_audio_write_pcm(const void *pcm_stereo_s16, size_t bytes)
 bool y1_audio_set_deep_idle(bool allow_cpu_powerdown)
 {
     const char *cpu_powerdown = allow_cpu_powerdown ? "cpupdn 1\n" : "cpupdn 0\n";
-    bool success = true;
-
-    if (cpu_powerdown_enabled != allow_cpu_powerdown) {
-        if (y1_sysfs_write("/sys/power/dpidle_state", cpu_powerdown))
-            cpu_powerdown_enabled = allow_cpu_powerdown;
-        else
-            success = false;
-    }
-
-    if (!deep_idle_enabled) {
-        if (y1_sysfs_write("/sys/power/dpidle_state", "1\n"))
-            deep_idle_enabled = true;
-        else
-            success = false;
-    }
-
-    return success;
+    bool ok1 = y1_sysfs_write("/sys/power/dpidle_state", cpu_powerdown);
+    bool ok2 = y1_sysfs_write("/sys/power/dpidle_state", "dpidle 1\n");
+    return ok1 && ok2;
 }
 
 void y1_audio_wake_lock(bool hold)
 {
+    static pthread_mutex_t wl_mtx = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&wl_mtx);
     if (wakelock_fd < 0)
         wakelock_fd = open("/sys/power/wake_lock", O_WRONLY | O_CLOEXEC);
-    if (wakelock_fd < 0)
+    if (wakelock_fd < 0) {
+        pthread_mutex_unlock(&wl_mtx);
         return;
+    }
 
     if (hold) {
         (void)!write(wakelock_fd, "y1play\n", 7);
@@ -581,6 +683,7 @@ void y1_audio_wake_lock(bool hold)
             close(ufd);
         }
     }
+    pthread_mutex_unlock(&wl_mtx);
 }
 
 void y1_audio_enable_recording_path(enum y1_audio_rec_source source)
@@ -744,6 +847,8 @@ void y1_audio_rec_stop(void)
             set_afereg(eac_fd, 0x02c, 0, (1U << 0) | (1U << 3));
             set_afereg(eac_fd, 0x114, 0, 1);
         }
+        /* Match audio_clocks(1) from y1_audio_rec_start() so Aud_AFE_Clk_cntr doesn't leak */
+        audio_clocks(0);
     }
     if (rec_fd >= 0) {
         ioctl(rec_fd, FREE_MEMIF_FP, rec_mem_type);
@@ -762,8 +867,15 @@ void y1_audio_rec_stop(void)
 
 void y1_audio_set_fm_route(bool enable)
 {
-    if (eac_fd < 0 && y1_audio_open(44100) < 0)
+    pthread_mutex_lock(&audio_mtx);
+    if (!enable && eac_fd < 0) {
+        pthread_mutex_unlock(&audio_mtx);
         return;
+    }
+    if (eac_fd < 0 && audio_open_locked(44100) < 0) {
+        pthread_mutex_unlock(&audio_mtx);
+        return;
+    }
 
     const uint32_t conn_mask = (1U << 16) | (1U << 8) | (1U << 23) | (1U << 10);
 
@@ -796,5 +908,6 @@ void y1_audio_set_fm_route(bool enable)
         ioctl(eac_fd, AUD_DRV_FM_I2S_OFF, 0);
         y1_log("[liby1-audio] FM I2S audio route disabled\n");
     }
+    pthread_mutex_unlock(&audio_mtx);
 }
 

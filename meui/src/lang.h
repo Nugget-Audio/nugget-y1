@@ -11,16 +11,18 @@ struct home_entry {
 };
 
 static const struct home_entry k_home_items[] = {
-    { "Now Playing", "지금 재생 중",   "play" },
-    { "Cover Flow",  "커버 플로우",    "layout-grid" },
-    { "Songs",       "모든 노래",      "music" },
-    { "Artists",     "가수별",         "user" },
-    { "Albums",      "앨범별",         "disc-3" },
-    { "Playlists",   "재생목록",       "list-music" },
-    { "Photos",      "사진",           "images" },
-    { "Search",      "검색",           "search" },
-    { "Shuffle All", "전체 랜덤 재생", "shuffle" },
-    { "Settings",    "설정",           "settings" },
+    { "Now Playing",        "지금 재생 중",      "play" },
+    { "Cover Flow",         "커버 플로우",       "layout-grid" },
+    { "Songs",              "모든 노래",         "music" },
+    { "Artists",            "가수별",            "user" },
+    { "Albums",             "앨범별",            "disc-3" },
+    { "Playlists",          "재생목록",          "list-music" },
+    { "Photos",             "사진",              "images" },
+    { "Videos",             "비디오",            "film" },
+    { "Search",             "검색",              "search" },
+    { "Shuffle All",        "전체 랜덤 재생",    "shuffle" },
+    { "Bluetooth Receiver", "블루투스 수신기",   "bluetooth" },
+    { "Settings",           "설정",              "settings" },
 };
 
 #define NUM_HOME_ITEMS ((int)(sizeof(k_home_items) / sizeof(k_home_items[0])))
@@ -129,6 +131,12 @@ static inline const char *meui_ampm_ko(int pm)
 #define STR_BLUETOOTH_2_KO "블루투스 전원"
 #define STR_RECEIVER_MODE_EN "Receiver Mode"
 #define STR_RECEIVER_MODE_KO "블루투스 수신 모드"
+#define STR_BT_RECEIVER_EN "Bluetooth Receiver"
+#define STR_BT_RECEIVER_KO "블루투스 수신기"
+#define STR_BT_RECEIVER_WAITING_EN "Waiting for Bluetooth device..."
+#define STR_BT_RECEIVER_WAITING_KO "블루투스 기기 연결 대기 중..."
+#define STR_BT_RECEIVER_HOLD_EXIT_EN "Hold Play to exit Receiver Mode"
+#define STR_BT_RECEIVER_HOLD_EXIT_KO "재생 버튼을 길게 눌러 수신 모드 종료"
 #define STR_SAFE_VOLUME_EN "Safe Volume"
 #define STR_SAFE_VOLUME_KO "안전 볼륨 (60dB)"
 #define STR_MUSIC_SOURCE_EN "Music Source"
@@ -187,6 +195,18 @@ static inline const char *meui_ampm_ko(int pm)
 #define STR_FAILED_TO_SAVE_PLAYLIST_KO "재생목록 저장 실패"
 #define STR_PHOTOS_EN "Photos"
 #define STR_PHOTOS_KO "사진"
+#define STR_VIDEOS_EN "Videos"
+#define STR_VIDEOS_KO "비디오"
+#define STR_NO_VIDEOS_FOUND_EN "No videos in /Videos or iTunes"
+#define STR_NO_VIDEOS_FOUND_KO "/Videos 또는 iTunes에 비디오가 없습니다"
+#define STR_CANNOT_PLAY_VIDEO_EN "Cannot play video (check liby1video.so)"
+#define STR_CANNOT_PLAY_VIDEO_KO "비디오를 재생할 수 없습니다"
+#define STR_MOVIE_EN "Movie"
+#define STR_MOVIE_KO "영화"
+#define STR_TV_SHOW_EN "TV Show"
+#define STR_TV_SHOW_KO "TV 프로그램"
+#define STR_MUSIC_VIDEO_EN "Music Video"
+#define STR_MUSIC_VIDEO_KO "뮤직 비디오"
 #define STR_NO_PHOTOS_IN_PHOTOS_EN "No photos in /Photos"
 #define STR_NO_PHOTOS_IN_PHOTOS_KO "/Photos 폴더에 사진이 없습니다"
 #define STR_CANNOT_LOAD_PHOTO_EN "Cannot load photo"

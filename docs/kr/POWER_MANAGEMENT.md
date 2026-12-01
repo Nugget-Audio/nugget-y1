@@ -29,6 +29,8 @@ stateDiagram-v2
   - `/sys/power/wake_unlock`에서 `"rockbox_active"` 및 `"y1play"`를 해제하고 `/sys/power/state`에 `"mem\n"`을 기록하여 오디오 DMA가 유휴 상태일 때 커널이 `mem` 절전(RAM 유지, 유저스페이스 동결)에 진입할 수 있도록 합니다.
 - **복귀 (`y1_power_set_idle_sleep(false)` + `y1_display_exit_early_suspend()`):**
   - `/sys/power/wake_lock`에 `"rockbox_active"`를 다시 획득하고 `/sys/power/state`에 `"on\n"`을 기록합니다.
+- **시작 시 상태 초기화 (`y1_fb_init()`):**
+  - 이전 앱이 `/sys/power/state`를 `"mem"` 상태로 남긴 경우에도 다음 `early_suspend` 및 SPM Deep-Idle 전환 시 `CG_MMSYS1` 디스플레이 클록이 정상적으로 차단되도록 `MTKFB_POWERON` 호출 전에 `"rockbox_active"`를 획득하고 `/sys/power/state`에 `"on\n"`을 기록합니다.
 
 ### 1.2 오디오 재생 Wakelock 및 SPM Deep-Idle
 
@@ -47,10 +49,10 @@ stateDiagram-v2
 
 | 모드 | 상수 | 동작 |
 | :--- | :--- | :--- |
-| Dynamic | `Y1_CPU_MODE_DYNAMIC` (`0`) | `ondemand` 거버너 (598 MHz – 1001 MHz) |
-| Powersave | `Y1_CPU_MODE_POWERSAVE` (`1`) | 고정 598 MHz |
+| Dynamic | `Y1_CPU_MODE_DYNAMIC` (`0`) | `ondemand` 거버너 (390 MHz – 1001 MHz) |
+| Powersave | `Y1_CPU_MODE_POWERSAVE` (`1`) | 고정 390 MHz (`userspace` 거버너, 최저 1.05 V OPP, 거버너 타이머 웨이크업 없음) |
 | Balanced | `Y1_CPU_MODE_BALANCED` (`2`) | 고정 1001 MHz |
-| Performance | `Y1_CPU_MODE_PERFORMANCE` (`3`) | 고정 1196 MHz |
+| Performance | `Y1_CPU_MODE_PERFORMANCE` (`3`) | 고정 1209 MHz |
 | Turbo | `Y1_CPU_MODE_TURBO` (`4`) | 고정 1300 MHz |
 
 - `y1_cpu_set_dual_core(bool dual_core)`는 `/sys/devices/system/cpu/cpu1/online`을 통해 CPU1을 활성화하거나 오프라인합니다.

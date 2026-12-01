@@ -32,7 +32,124 @@
 #include <dlfcn.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <errno.h>
+#include <signal.h>
 #include <sys/stat.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <sys/syscall.h>
+#include <sys/sysmacros.h>
+
+/* =========================================================================
+ * MT6572 Hardware Video Decoder (/dev/Vcodec + Bionic y1_vdec_hw helper)
+ * ========================================================================= */
+#define MTK_VCODEC_DEV      "/dev/Vcodec"
+#define MTK_M4U_DEV         "/dev/M4U_device"
+#define MTK_VCODEC_KO       "/mnt/sdcard/.system/mtk_bionic/vcodec_kernel_driver.ko"
+#define MTK_BIONIC_HELPER   "/mnt/sdcard/.system/mtk_bionic/bin/y1_vdec_hw"
+#define MTK_BIONIC_LINKER   "/mnt/sdcard/.system/mtk_bionic/bin/linker"
+#define MTK_BIONIC_LIBDIR   "/mnt/sdcard/.system/mtk_bionic/lib"
+#define MTK_BIONIC_DRV      "/mnt/sdcard/.system/mtk_bionic/lib/libvcodecdrv.so"
+
+#define VDEC_IPC_MAGIC      0x59315648U /* "Y1VH" */
+#define VDEC_CMD_INIT       1
+#define VDEC_CMD_DECODE     2
+#define VDEC_CMD_FLUSH      3
+#define VDEC_CMD_CLOSE      4
+
+#define VDEC_SHM_MAX_PKT    (512 * 1024)
+#define VDEC_SHM_MAX_YUV    (1280 * 736 * 3 / 2)
+#define VDEC_SHM_TOTAL_SZ   (VDEC_SHM_MAX_PKT + VDEC_SHM_MAX_YUV)
+
+struct vdec_ipc_req {
+    uint32_t magic;
+    uint32_t cmd;
+    uint32_t pkt_size;
+    int64_t  pts_ms;
+};
+
+struct vdec_ipc_rsp {
+    uint32_t magic;
+    int32_t  status;    /* 0 = ok/no frame, 1 = frame ready, <0 = error */
+    uint32_t width;
+    uint32_t height;
+    uint32_t y_stride;
+    uint32_t uv_stride;
+    uint32_t buf_height;
+    int64_t  pts_ms;
+};
+
+static int g_mtk_hw_vdec_checked = 0;
+static int g_mtk_hw_vdec_avail   = 0;
+static uint32_t g_hw_shm_seq     = 0;
+
+static void ensure_mtk_vcodec_module_loaded(void)
+{
+    if (access(MTK_VCODEC_DEV, F_OK) == 0)
+        return;
+
+    int kofd = open(MTK_VCODEC_KO, O_RDONLY | O_CLOEXEC);
+    if (kofd >= 0) {
+        struct stat st;
+        if (fstat(kofd, &st) == 0 && st.st_size > 0 && st.st_size < (2 * 1024 * 1024)) {
+            void *buf = malloc((size_t)st.st_size);
+            if (buf) {
+                ssize_t rd = read(kofd, buf, (size_t)st.st_size);
+                if (rd == st.st_size) {
+                    (void)syscall(SYS_init_module, buf, (unsigned long)st.st_size, "");
+                }
+                free(buf);
+            }
+        }
+        close(kofd);
+    }
+
+    /* If devtmpfs didn't auto-create /dev/Vcodec, look up its major in /proc/devices */
+    if (access(MTK_VCODEC_DEV, F_OK) != 0) {
+        FILE *fp = fopen("/proc/devices", "r");
+        if (fp) {
+            char line[128];
+            int in_char = 0;
+            while (fgets(line, sizeof(line), fp)) {
+                if (strncmp(line, "Character devices:", 18) == 0) { in_char = 1; continue; }
+                if (strncmp(line, "Block devices:", 14) == 0) { in_char = 0; continue; }
+                if (in_char) {
+                    int maj = 0;
+                    char name[64] = {0};
+                    if (sscanf(line, " %d %63s", &maj, name) == 2 &&
+                        (strcmp(name, "Vcodec") == 0 || strcmp(name, "vcodec") == 0)) {
+                        (void)mknod(MTK_VCODEC_DEV, S_IFCHR | 0666, makedev((unsigned int)maj, 0));
+                        break;
+                    }
+                }
+            }
+            fclose(fp);
+        }
+    }
+    (void)chmod(MTK_VCODEC_DEV, 0666);
+    (void)chmod(MTK_M4U_DEV, 0666);
+    (void)chmod("/dev/ashmem", 0666);
+    (void)chmod("/dev/devmap", 0666);
+}
+
+int y1vid_has_hw_vdec(void)
+{
+    if (!g_mtk_hw_vdec_checked) {
+        g_mtk_hw_vdec_checked = 1;
+        ensure_mtk_vcodec_module_loaded();
+        int fd = open(MTK_VCODEC_DEV, O_RDWR | O_CLOEXEC);
+        if (fd >= 0) {
+            close(fd);
+            if (access(MTK_BIONIC_HELPER, X_OK) == 0 &&
+                access(MTK_BIONIC_LINKER, X_OK) == 0 &&
+                access(MTK_BIONIC_DRV, R_OK) == 0) {
+                g_mtk_hw_vdec_avail = 1;
+            }
+        }
+    }
+    return g_mtk_hw_vdec_avail;
+}
 
 #if defined(__has_include) && __has_include("y1_video_lib.h")
 #include "y1_video_lib.h"
@@ -455,47 +572,11 @@ void ff_h264dsp_init_x86(void *c, int bit_depth, int chroma_format_idc)
 
 void ff_h264qpel_init_arm(void *c, int bit_depth)
 {
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
-    if (bit_depth != 8 || !c) return;
-    qpel_mc_func (*put)[16] = (qpel_mc_func (*)[16])c;
-    qpel_mc_func (*avg)[16] = (qpel_mc_func (*)[16])((uint8_t *)c + 256);
-
-    for (int sub = 0; sub < 16; sub++) {
-        int x = sub & 3;
-        int y = (sub >> 2) & 3;
-        if (x == 0 && y == 0) {
-            put[0][sub] = neon_put_pixels16;
-            put[1][sub] = neon_put_pixels8;
-            put[2][sub] = neon_put_pixels4;
-            avg[0][sub] = neon_avg_pixels16;
-            avg[1][sub] = neon_avg_pixels8;
-            avg[2][sub] = neon_avg_pixels4;
-        } else if (y == 0) {
-            put[0][sub] = neon_put_qpel16_h;
-            put[1][sub] = neon_put_qpel8_h;
-            put[2][sub] = neon_put_qpel4_h;
-            avg[0][sub] = neon_avg_qpel16_h;
-            avg[1][sub] = neon_avg_qpel8_h;
-            avg[2][sub] = neon_avg_qpel4_h;
-        } else if (x == 0) {
-            put[0][sub] = neon_put_qpel16_v;
-            put[1][sub] = neon_put_qpel8_v;
-            put[2][sub] = neon_put_qpel4_v;
-            avg[0][sub] = neon_avg_qpel16_v;
-            avg[1][sub] = neon_avg_qpel8_v;
-            avg[2][sub] = neon_avg_qpel4_v;
-        } else {
-            put[0][sub] = neon_put_qpel16_hv;
-            put[1][sub] = neon_put_qpel8_hv;
-            put[2][sub] = neon_put_qpel4_hv;
-            avg[0][sub] = neon_avg_qpel16_hv;
-            avg[1][sub] = neon_avg_qpel8_hv;
-            avg[2][sub] = neon_avg_qpel4_hv;
-        }
-    }
-#else
-    (void)c; (void)bit_depth;
-#endif
+    /* Keep FFmpeg's spec-compliant 6-tap H.264 quarter-pel motion compensation
+     * (the previous 2-tap vrhaddq_u8 approximation caused severe smearing/drift
+     * across P/B frames in software fallback mode). */
+    (void)c;
+    (void)bit_depth;
 }
 
 void ff_h264qpel_init_mips(void *c, int bit_depth) { (void)c; (void)bit_depth; }
@@ -1681,6 +1762,19 @@ struct y1vid_context {
     uint8_t *pkt_buf;
     size_t   pkt_buf_cap;
 
+    /* MT6572 Hardware Video Decoder (Bionic y1_vdec_hw child process) */
+    int      use_hw_vdec;
+    pid_t    hw_pid;
+    int      hw_to_child_fd;
+    int      hw_from_child_fd;
+    uint8_t *hw_shm;
+    char     hw_shm_path[128];
+    int      hw_last_w;
+    int      hw_last_h;
+    int      hw_last_y_stride;
+    int      hw_last_uv_stride;
+    int      hw_last_buf_h;
+
     /* Built-in FAAD2 AAC decoder handle */
     NeAACDecHandle aac_dec;
     uint32_t       aac_samplerate;
@@ -1809,6 +1903,56 @@ static void fast_downscale_yuv420p_to_rgb565(const y1vid_ctx *ctx,
         }
 
         int dx = x_start;
+        int avg_h2 = (ctx->last_src_w >= out_w * 2) ? 1 : 0;
+        int max_sx = ctx->last_src_w > 1 ? (ctx->last_src_w - 2) : 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+        /* ARM NEON 8-pixel SIMD YUV420P -> RGB565 fast downscaler for 720p on MT6572 */
+        const int16x8_t c_128 = vdupq_n_s16(128);
+        const int16x8_t c_rv  = vdupq_n_s16(90);   /* 1.402 * 64 */
+        const int16x8_t c_gu  = vdupq_n_s16(-22);  /* -0.344 * 64 */
+        const int16x8_t c_gv  = vdupq_n_s16(-46);  /* -0.714 * 64 */
+        const int16x8_t c_bu  = vdupq_n_s16(113);  /* 1.772 * 64 */
+        const int16x8_t c_0   = vdupq_n_s16(0);
+        const int16x8_t c_255 = vdupq_n_s16(255);
+        for (; dx + 7 < x_end; dx += 8) {
+            uint8_t yv[8], uv[8], vv[8];
+            if (avg_h2) {
+                for (int k = 0; k < 8; k++) {
+                    int sx = x_map[dx + k];
+                    int cx = sx >> 1;
+                    int sx2 = sx < max_sx ? (sx + 1) : sx;
+                    yv[k] = (uint8_t)((y_row[sx] + y_row[sx2] + 1) >> 1);
+                    uv[k] = u_row[cx];
+                    vv[k] = v_row[cx];
+                }
+            } else {
+                for (int k = 0; k < 8; k++) {
+                    int sx = x_map[dx + k];
+                    int cx = sx >> 1;
+                    yv[k] = y_row[sx];
+                    uv[k] = u_row[cx];
+                    vv[k] = v_row[cx];
+                }
+            }
+            int16x8_t y16 = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(yv)));
+            int16x8_t u16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(uv))), c_128);
+            int16x8_t v16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(vv))), c_128);
+
+            int16x8_t r16 = vaddq_s16(y16, vshrq_n_s16(vmulq_s16(v16, c_rv), 6));
+            int16x8_t g16 = vaddq_s16(y16, vshrq_n_s16(vmlaq_s16(vmulq_s16(u16, c_gu), v16, c_gv), 6));
+            int16x8_t b16 = vaddq_s16(y16, vshrq_n_s16(vmulq_s16(u16, c_bu), 6));
+
+            uint16x8_t r = vreinterpretq_u16_s16(vminq_s16(vmaxq_s16(r16, c_0), c_255));
+            uint16x8_t g = vreinterpretq_u16_s16(vminq_s16(vmaxq_s16(g16, c_0), c_255));
+            uint16x8_t b = vreinterpretq_u16_s16(vminq_s16(vmaxq_s16(b16, c_0), c_255));
+
+            uint16x8_t rgb565 = vorrq_u16(
+                vorrq_u16(vshlq_n_u16(vshrq_n_u16(r, 3), 11),
+                          vshlq_n_u16(vshrq_n_u16(g, 2), 5)),
+                vshrq_n_u16(b, 3));
+            vst1q_u16(dst_row + dx, rgb565);
+        }
+#endif
         for (; dx + 1 < x_end; dx += 2) {
             int sx0 = x_map[dx];
             int sx1 = x_map[dx + 1];
@@ -1869,6 +2013,291 @@ static void blit_decoded_avframe(y1vid_ctx *ctx, void *v_frame, uint16_t *rgb565
 
     fast_downscale_yuv420p_to_rgb565(ctx, y_plane, u_plane, v_plane,
                                      y_stride, u_stride, v_stride,
+                                     rgb565_buf, ctx->out_w, ctx->out_h,
+                                     ctx->dst_x, ctx->dst_y,
+                                     ctx->scaled_w, ctx->scaled_h);
+}
+
+/* =========================================================================
+ * MT6572 Hardware Video Decoder IPC Bridge (Bionic y1_vdec_hw child)
+ * ========================================================================= */
+static int hw_read_full(int fd, void *buf, size_t n)
+{
+    uint8_t *p = (uint8_t *)buf;
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = read(fd, p + got, n - got);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (r == 0) return -1;
+        got += (size_t)r;
+    }
+    return 0;
+}
+
+static int hw_write_full(int fd, const void *buf, size_t n)
+{
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t sent = 0;
+    while (sent < n) {
+        ssize_t w = write(fd, p + sent, n - sent);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (w == 0) return -1;
+        sent += (size_t)w;
+    }
+    return 0;
+}
+
+static void hw_vdec_close(y1vid_ctx *ctx)
+{
+    if (!ctx) return;
+
+    if (ctx->hw_pid > 0) {
+        if (ctx->hw_to_child_fd >= 0) {
+            struct vdec_ipc_req req;
+            memset(&req, 0, sizeof(req));
+            req.magic = VDEC_IPC_MAGIC;
+            req.cmd   = VDEC_CMD_CLOSE;
+            (void)hw_write_full(ctx->hw_to_child_fd, &req, sizeof(req));
+            close(ctx->hw_to_child_fd);
+            ctx->hw_to_child_fd = -1;
+        }
+        if (ctx->hw_from_child_fd >= 0) {
+            close(ctx->hw_from_child_fd);
+            ctx->hw_from_child_fd = -1;
+        }
+        int reaped = 0;
+        for (int i = 0; i < 20; i++) {
+            int st = 0;
+            if (waitpid(ctx->hw_pid, &st, WNOHANG) == ctx->hw_pid) {
+                reaped = 1;
+                break;
+            }
+            usleep(5000);
+        }
+        if (!reaped) {
+            kill(ctx->hw_pid, SIGKILL);
+            waitpid(ctx->hw_pid, NULL, 0);
+        }
+        ctx->hw_pid = 0;
+    } else {
+        if (ctx->hw_to_child_fd >= 0) {
+            close(ctx->hw_to_child_fd);
+            ctx->hw_to_child_fd = -1;
+        }
+        if (ctx->hw_from_child_fd >= 0) {
+            close(ctx->hw_from_child_fd);
+            ctx->hw_from_child_fd = -1;
+        }
+    }
+
+    if (ctx->hw_shm && ctx->hw_shm != MAP_FAILED) {
+        munmap(ctx->hw_shm, VDEC_SHM_TOTAL_SZ);
+        ctx->hw_shm = NULL;
+    }
+    if (ctx->hw_shm_path[0]) {
+        unlink(ctx->hw_shm_path);
+        ctx->hw_shm_path[0] = '\0';
+    }
+    ctx->use_hw_vdec = 0;
+}
+
+static void hw_vdec_log(const char *msg)
+{
+    size_t n = strlen(msg);
+    int kfd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
+    if (kfd >= 0) {
+        (void)!write(kfd, msg, n);
+        close(kfd);
+    }
+    int lfd = open("/mnt/sdcard/.system/y1_vdec.log", O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
+    if (lfd >= 0) {
+        (void)!write(lfd, msg, n);
+        close(lfd);
+    }
+}
+
+static int hw_vdec_open(y1vid_ctx *ctx, const uint8_t *extradata, int extradata_len)
+{
+    if (!ctx || ctx->out_w < 240)
+        return -1;
+
+    /* Reset per-open diagnostic log */
+    int tfd = open("/mnt/sdcard/.system/y1_vdec.log", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+    if (tfd >= 0) close(tfd);
+
+    char lbuf[256];
+    if (!extradata || extradata_len <= 0 || extradata_len > VDEC_SHM_MAX_PKT) {
+        snprintf(lbuf, sizeof(lbuf), "[liby1video] HW skip: bad extradata_len=%d\n", extradata_len);
+        hw_vdec_log(lbuf);
+        return -1;
+    }
+    if (!y1vid_has_hw_vdec()) {
+        int vfd = open(MTK_VCODEC_DEV, O_RDWR | O_CLOEXEC);
+        int v_err = (vfd < 0) ? errno : 0;
+        if (vfd >= 0) close(vfd);
+        snprintf(lbuf, sizeof(lbuf),
+            "[liby1video] HW unavailable: /dev/Vcodec(err=%d) helper=%d linker=%d drv=%d\n",
+            v_err, access(MTK_BIONIC_HELPER, X_OK), access(MTK_BIONIC_LINKER, X_OK), access(MTK_BIONIC_DRV, R_OK));
+        hw_vdec_log(lbuf);
+        return -1;
+    }
+
+    ctx->hw_to_child_fd = -1;
+    ctx->hw_from_child_fd = -1;
+
+    snprintf(ctx->hw_shm_path, sizeof(ctx->hw_shm_path),
+             "/tmp/y1_vdec_%d_%u.shm", (int)getpid(), ++g_hw_shm_seq);
+    int shm_fd = open(ctx->hw_shm_path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (shm_fd < 0) {
+        ctx->hw_shm_path[0] = '\0';
+        return -1;
+    }
+    if (ftruncate(shm_fd, VDEC_SHM_TOTAL_SZ) != 0) {
+        close(shm_fd);
+        unlink(ctx->hw_shm_path);
+        ctx->hw_shm_path[0] = '\0';
+        return -1;
+    }
+    ctx->hw_shm = (uint8_t *)mmap(NULL, VDEC_SHM_TOTAL_SZ, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
+    close(shm_fd);
+    if (ctx->hw_shm == MAP_FAILED) {
+        ctx->hw_shm = NULL;
+        unlink(ctx->hw_shm_path);
+        ctx->hw_shm_path[0] = '\0';
+        return -1;
+    }
+
+    int p_to[2], p_from[2];
+    if (pipe(p_to) != 0) {
+        hw_vdec_close(ctx);
+        return -1;
+    }
+    if (pipe(p_from) != 0) {
+        close(p_to[0]); close(p_to[1]);
+        hw_vdec_close(ctx);
+        return -1;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(p_to[0]); close(p_to[1]);
+        close(p_from[0]); close(p_from[1]);
+        hw_vdec_close(ctx);
+        return -1;
+    }
+
+    if (pid == 0) {
+        dup2(p_to[0], 0);
+        dup2(p_from[1], 1);
+        close(p_to[0]); close(p_to[1]);
+        close(p_from[0]); close(p_from[1]);
+        int errfd = open("/mnt/sdcard/.system/y1_vdec.log", O_WRONLY | O_CREAT | O_APPEND, 0666);
+        if (errfd < 0) errfd = open("/dev/null", O_WRONLY);
+        if (errfd >= 0) {
+            dup2(errfd, 2);
+            if (errfd > 2) close(errfd);
+        }
+        char *argv[] = { (char *)MTK_BIONIC_HELPER, ctx->hw_shm_path, NULL };
+        char *envp[] = { (char *)("LD_LIBRARY_PATH=" MTK_BIONIC_LIBDIR), NULL };
+        execve(MTK_BIONIC_HELPER, argv, envp);
+        _exit(127);
+    }
+
+    close(p_to[0]);
+    close(p_from[1]);
+    ctx->hw_pid = pid;
+    ctx->hw_to_child_fd = p_to[1];
+    ctx->hw_from_child_fd = p_from[0];
+
+    /* Send SPS/PPS extradata to initialize MT6572 HW H.264 decoder */
+    memcpy(ctx->hw_shm, extradata, (size_t)extradata_len);
+    struct vdec_ipc_req req;
+    memset(&req, 0, sizeof(req));
+    req.magic    = VDEC_IPC_MAGIC;
+    req.cmd      = VDEC_CMD_INIT;
+    req.pkt_size = (uint32_t)extradata_len;
+
+    struct vdec_ipc_rsp rsp;
+    memset(&rsp, 0, sizeof(rsp));
+    int wrc = hw_write_full(ctx->hw_to_child_fd, &req, sizeof(req));
+    int rrc = (wrc == 0) ? hw_read_full(ctx->hw_from_child_fd, &rsp, sizeof(rsp)) : -1;
+    if (wrc != 0 || rrc != 0 || rsp.magic != VDEC_IPC_MAGIC || rsp.status != 0) {
+        int wst = 0;
+        pid_t wp = 0;
+        for (int wi = 0; wi < 10; wi++) {
+            wp = waitpid(ctx->hw_pid, &wst, WNOHANG);
+            if (wp != 0) break;
+            usleep(5000);
+        }
+        snprintf(lbuf, sizeof(lbuf),
+            "[liby1video] HW VDEC init failed (wrc=%d rrc=%d magic=0x%x status=%d wp=%d wst=0x%x); using SW\n",
+            wrc, rrc, rsp.magic, rsp.status, (int)wp, wst);
+        hw_vdec_log(lbuf);
+        hw_vdec_close(ctx);
+        return -1;
+    }
+
+    ctx->use_hw_vdec = 1;
+    ctx->hw_last_w = (int)rsp.width;
+    ctx->hw_last_h = (int)rsp.height;
+    ctx->hw_last_y_stride = (int)rsp.y_stride;
+    ctx->hw_last_uv_stride = (int)rsp.uv_stride;
+    ctx->hw_last_buf_h = (int)rsp.buf_height;
+    snprintf(lbuf, sizeof(lbuf),
+        "[liby1video] MT6572 HW VDEC active (%dx%d stride=%d bh=%d)\n",
+        ctx->hw_last_w, ctx->hw_last_h, ctx->hw_last_y_stride, ctx->hw_last_buf_h);
+    hw_vdec_log(lbuf);
+    return 0;
+}
+
+static void hw_vdec_flush(y1vid_ctx *ctx)
+{
+    if (!ctx || !ctx->use_hw_vdec) return;
+    struct vdec_ipc_req req;
+    memset(&req, 0, sizeof(req));
+    req.magic = VDEC_IPC_MAGIC;
+    req.cmd   = VDEC_CMD_FLUSH;
+    struct vdec_ipc_rsp rsp;
+    memset(&rsp, 0, sizeof(rsp));
+    if (hw_write_full(ctx->hw_to_child_fd, &req, sizeof(req)) != 0 ||
+        hw_read_full(ctx->hw_from_child_fd, &rsp, sizeof(rsp)) != 0 ||
+        rsp.magic != VDEC_IPC_MAGIC) {
+        hw_vdec_close(ctx);
+    }
+}
+
+static void blit_hw_yuv_frame(y1vid_ctx *ctx, uint16_t *rgb565_buf)
+{
+    if (!ctx || !ctx->hw_shm || !rgb565_buf) return;
+    int src_w    = ctx->hw_last_w > 0 ? ctx->hw_last_w : ctx->meta.width;
+    int src_h    = ctx->hw_last_h > 0 ? ctx->hw_last_h : ctx->meta.height;
+    int y_stride = ctx->hw_last_y_stride > 0 ? ctx->hw_last_y_stride : ((src_w + 15) & ~15);
+    int uv_stride = ctx->hw_last_uv_stride > 0 ? ctx->hw_last_uv_stride : (y_stride / 2);
+    int buf_h    = ctx->hw_last_buf_h > 0 ? ctx->hw_last_buf_h : ((src_h + 15) & ~15);
+    if (src_w <= 0 || src_h <= 0) return;
+
+    ctx->meta.width = src_w;
+    ctx->meta.height = src_h;
+    if (src_w != ctx->last_src_w || src_h != ctx->last_src_h) {
+        ctx->last_src_w = src_w;
+        ctx->last_src_h = src_h;
+        compute_scaling_rect(ctx, src_w, src_h, ctx->out_w, ctx->out_h, ctx->scale_mode,
+                             &ctx->dst_x, &ctx->dst_y, &ctx->scaled_w, &ctx->scaled_h);
+    }
+
+    const uint8_t *y_plane = ctx->hw_shm + VDEC_SHM_MAX_PKT;
+    size_t y_sz = (size_t)y_stride * (size_t)buf_h;
+    const uint8_t *u_plane = y_plane + y_sz;
+    const uint8_t *v_plane = u_plane + (y_sz / 4);
+
+    fast_downscale_yuv420p_to_rgb565(ctx, y_plane, u_plane, v_plane,
+                                     y_stride, uv_stride, uv_stride,
                                      rgb565_buf, ctx->out_w, ctx->out_h,
                                      ctx->dst_x, ctx->dst_y,
                                      ctx->scaled_w, ctx->scaled_h);
@@ -2304,9 +2733,9 @@ y1vid_ctx* y1vid_open(const char *path, int out_w, int out_h, int scale_mode, in
         free(ctx);
         return NULL;
     }
-    ctx->v_io_buf = malloc(256 * 1024);
+    ctx->v_io_buf = malloc(512 * 1024);
     if (ctx->v_io_buf) {
-        setvbuf(ctx->fp, (char *)ctx->v_io_buf, _IOFBF, 256 * 1024);
+        setvbuf(ctx->fp, (char *)ctx->v_io_buf, _IOFBF, 512 * 1024);
     }
 
     uint8_t magic[12];
@@ -2351,8 +2780,8 @@ y1vid_ctx* y1vid_open(const char *path, int out_w, int out_h, int scale_mode, in
     }
 
     if (ctx->meta.fps_x100 <= 0) ctx->meta.fps_x100 = 3000;
-    if (ctx->meta.width <= 0)    ctx->meta.width = 1920;
-    if (ctx->meta.height <= 0)   ctx->meta.height = 1080;
+    if (ctx->meta.width <= 0)    ctx->meta.width = 1280;
+    if (ctx->meta.height <= 0)   ctx->meta.height = 720;
     fill_fallback_meta_from_path(path, &ctx->meta);
 
     compute_scaling_rect(ctx, ctx->meta.width, ctx->meta.height,
@@ -2384,8 +2813,8 @@ y1vid_ctx* y1vid_open(const char *path, int out_w, int out_h, int scale_mode, in
     *(int *)(vctx_bytes + 0x5c) |= 0x00008000;
     *(int *)(vctx_bytes + 0x60) |= 0x00000001;
     *(int *)(vctx_bytes + 0x320) = 1;
-    *(int *)(vctx_bytes + 0x344) = AVDISCARD_ALL;
-    *(int *)(vctx_bytes + 0x348) = AVDISCARD_NONREF;
+    *(int *)(vctx_bytes + 0x344) = AVDISCARD_NONREF;
+    *(int *)(vctx_bytes + 0x348) = AVDISCARD_DEFAULT;
 
     const uint8_t *v_ext = ctx->is_mkv ? ctx->mkv.v_extradata : ctx->v_mp4.extradata;
     int v_ext_len        = ctx->is_mkv ? ctx->mkv.v_extradata_len : ctx->v_mp4.extradata_len;
@@ -2398,10 +2827,9 @@ y1vid_ctx* y1vid_open(const char *path, int out_w, int out_h, int scale_mode, in
         }
     }
 
-    /* Skip in-loop deblocking filter and non-ref IDCT for 360p LCD downscaling on MT6572
-     * (cuts Cortex-A7 H.264 decode time by ~35-40% with no visible loss at 480x360) */
-    av_opt_set_int(ctx->v_ctx, "skip_loop_filter", AVDISCARD_ALL, 0);
-    av_opt_set_int(ctx->v_ctx, "skip_idct", AVDISCARD_NONREF, 0);
+    /* Only skip in-loop deblocking on non-reference B-frames (keep reference frames clean!) */
+    av_opt_set_int(ctx->v_ctx, "skip_loop_filter", AVDISCARD_NONREF, 0);
+    av_opt_set_int(ctx->v_ctx, "skip_idct", AVDISCARD_DEFAULT, 0);
 
     if (avcodec_open2(ctx->v_ctx, codec, NULL) < 0) {
         av_free(ctx->v_ctx);
@@ -2416,9 +2844,9 @@ y1vid_ctx* y1vid_open(const char *path, int out_w, int out_h, int scale_mode, in
         return NULL;
     }
 
-    ctx->raw_buf_cap = 256 * 1024;
+    ctx->raw_buf_cap = 512 * 1024;
     ctx->raw_buf = malloc(ctx->raw_buf_cap);
-    ctx->pkt_buf_cap = 256 * 1024;
+    ctx->pkt_buf_cap = 512 * 1024;
     ctx->pkt_buf = malloc(ctx->pkt_buf_cap);
     ctx->need_sps_pps = 1;
 
@@ -2434,6 +2862,10 @@ y1vid_ctx* y1vid_open(const char *path, int out_w, int out_h, int scale_mode, in
         int got_dummy = 0;
         avcodec_decode_video2(ctx->v_ctx, ctx->v_frame, &got_dummy, avpkt);
     }
+
+    /* Try opening MT6572 Hardware Video Decoder (Bionic y1_vdec_hw -> /dev/Vcodec);
+     * falls back cleanly to the already-initialized FFmpeg SW decoder if unavailable. */
+    (void)hw_vdec_open(ctx, v_ext, v_ext_len);
 
     /* Initialize Built-in FAAD2 AAC Audio Decoder when audio output is requested */
     if (ctx->out_audio_sampr > 0) {
@@ -2514,7 +2946,10 @@ int y1vid_decode_video(y1vid_ctx *ctx, uint16_t *rgb565_buf, int64_t *pts_ms, in
         if (!ctx->has_decoded_frame)
             return -1;
         if (pts_ms) *pts_ms = ctx->cur_pos_ms;
-        blit_decoded_avframe(ctx, ctx->v_frame, rgb565_buf);
+        if (ctx->use_hw_vdec)
+            blit_hw_yuv_frame(ctx, rgb565_buf);
+        else
+            blit_decoded_avframe(ctx, ctx->v_frame, rgb565_buf);
         return 1;
     }
 
@@ -2522,8 +2957,8 @@ int y1vid_decode_video(y1vid_ctx *ctx, uint16_t *rgb565_buf, int64_t *pts_ms, in
     int do_blit     = (drop_nonref == 2 || drop_nonref == 3) ? 0 : 1;
 
     uint8_t *vctx_bytes = (uint8_t *)ctx->v_ctx;
-    *(int *)(vctx_bytes + 0x344) = AVDISCARD_ALL;
-    *(int *)(vctx_bytes + 0x348) = AVDISCARD_NONREF;
+    *(int *)(vctx_bytes + 0x344) = AVDISCARD_NONREF;
+    *(int *)(vctx_bytes + 0x348) = AVDISCARD_DEFAULT;
     *(int *)(vctx_bytes + 0x34c) = skip_nonref ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
 
     av_opt_set_int(ctx->v_ctx, "skip_frame",
@@ -2577,6 +3012,35 @@ int y1vid_decode_video(y1vid_ctx *ctx, uint16_t *rgb565_buf, int64_t *pts_ms, in
         }
 
         if (!have_pkt) {
+            if (ctx->use_hw_vdec) {
+                struct vdec_ipc_req req;
+                memset(&req, 0, sizeof(req));
+                req.magic    = VDEC_IPC_MAGIC;
+                req.cmd      = VDEC_CMD_DECODE;
+                req.pkt_size = 0;
+                req.pts_ms   = ctx->cur_pos_ms;
+                struct vdec_ipc_rsp rsp;
+                memset(&rsp, 0, sizeof(rsp));
+                if (hw_write_full(ctx->hw_to_child_fd, &req, sizeof(req)) == 0 &&
+                    hw_read_full(ctx->hw_from_child_fd, &rsp, sizeof(rsp)) == 0 &&
+                    rsp.magic == VDEC_IPC_MAGIC && rsp.status == 1) {
+                    int step_ms = ctx->meta.fps_x100 > 0 ? (100000 / ctx->meta.fps_x100) : 33;
+                    ctx->cur_pos_ms += step_ms;
+                    ctx->hw_last_w = (int)rsp.width;
+                    ctx->hw_last_h = (int)rsp.height;
+                    ctx->hw_last_y_stride = (int)rsp.y_stride;
+                    ctx->hw_last_uv_stride = (int)rsp.uv_stride;
+                    ctx->hw_last_buf_h = (int)rsp.buf_height;
+                    ctx->has_decoded_frame = 1;
+                    if (pts_ms) *pts_ms = ctx->cur_pos_ms;
+                    if (do_blit) blit_hw_yuv_frame(ctx, rgb565_buf);
+                    if (!ctx->is_mkv && ctx->a_mp4.valid)
+                        pump_mp4_audio(ctx, 16);
+                    return 1;
+                }
+                ctx->eof_reached = 1;
+                return 0;
+            }
             /* Flush any delayed B-frames remaining in the H.264 reorder buffer */
             uint8_t avpkt[96];
             memset(avpkt, 0, sizeof(avpkt));
@@ -2602,6 +3066,58 @@ int y1vid_decode_video(y1vid_ctx *ctx, uint16_t *rgb565_buf, int64_t *pts_ms, in
 
         if (!ctx->is_mkv && ctx->a_mp4.valid) {
             pump_mp4_audio(ctx, 16);
+        }
+
+        /* Primary path: MT6572 Hardware Video Decoder (/dev/Vcodec via y1_vdec_hw) */
+        if (ctx->use_hw_vdec && pkt_size <= VDEC_SHM_MAX_PKT) {
+            memcpy(ctx->hw_shm, ctx->pkt_buf, (size_t)pkt_size);
+            struct vdec_ipc_req req;
+            memset(&req, 0, sizeof(req));
+            req.magic    = VDEC_IPC_MAGIC;
+            req.cmd      = VDEC_CMD_DECODE;
+            req.pkt_size = (uint32_t)pkt_size;
+            req.pts_ms   = pkt_dts_ms;
+
+            struct vdec_ipc_rsp rsp;
+            memset(&rsp, 0, sizeof(rsp));
+            if (hw_write_full(ctx->hw_to_child_fd, &req, sizeof(req)) == 0 &&
+                hw_read_full(ctx->hw_from_child_fd, &rsp, sizeof(rsp)) == 0 &&
+                rsp.magic == VDEC_IPC_MAGIC && rsp.status >= 0) {
+                if (rsp.status == 0) {
+                    if (!ctx->first_frame_out && ctx->reorder_packets < 3)
+                        ctx->reorder_packets++;
+                    continue;
+                }
+                if (!ctx->first_frame_out) {
+                    int step_ms = ctx->meta.fps_x100 > 0 ? (100000 / ctx->meta.fps_x100) : 33;
+                    ctx->reorder_delay_ms = (int64_t)ctx->reorder_packets * step_ms;
+                    ctx->first_frame_out = 1;
+                }
+                int64_t adj_pts = pkt_dts_ms - ctx->reorder_delay_ms;
+                if (adj_pts < 0) adj_pts = 0;
+                ctx->cur_pos_ms = adj_pts;
+                ctx->hw_last_w = (int)rsp.width;
+                ctx->hw_last_h = (int)rsp.height;
+                ctx->hw_last_y_stride = (int)rsp.y_stride;
+                ctx->hw_last_uv_stride = (int)rsp.uv_stride;
+                ctx->hw_last_buf_h = (int)rsp.buf_height;
+                ctx->has_decoded_frame = 1;
+                if (pts_ms) *pts_ms = ctx->cur_pos_ms;
+                if (do_blit) {
+                    blit_hw_yuv_frame(ctx, rgb565_buf);
+                }
+                return 1;
+            }
+            /* Fatal HW VDEC error: cleanly close helper and fall back to SW H.264 */
+            {
+                char lbuf[128];
+                snprintf(lbuf, sizeof(lbuf),
+                    "[liby1video] HW decode runtime fallback (magic=0x%x status=%d)\n",
+                    rsp.magic, rsp.status);
+                hw_vdec_log(lbuf);
+            }
+            hw_vdec_close(ctx);
+            ctx->need_sps_pps = 1;
         }
 
         uint8_t avpkt[96];
@@ -2690,6 +3206,9 @@ int y1vid_seek(y1vid_ctx *ctx, int64_t target_ms)
     ctx->v_file_pos = UINT64_MAX;
     ctx->a_file_pos = UINT64_MAX;
 
+    if (ctx->use_hw_vdec) {
+        hw_vdec_flush(ctx);
+    }
     if (ctx->v_ctx) {
         avcodec_flush_buffers(ctx->v_ctx);
     }
@@ -2778,6 +3297,8 @@ void y1vid_get_meta(y1vid_ctx *ctx, struct y1vid_meta *meta_out)
 void y1vid_close(y1vid_ctx *ctx)
 {
     if (!ctx) return;
+
+    hw_vdec_close(ctx);
 
     if (ctx->v_ctx) {
         uint8_t *vctx_bytes = (uint8_t *)ctx->v_ctx;

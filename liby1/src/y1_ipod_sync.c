@@ -524,6 +524,10 @@ bool y1_ipod_ensure_device_files(void)
     mkdir_p(IPOD_ITUNES_DIR);
     mkdir_p(IPOD_MUSIC_DIR);
     mkdir_p(IPOD_ARTWORK_DIR);
+    mkdir_p(SD_ROOT "/Photos");
+    mkdir_p(SD_ROOT "/Photos/Thumbs");
+    mkdir_p(IPOD_CONTROL_DIR "/Photos");
+    mkdir_p(IPOD_CONTROL_DIR "/Photos/Thumbs");
     mkdir_p(RB_ALBUMART_DIR);
     mkdir_p(RB_VIDTHUMBS_DIR);
     mkdir_p(RB_PLAYLISTS_DIR);
@@ -584,7 +588,16 @@ bool y1_ipod_ensure_device_files(void)
         }
     }
 
-    if (stat(IPOD_SYSEXT_PATH, &st) != 0 || st.st_size < 256) {
+    bool need_sysext = (stat(IPOD_SYSEXT_PATH, &st) != 0 || st.st_size < 256);
+    if (!need_sysext) {
+        /* Auto-upgrade existing SysInfoExtended from 480p (307200) to 720p (921600) */
+        size_t esz = 0;
+        uint8_t *ebuf = read_entire_file(IPOD_SYSEXT_PATH, &esz);
+        if (!ebuf || strstr((const char *)ebuf, "921600") == NULL)
+            need_sysext = true;
+        free(ebuf);
+    }
+    if (need_sysext) {
         size_t xlen = 0;
         char *xml = render_xml_template(ipod_xml_template, serial, guid, "64", &xlen);
         if (xml) {
@@ -2661,6 +2674,380 @@ bool y1_ipod_native_save_playlist(int pl_idx, const char **track_paths, int trac
     }
     pthread_mutex_unlock(&g_native_lock);
     return ok;
+}
+
+/* =========================================================================
+ * Native iTunes Videos (Movies / TV Shows / Music Videos) API
+ * ========================================================================= */
+int y1_ipod_native_video_count(void)
+{
+    pthread_mutex_lock(&g_native_lock);
+    if (!ensure_native_loaded_locked()) {
+        pthread_mutex_unlock(&g_native_lock);
+        return 0;
+    }
+    int cnt = 0;
+    for (int i = 0; i < g_itdb.track_count; i++) {
+        if (g_itdb.tracks[i].is_video && g_itdb.tracks[i].path[0])
+            cnt++;
+    }
+    pthread_mutex_unlock(&g_native_lock);
+    return cnt;
+}
+
+bool y1_ipod_native_video_get(int idx, struct y1_ipod_video_info *out)
+{
+    if (idx < 0 || !out)
+        return false;
+    pthread_mutex_lock(&g_native_lock);
+    if (!ensure_native_loaded_locked()) {
+        pthread_mutex_unlock(&g_native_lock);
+        return false;
+    }
+    int cur = 0;
+    for (int i = 0; i < g_itdb.track_count; i++) {
+        const struct itdb_track *tr = &g_itdb.tracks[i];
+        if (!tr->is_video || !tr->path[0])
+            continue;
+        if (cur == idx) {
+            memset(out, 0, sizeof(*out));
+            snprintf(out->rb_path, sizeof(out->rb_path), "%s", tr->path);
+            snprintf(out->title, sizeof(out->title), "%s", tr->title ? tr->title : "");
+            snprintf(out->tv_show, sizeof(out->tv_show), "%s", tr->tv_show ? tr->tv_show : "");
+            snprintf(out->artist, sizeof(out->artist), "%s", tr->artist ? tr->artist : "");
+            out->duration_ms = tr->length_ms;
+            out->media_type  = tr->media_type;
+            out->season      = tr->season;
+            out->episode     = tr->episode;
+            out->year        = tr->year;
+            pthread_mutex_unlock(&g_native_lock);
+            return true;
+        }
+        cur++;
+    }
+    pthread_mutex_unlock(&g_native_lock);
+    return false;
+}
+
+/* =========================================================================
+ * Native iTunes Photo Database (/Photos/Photo Database + Thumbs/F*.ithmb)
+ * ========================================================================= */
+struct ipod_photo_slot {
+    uint32_t photo_id;
+    uint32_t format_id;
+    uint32_t ithmb_offset;
+    uint32_t image_size;
+    uint32_t timestamp;
+    uint16_t width;
+    uint16_t height;
+    char     base_dir[128];
+    char     ithmb_rel[96];
+};
+
+static pthread_mutex_t        g_photo_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct ipod_photo_slot *g_photo_slots = NULL;
+static int                    g_photo_slot_count = 0;
+static time_t                 g_photo_db_mtime = 0;
+static off_t                  g_photo_db_size = 0;
+
+static void reload_photo_db_locked(void)
+{
+    static const char *const db_candidates[][2] = {
+        { SD_ROOT "/Photos/Photo Database",              SD_ROOT "/Photos" },
+        { IPOD_CONTROL_DIR "/Photos/Photo Database",     IPOD_CONTROL_DIR "/Photos" },
+        { NULL, NULL }
+    };
+
+    const char *db_path = NULL;
+    const char *base_dir = NULL;
+    struct stat st;
+    for (int i = 0; db_candidates[i][0]; i++) {
+        if (stat(db_candidates[i][0], &st) == 0 && st.st_size >= 24) {
+            db_path = db_candidates[i][0];
+            base_dir = db_candidates[i][1];
+            break;
+        }
+    }
+
+    if (!db_path) {
+        free(g_photo_slots);
+        g_photo_slots = NULL;
+        g_photo_slot_count = 0;
+        g_photo_db_mtime = 0;
+        g_photo_db_size = 0;
+        return;
+    }
+
+    if (g_photo_slots && st.st_mtime == g_photo_db_mtime && st.st_size == g_photo_db_size)
+        return;
+
+    free(g_photo_slots);
+    g_photo_slots = NULL;
+    g_photo_slot_count = 0;
+    g_photo_db_mtime = st.st_mtime;
+    g_photo_db_size = st.st_size;
+
+    size_t sz = 0;
+    uint8_t *buf = read_entire_file(db_path, &sz);
+    if (!buf || sz < 24 || memcmp(buf, "mhfd", 4) != 0) {
+        free(buf);
+        return;
+    }
+
+    uint32_t fhdr = rd32le(buf + 4);
+    uint32_t sections = rd32le(buf + 20);
+    size_t pos = fhdr;
+    const uint8_t *mhli = NULL;
+    size_t mhli_sz = 0;
+
+    for (uint32_t s = 0; s < sections && pos + 16 <= sz; s++) {
+        const uint8_t *mhsd = buf + pos;
+        if (memcmp(mhsd, "mhsd", 4) != 0) break;
+        uint32_t shdr = rd32le(mhsd + 4);
+        uint32_t stotal = rd32le(mhsd + 8);
+        uint32_t stype = rd32le(mhsd + 12);
+        if (stotal == 0 || pos + stotal > sz || shdr > stotal) break;
+        if (stype == 1) {
+            mhli = buf + pos + shdr;
+            mhli_sz = stotal - shdr;
+            break;
+        }
+        pos += stotal;
+    }
+
+    if (!mhli || mhli_sz < 12 || memcmp(mhli, "mhli", 4) != 0) {
+        free(buf);
+        return;
+    }
+
+    uint32_t lhdr = rd32le(mhli + 4);
+    uint32_t count = rd32le(mhli + 8);
+    if (lhdr < 12 || count == 0 || count > 65536) {
+        free(buf);
+        return;
+    }
+
+    g_photo_slots = (struct ipod_photo_slot *)calloc(count, sizeof(struct ipod_photo_slot));
+    if (!g_photo_slots) {
+        free(buf);
+        return;
+    }
+
+    size_t ipos = lhdr;
+    int found = 0;
+    for (uint32_t i = 0; i < count && ipos + 32 <= mhli_sz; i++) {
+        const uint8_t *mhii = mhli + ipos;
+        if (memcmp(mhii, "mhii", 4) != 0) break;
+        uint32_t ihdr = rd32le(mhii + 4);
+        uint32_t itotal = rd32le(mhii + 8);
+        uint32_t children = rd32le(mhii + 12);
+        if (ihdr < 28 || itotal < ihdr || ipos + itotal > mhli_sz) break;
+
+        uint32_t photo_id = rd32le(mhii + 16);
+        uint32_t ts_mac = (ihdr >= 40) ? rd32le(mhii + 36) : 0;
+        uint32_t ts_unix = (ts_mac > MAC_EPOCH_OFFSET) ? (ts_mac - MAC_EPOCH_OFFSET) : 0;
+
+        struct ipod_photo_slot best;
+        memset(&best, 0, sizeof(best));
+        uint32_t best_area = 0;
+
+        size_t mpos = ihdr;
+        for (uint32_t c = 0; c < children && mpos + 16 <= itotal; c++) {
+            const uint8_t *mhod = mhii + mpos;
+            if (memcmp(mhod, "mhod", 4) != 0) break;
+            uint32_t mhdr = rd32le(mhod + 4);
+            uint32_t mtotal = rd32le(mhod + 8);
+            uint32_t mtype = rd32le(mhod + 12);
+            if (mtotal == 0 || mpos + mtotal > itotal || mhdr > mtotal) break;
+
+            if (mtype == 2 && mhdr + 36 <= mtotal) {
+                const uint8_t *mhni = mhod + mhdr;
+                if (memcmp(mhni, "mhni", 4) == 0) {
+                    uint32_t nhdr = rd32le(mhni + 4);
+                    uint32_t ntotal = rd32le(mhni + 8);
+                    uint32_t nchild = rd32le(mhni + 12);
+                    if (nhdr >= 36 && ntotal >= nhdr && mhdr + ntotal <= mtotal) {
+                        uint32_t fmt = rd32le(mhni + 16);
+                        uint32_t off = rd32le(mhni + 20);
+                        uint32_t isz = rd32le(mhni + 24);
+                        uint16_t h = rd16le(mhni + 32);
+                        uint16_t w = rd16le(mhni + 34);
+
+                        char fname[96] = "";
+                        size_t fnpos = nhdr;
+                        for (uint32_t nc = 0; nc < nchild && fnpos + 16 <= ntotal; nc++) {
+                            const uint8_t *fm = mhni + fnpos;
+                            if (memcmp(fm, "mhod", 4) != 0) break;
+                            uint32_t ftotal = rd32le(fm + 8);
+                            uint32_t ftype = rd32le(fm + 12);
+                            if (ftotal == 0 || fnpos + ftotal > ntotal) break;
+                            if (ftype == 3 && ftotal > 36) {
+                                uint32_t flen = rd32le(fm + 24);
+                                if (flen > ftotal - 36) flen = ftotal - 36;
+                                if (fm[28] == 2) {
+                                    decode_utf16(fm + 36, flen, false, fname, sizeof(fname));
+                                } else {
+                                    size_t cp = flen < sizeof(fname) - 1 ? flen : sizeof(fname) - 1;
+                                    memcpy(fname, fm + 36, cp);
+                                    fname[cp] = '\0';
+                                }
+                                break;
+                            }
+                            fnpos += ftotal;
+                        }
+                        if (!fname[0])
+                            snprintf(fname, sizeof(fname), "Thumbs/F%u_1.ithmb", fmt);
+
+                        const char *rel = fname;
+                        while (*rel == ':' || *rel == '/') rel++;
+
+                        uint32_t area = (uint32_t)w * (uint32_t)h;
+                        if (w > 0 && h > 0 && isz >= (uint32_t)w * h * 2 && area > best_area) {
+                            best_area = area;
+                            best.photo_id = photo_id;
+                            best.format_id = fmt;
+                            best.ithmb_offset = off;
+                            best.image_size = isz;
+                            best.timestamp = ts_unix;
+                            best.width = w;
+                            best.height = h;
+                            snprintf(best.base_dir, sizeof(best.base_dir), "%s", base_dir);
+                            snprintf(best.ithmb_rel, sizeof(best.ithmb_rel), "%s", rel);
+                            for (char *q = best.ithmb_rel; *q; q++) {
+                                if (*q == ':') *q = '/';
+                            }
+                        }
+                    }
+                }
+            }
+            mpos += mtotal;
+        }
+        if (best_area > 0)
+            g_photo_slots[found++] = best;
+        ipos += itotal;
+    }
+
+    free(buf);
+    g_photo_slot_count = found;
+}
+
+int y1_ipod_photo_count(void)
+{
+    pthread_mutex_lock(&g_photo_lock);
+    reload_photo_db_locked();
+    int cnt = g_photo_slot_count;
+    pthread_mutex_unlock(&g_photo_lock);
+    return cnt;
+}
+
+bool y1_ipod_photo_get_info(int idx, struct y1_ipod_photo_info *out)
+{
+    if (idx < 0 || !out) return false;
+    pthread_mutex_lock(&g_photo_lock);
+    reload_photo_db_locked();
+    if (idx >= g_photo_slot_count) {
+        pthread_mutex_unlock(&g_photo_lock);
+        return false;
+    }
+    const struct ipod_photo_slot *s = &g_photo_slots[idx];
+    memset(out, 0, sizeof(*out));
+    out->photo_id  = s->photo_id;
+    out->width     = s->width;
+    out->height    = s->height;
+    out->timestamp = s->timestamp;
+    snprintf(out->name, sizeof(out->name), "Photo %d", idx + 1);
+    pthread_mutex_unlock(&g_photo_lock);
+    return true;
+}
+
+static inline int clamp255_i(int v) { return v < 0 ? 0 : (v > 255 ? 255 : v); }
+
+bool y1_ipod_photo_load_rgb565(int idx, uint16_t **out_rgb565, int *out_w, int *out_h)
+{
+    if (idx < 0 || !out_rgb565 || !out_w || !out_h) return false;
+    *out_rgb565 = NULL;
+    *out_w = 0;
+    *out_h = 0;
+
+    pthread_mutex_lock(&g_photo_lock);
+    reload_photo_db_locked();
+    if (idx >= g_photo_slot_count) {
+        pthread_mutex_unlock(&g_photo_lock);
+        return false;
+    }
+    struct ipod_photo_slot s = g_photo_slots[idx];
+    pthread_mutex_unlock(&g_photo_lock);
+
+    size_t npx = (size_t)s.width * (size_t)s.height;
+    size_t raw_sz = npx * 2U;
+    if (raw_sz == 0 || raw_sz > 8 * 1024 * 1024)
+        return false;
+
+    char ipath[512];
+    snprintf(ipath, sizeof(ipath), "%s/%s", s.base_dir, s.ithmb_rel);
+    int fd = open(ipath, O_RDONLY);
+    if (fd < 0) {
+        snprintf(ipath, sizeof(ipath), "%s/Thumbs/%s", s.base_dir, s.ithmb_rel);
+        fd = open(ipath, O_RDONLY);
+    }
+    if (fd < 0) return false;
+
+    if (lseek(fd, (off_t)s.ithmb_offset, SEEK_SET) != (off_t)s.ithmb_offset) {
+        close(fd);
+        return false;
+    }
+
+    uint8_t *raw = (uint8_t *)malloc(raw_sz);
+    if (!raw) {
+        close(fd);
+        return false;
+    }
+    size_t got = 0;
+    while (got < raw_sz) {
+        ssize_t r = read(fd, raw + got, raw_sz - got);
+        if (r <= 0) {
+            if (r < 0 && errno == EINTR) continue;
+            break;
+        }
+        got += (size_t)r;
+    }
+    close(fd);
+    if (got < raw_sz) {
+        free(raw);
+        return false;
+    }
+
+    /* FormatId 1019 (720x480 TV-out) is UYVY 4:2:2; all other iPod 5.5G formats are RGB565 LE */
+    if (s.format_id == 1019) {
+        uint16_t *rgb = (uint16_t *)malloc(raw_sz);
+        if (!rgb) {
+            free(raw);
+            return false;
+        }
+        for (size_t i = 0; i + 1 < npx; i += 2) {
+            const uint8_t *p = raw + i * 2;
+            int u  = (int)p[0] - 128;
+            int y0 = (int)p[1];
+            int v  = (int)p[2] - 128;
+            int y1 = (int)p[3];
+            int r0 = clamp255_i(y0 + ((359 * v) >> 8));
+            int g0 = clamp255_i(y0 - ((88 * u + 183 * v) >> 8));
+            int b0 = clamp255_i(y0 + ((454 * u) >> 8));
+            int r1 = clamp255_i(y1 + ((359 * v) >> 8));
+            int g1 = clamp255_i(y1 - ((88 * u + 183 * v) >> 8));
+            int b1 = clamp255_i(y1 + ((454 * u) >> 8));
+            rgb[i]     = (uint16_t)(((r0 >> 3) << 11) | ((g0 >> 2) << 5) | (b0 >> 3));
+            rgb[i + 1] = (uint16_t)(((r1 >> 3) << 11) | ((g1 >> 2) << 5) | (b1 >> 3));
+        }
+        free(raw);
+        *out_rgb565 = rgb;
+    } else {
+        *out_rgb565 = (uint16_t *)raw;
+    }
+
+    *out_w = (int)s.width;
+    *out_h = (int)s.height;
+    return true;
 }
 
 #if defined(Y1_IPOD_SYNC_MAIN) || defined(IPOD_SYNC_STANDALONE)

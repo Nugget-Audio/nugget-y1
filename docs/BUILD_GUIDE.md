@@ -199,7 +199,7 @@ After a successful build, the following files are produced in `hosted_linux_port
    - Uncheck all other partitions (`PRELOADER`, `RECOVERY`, `SYSTEM`, etc.).
    - Double-click the `BOOTIMG` location path and select `boot_nugget.img`.
 4. Click **Download**.
-5. Power off the Y1 completely, then connect it to your PC via USB while holding the Center or Menu button (or simply plug in). SP Flash Tool will flash the partition in under 3 seconds.
+5. The Innioasis Y1 does **not** have physical `POWER` or `VOLUME` buttons. Press the reset pinhole at the bottom of the device once, then plug the device into your PC via USB. SP Flash Tool will flash the partition in under 3 seconds.
 
 #### Option B: Fastboot (if bootloader is unlocked)
 ```bash

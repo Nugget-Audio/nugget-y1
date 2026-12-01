@@ -193,7 +193,7 @@ Rockbox를 컴파일하지 않고 `liby1`, 리눅스 rootfs, 부트 이미지, S
    - 다른 모든 파티션(`PRELOADER`, `RECOVERY`, `SYSTEM` 등)은 체크를 해제합니다.
    - `BOOTIMG`의 위치 경로를 더블 클릭하여 `boot_nugget.img`를 지정합니다.
 4. **Download** 버튼을 누릅니다.
-5. Y1의 전원을 완전히 끈 후, 센터 또는 메뉴 버튼을 누른 채로(또는 바로) USB 케이블을 PC에 연결합니다. 3초 이내에 플래시가 완료됩니다.
+5. Innioasis Y1에는 물리 `POWER`(전원) 또는 `VOLUME`(볼륨) 버튼이 없습니다. 기기 하단의 리셋 핀홀을 한 번 누른 뒤 USB 케이블로 PC에 연결하세요. 3초 이내에 플래시가 완료됩니다.
 
 #### 옵션 B: Fastboot 사용 (부트로더 언락 상태인 경우)
 ```bash

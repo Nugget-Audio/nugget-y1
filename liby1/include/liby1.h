@@ -214,6 +214,32 @@ uint32_t y1_input_map_keycode(int keycode);
 /** Enable or disable touch-wheel scanning (/proc/tpd_keys_enable). */
 void y1_input_set_touch_scanning(bool enabled);
 
+/**
+ * 8-pad capacitive wheel sensing (/proc/y1_wheel_pads, 16 half-pad steps/turn).
+ * Enabling selects live pad mode; disabling explicitly puts the wheel MCU to
+ * sleep. Falls back transparently to standard EV_KEY step keys when unavailable.
+ */
+bool y1_wheel_pads_available(void);
+void y1_wheel_pads_set_enabled(bool enable);
+bool y1_wheel_pads_is_enabled(void);
+int  y1_wheel_pads_read_mask(void);
+int  y1_wheel_pads_poll_delta(int *out_steps, int steps_per_rev);
+
+/**
+ * System-wide Smooth Clickwheel configuration (managed by ConfigApp,
+ * enforced centrally by liby1 across Rockbox, MeUI, and ConfigApp).
+ */
+struct y1_wheel_config {
+    int smooth_enabled; /* 0 = Off, 1 = On */
+    int touch_for_btn;  /* 0 = Off, 1 = Require capacitive touch for wheel buttons */
+    int speed;          /* 1..5 (default 3 = Normal / 16 steps per revolution) */
+    int accel;          /* 0..3 (0=Off, 1=Low, 2=Medium, 3=High) */
+    int inertia;        /* 0..3 (0=Off, 1=Low, 2=Medium, 3=High) */
+};
+void y1_wheel_reload_config(void);
+void y1_wheel_get_config(struct y1_wheel_config *out);
+bool y1_wheel_button_allowed(uint32_t btn);
+
 /** Headphone jack detection (/sys/class/switch/h2w/state: 0=none, 1=4-pole mic, 2=3-pole). */
 int  y1_jack_get_raw_state(void);
 bool y1_jack_is_inserted(void);
@@ -348,6 +374,33 @@ int y1_ipod_native_playlist_track_count(int pl_idx);
 const char *y1_ipod_native_playlist_track_path(int pl_idx, int tr_idx);
 bool y1_ipod_native_save_playlist(int pl_idx, const char **track_paths, int track_count);
 
+struct y1_ipod_video_info {
+    char     rb_path[256];
+    char     title[128];
+    char     tv_show[128];
+    char     artist[128];
+    uint32_t duration_ms;
+    uint32_t media_type; /* 0x02=Movie, 0x40=TV Show, 0x20=Music Video */
+    uint16_t season;
+    uint16_t episode;
+    uint16_t year;
+};
+
+int  y1_ipod_native_video_count(void);
+bool y1_ipod_native_video_get(int idx, struct y1_ipod_video_info *out);
+
+struct y1_ipod_photo_info {
+    uint32_t photo_id;
+    uint16_t width;
+    uint16_t height;
+    uint32_t timestamp;
+    char     name[64];
+};
+
+int  y1_ipod_photo_count(void);
+bool y1_ipod_photo_get_info(int idx, struct y1_ipod_photo_info *out);
+bool y1_ipod_photo_load_rgb565(int idx, uint16_t **out_rgb565, int *out_w, int *out_h);
+
 /* =========================================================================
  * 9. Bluetooth (MT6572 CONNSYS /dev/stpwmt & /dev/stpbt)
  * ========================================================================= */
@@ -445,6 +498,8 @@ void y1_bt_update_metadata(const char *title, const char *artist,
 void y1_bt_get_receiver_metadata(char *title, size_t title_size,
                                  char *artist, size_t artist_size,
                                  char *album, size_t album_size);
+void y1_bt_get_receiver_play_info(uint8_t *play_status, uint32_t *position_ms,
+                                  uint32_t *duration_ms);
 
 bool y1_bt_poll_connection_notify(bool *connected, char *name_buf, size_t name_sz);
 bool y1_bt_get_active_bdaddr(uint8_t out_bd[6]);
@@ -503,4 +558,3 @@ void y1_wifi_forget(const char *ssid);
 #endif
 
 #endif /* LIBY1_H */
-

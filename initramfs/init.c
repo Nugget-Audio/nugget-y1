@@ -975,6 +975,11 @@ static void link_sdcard_to_root(void)
     unlink("/.system");
     (void)!symlink("/mnt/sdcard/.system", "/.system");
 
+    /* MediaTek libvcodecdrv.so hardcodes dlopen("/system/lib/libh264dec_xa.ca7.so") */
+    mkdir("/system", 0755);
+    unlink("/system/lib");
+    (void)!symlink("/mnt/sdcard/.system/mtk_bionic/lib", "/system/lib");
+
     DIR *d = opendir("/mnt/sdcard");
     if (!d) return;
     struct dirent *de;
@@ -1133,12 +1138,12 @@ static void boost_cpu_for_boot(void)
     write_sysfs("/sys/devices/system/cpu/cpufreq/hotplug/cpu_num_limit", "2\n");
 
     /* 2. Boost both MT6572 Cortex-A7 cores to performance governor at 1.209 GHz (1.2 GHz OPP) */
-    write_sysfs("/sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq", "390000\n");
+    write_sysfs("/sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq", "299000\n");
     write_sysfs("/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq", "1209000\n");
     write_sysfs("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", "performance\n");
     write_sysfs("/sys/devices/system/cpu/cpu0/cpufreq/scaling_setspeed", "1209000\n");
 
-    write_sysfs("/sys/devices/system/cpu/cpu1/cpufreq/scaling_min_freq", "390000\n");
+    write_sysfs("/sys/devices/system/cpu/cpu1/cpufreq/scaling_min_freq", "299000\n");
     write_sysfs("/sys/devices/system/cpu/cpu1/cpufreq/scaling_max_freq", "1209000\n");
     write_sysfs("/sys/devices/system/cpu/cpu1/cpufreq/scaling_governor", "performance\n");
     write_sysfs("/sys/devices/system/cpu/cpu1/cpufreq/scaling_setspeed", "1209000\n");
@@ -1151,7 +1156,7 @@ static void apply_powersave_cpu(void)
     /* Used when Rockbox exits, crashes, or in charger/low-battery idle to conserve battery */
     write_sysfs("/proc/cpufreq/usb_raise_freq", "0\n");
     write_sysfs("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", "ondemand\n");
-    write_sysfs("/sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq", "390000\n");
+    write_sysfs("/sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq", "299000\n");
     write_sysfs("/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq", "1001000\n");
     write_sysfs("/sys/devices/system/cpu/cpufreq/ondemand/up_threshold", "98\n");
     write_sysfs("/sys/devices/system/cpu/cpufreq/ondemand/sampling_down_factor", "1\n");
@@ -1168,20 +1173,13 @@ static void optimize_power_and_battery(void)
 {
     log_line("Applying OS power and storage optimizations...\n");
 
-    /* 1. Eliminate MediaTek proprietary USB clock override and PPM policies */
+    /* 1. Disable MediaTek USB clock boost and hotplug mechanism */
     write_sysfs("/proc/cpufreq/usb_raise_freq", "0\n");
-    write_sysfs("/proc/cpufreq/MTK_PPM_POLICY", "DISABLE\n");
-    write_sysfs("/proc/cpufreq/MTK_PPM_POLICY", "0\n");
-
-    /* 2. Prevent MediaTek hotplug mechanisms from reviving Core 1 against user preference */
-    write_sysfs("/proc/mtk_hotplug/enable", "0\n");
     write_sysfs("/sys/module/mt_hotplug_mechanism/parameters/g_enable", "0\n");
-    write_sysfs("/sys/devices/system/cpu/cpufreq/hotplug/cpu_hotplug_disable", "1\n");
 
-    /* 3. Enable MT6572 SPM idle modes at boot & configure dpidle power collapse */
-    write_sysfs("/proc/spm_fs/dpidle", "1 cpu_pdn\n");
+    /* 2. Enable MT6572 SPM deep-idle & configure infra/CPU power collapse
+     *    using verified 3.4.5 kernel sysfs/procfs command syntax */
     write_sysfs("/proc/spm_fs/dpidle", "1 infra_pdn\n");
-    write_sysfs("/sys/power/idle_state", "1\n");
     write_sysfs("/sys/power/dpidle_state", "cpupdn 1\n");
     /* Clear non-display peripheral clock bits from dpidle_condition_mask via
      * enable_dpidle_by_bit ('enable <clock_id>') so USB gadget / BTIF / PWM / APDMA
@@ -1194,11 +1192,18 @@ static void optimize_power_and_battery(void)
     write_sysfs("/sys/power/dpidle_state", "enable 51\n");
     write_sysfs("/sys/power/dpidle_state", "enable 52\n");
     write_sysfs("/sys/power/dpidle_state", "enable 53\n");
-    write_sysfs("/sys/power/dpidle_state", "1\n");
-    write_sysfs("/sys/power/rgidle_state", "1\n");
+    write_sysfs("/sys/power/dpidle_state", "time 0\n");
+    write_sysfs("/sys/power/dpidle_state", "dpidle 1\n");
+    write_sysfs("/sys/power/rgidle_state", "rgidle 1\n");
     /* Hold a userspace wakelock so kernel autosleep does not freeze userspace
      * threads when we trigger early_suspend ('mem' -> /sys/power/state) */
     write_sysfs("/sys/power/wake_lock", "rockbox_active\n");
+
+    /* 3. Pin unused Mali-400 GPU to lowest MT6572 OPP (299 MHz) and unbind
+     *    the mali-utgard driver (Nugget renders exclusively via /dev/fb0 CPU
+     *    framebuffer; VDEC uses /dev/Vcodec, not Mali-400). */
+    write_sysfs("/proc/gpufreq/gpufreq_fix_frequency", "299000\n");
+    write_sysfs("/sys/bus/platform/drivers/mali-utgard/unbind", "mali-utgard.0\n");
 
     /* 4. Linux Kernel Scheduler & VM dirty page flush tuning */
     write_sysfs("/proc/sys/kernel/sched_tunable_scaling", "0\n");
@@ -1220,64 +1225,20 @@ static void optimize_power_and_battery(void)
     write_sysfs("/sys/block/mmcblk1/queue/read_ahead_kb", "2048\n");
     write_sysfs("/sys/block/mmcblk0/queue/scheduler", "noop\n");
     write_sysfs("/sys/block/mmcblk0/queue/read_ahead_kb", "2048\n");
-    write_sysfs("/sys/devices/platform/mtk-msdc.0/power/control", "auto\n");
-    write_sysfs("/sys/devices/platform/mtk-msdc.1/power/control", "auto\n");
-    write_sysfs("/sys/devices/platform/mtk-msdc.0/power/autosuspend_delay_ms", "100\n");
-    write_sysfs("/sys/devices/platform/mtk-msdc.1/power/autosuspend_delay_ms", "100\n");
-    write_sysfs("/sys/block/mmcblk0/power/control", "auto\n");
-    write_sysfs("/sys/block/mmcblk1/power/control", "auto\n");
-    write_sysfs("/sys/block/mmcblk0/power/autosuspend_delay_ms", "100\n");
-    write_sysfs("/sys/block/mmcblk1/power/autosuspend_delay_ms", "100\n");
-    write_sysfs("/sys/devices/platform/mt_usb/power/control", "auto\n");
 
-    /* 6. RAM & Peripheral Bus: Force MediaTek SMI Eco Mode & DRAM Dynamic Frequency Scaling */
-    write_sysfs("/proc/mtk_smi/eco_mode", "1\n");
-    write_sysfs("/proc/dispsys/eco_mode", "1\n");
-    write_sysfs("/sys/module/mtk_smi/parameters/eco_mode", "1\n");
-    write_sysfs("/sys/module/mtk_smi/parameters/bwc_enable", "1\n");
-    write_sysfs("/sys/devices/platform/mt_emi_ctrl/con_emi_clk_drop", "1\n");
-    write_sysfs("/sys/devices/platform/mt_emi_ctrl/force_dram_dfs", "1\n");
-    write_sysfs("/proc/cpufreq/MTK_VCORE_DVFS", "0\n");
-    write_sysfs("/sys/kernel/debug/vcore_dvfs/vcore_dvfs_force_opp", "0\n");
-
-    /* 7. Power-gate unused Mali-400 GPU & lock clocks to lowest step */
-    write_sysfs("/sys/devices/platform/mt_gpu/power/control", "auto\n");
-    write_sysfs("/sys/devices/platform/mali.0/power/control", "auto\n");
-    write_sysfs("/sys/devices/platform/mt_gpu/power/autosuspend_delay_ms", "50\n");
-    write_sysfs("/sys/devices/platform/mali.0/power/autosuspend_delay_ms", "50\n");
-    write_sysfs("/sys/class/misc/mali0/device/power_policy", "coarse_demand\n");
-    write_sysfs("/sys/module/mali/parameters/mali_core_power_tweak", "1\n");
-    write_sysfs("/sys/module/mali/parameters/mali_dvfs_control", "0\n");
-    write_sysfs("/sys/class/misc/mali0/device/clock", "104\n");
-    write_sysfs("/sys/class/misc/mali0/device/max_freq", "104000\n");
-
-    /* 8. MediaTek Dynamic Clock Management (DCM) & Low Power Mode (LPM) */
-    write_sysfs("/proc/dcm/dcm_enable", "1\n");
-    write_sysfs("/proc/lpm/lpm_enable", "1\n");
-    write_sysfs("/proc/spm_fs/dpidle", "1 cpu_pdn\n");
-    write_sysfs("/proc/spm_fs/dpidle", "1 infra_pdn\n");
-    write_sysfs("/proc/spm_fs/dpidle", "1 pwrlevel\n");
-    write_sysfs("/proc/spm_fs/mcdi", "1\n");
-    write_sysfs("/sys/power/dpidle_state", "time 0\n");
-
-    /* 9. Suppress kernel console wakeups, printk spam & watchdog timers */
+    /* 6. Suppress kernel console wakeups, printk spam & battery driver log */
     write_sysfs("/proc/sys/kernel/printk", "1 1 1 1\n");
     write_sysfs("/proc/sys/kernel/watchdog", "0\n");
     write_sysfs("/proc/sys/kernel/nmi_watchdog", "0\n");
     write_sysfs("/proc/timer_stats", "0\n");
-    write_sysfs("/proc/mtk_printk_ctrl", "0\n");
     write_sysfs("/proc/batdrv_log", "0\n");
     write_sysfs("/sys/module/printk/parameters/always_kmsg_dump", "0\n");
-    write_sysfs("/sys/devices/platform/mtk-uart.0/power/control", "auto\n");
 
-    /* 10. Ensure unused wireless/connectivity chips remain unpowered */
+    /* 7. Ensure unused wireless/connectivity chips remain unpowered */
     write_sysfs("/sys/class/rfkill/rfkill0/state", "0\n");
     write_sysfs("/sys/class/rfkill/rfkill1/state", "0\n");
 
-    /* 11. Disable haptic vibrator wakeups & enable hardware keypad wakeup */
-    write_sysfs("/sys/devices/platform/mtk-kpd/power/wakeup", "enabled\n");
-
-    log_line("Battery optimizations active: CPU 598MHz/single-core, SPM idle modes enabled.\n");
+    log_line("Battery optimizations active: SPM dpidle, GPU 299MHz, VM/SD flush tuned.\n");
 }
 
 static char current_displayed_screen[32] = {0};
@@ -4015,6 +3976,10 @@ int main(int argc, char *argv[])
 
     /* 2. Create device nodes & enable touch keys early */
     make_device_nodes();
+    chmod("/dev/Vcodec", 0666);
+    chmod("/dev/M4U_device", 0666);
+    chmod("/dev/ashmem", 0666);
+    chmod("/dev/devmap", 0666);
     clear_android_bcb();
     enable_touch_keys();
     /* Start unified 0%-CPU hotkey daemon early (handles 10s Play/Pause hard shutdown
@@ -4109,6 +4074,10 @@ int main(int argc, char *argv[])
         reboot_to_android();
     }
 
+    /* 7. Apply battery and power saving optimizations BEFORE bootloader menu
+     *    so VM dirty writeback, SPM dpidle, and GPU OPP are tuned even in bootmenu. */
+    optimize_power_and_battery();
+
     /* Bootloader Menu check:
      * Holding MENU while booting will always show this menu, regardless of disablement.
      * Otherwise, shown if enabled in settings (bootloader menu: on). */
@@ -4116,12 +4085,23 @@ int main(int argc, char *argv[])
         run_bootloader_menu();
     }
 
-    /* 7. Apply aggressive battery and power saving optimizations */
-    optimize_power_and_battery();
     start_diagnostic_monitor();
 
     /* 8. Hardware initialization, Bluetooth WMT/STP subsystem, & USB Gadget */
     enable_touch_keys();
+    {
+        /* Load 8-pad capacitive wheel modules (flashes MCU only if opt-in flag exists) */
+        if (access("/mnt/sdcard/.system/enable_smooth_wheel", F_OK) == 0 &&
+            access("/proc/y1_wheel_pads", F_OK) != 0 &&
+            access("/lib/modules/nugget_wheel_fw.ko", F_OK) == 0) {
+            (void)!system("insmod /lib/modules/nugget_wheel_fw.ko op=apply");
+            usleep(120000);
+        }
+        if (access("/lib/modules/nugget_wheel_pads.ko", F_OK) == 0 &&
+            access("/proc/y1_wheel_pads", F_OK) != 0) {
+            (void)!system("insmod /lib/modules/nugget_wheel_pads.ko");
+        }
+    }
     init_bluetooth_subsystem();
     if (is_usb_power_online() || !has_sdcard_rockbox()) {
         setup_usb_gadget(active_sd_dev[0] ? active_sd_dev : NULL,
@@ -4198,8 +4178,14 @@ int main(int argc, char *argv[])
 
         log_line("Launching application from the MicroSD card...\n");
 
+        sigset_t chld_set, old_set;
+        sigemptyset(&chld_set);
+        sigaddset(&chld_set, SIGCHLD);
+        sigprocmask(SIG_BLOCK, &chld_set, &old_set);
+
         pid_t rb_pid = fork();
         if (rb_pid == 0) {
+            sigprocmask(SIG_SETMASK, &old_set, NULL);
             execl(app_bin, app_bin, NULL);
             _exit(127);
         }
@@ -4231,8 +4217,10 @@ int main(int argc, char *argv[])
                 } else {
                     low_batt_strikes = 0;
                 }
-                sleep((unsigned int)sleep_sec);
+                struct timespec ts = { .tv_sec = sleep_sec, .tv_nsec = 0 };
+                (void)sigtimedwait(&chld_set, NULL, &ts);
             }
+            sigprocmask(SIG_SETMASK, &old_set, NULL);
 
             if (low_batt_triggered) {
                 log_line("CRITICAL: Battery below 5%! Exiting all apps and entering low-battery idle...\n");

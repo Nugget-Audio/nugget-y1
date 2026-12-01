@@ -7,10 +7,13 @@
 #include <math.h>
 #include <pthread.h>
 #include <unistd.h>
+#include <errno.h>
 #include <time.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 
 #include <libavformat/avformat.h>
+#include <libavformat/avio.h>
 #include <libavcodec/avcodec.h>
 #include <libswresample/swresample.h>
 #include <libavutil/opt.h>
@@ -38,8 +41,53 @@ static enum repeat_mode g_repeat = REPEAT_ALL;
 static uint32_t         g_pos_ms = 0;
 static uint32_t         g_dur_ms = 0;
 
+#define MEUI_RAM_TRACK_MAX_BYTES (24U * 1024U * 1024U)
+
+struct mem_avio {
+    uint8_t *data;
+    size_t   size;
+    size_t   pos;
+};
+
+static int mem_avio_read(void *opaque, uint8_t *buf, int buf_size)
+{
+    struct mem_avio *m = (struct mem_avio *)opaque;
+    if (!m || m->pos >= m->size)
+        return AVERROR_EOF;
+    size_t rem = m->size - m->pos;
+    size_t n = ((size_t)buf_size < rem) ? (size_t)buf_size : rem;
+    memcpy(buf, m->data + m->pos, n);
+    m->pos += n;
+    return (int)n;
+}
+
+static int64_t mem_avio_seek(void *opaque, int64_t offset, int whence)
+{
+    struct mem_avio *m = (struct mem_avio *)opaque;
+    if (!m)
+        return -1;
+    if (whence == AVSEEK_SIZE)
+        return (int64_t)m->size;
+    int64_t target = 0;
+    int w = whence & ~AVSEEK_FORCE;
+    if (w == SEEK_SET)
+        target = offset;
+    else if (w == SEEK_CUR)
+        target = (int64_t)m->pos + offset;
+    else if (w == SEEK_END)
+        target = (int64_t)m->size + offset;
+    else
+        return -1;
+    if (target < 0 || (uint64_t)target > (uint64_t)m->size)
+        return -1;
+    m->pos = (size_t)target;
+    return target;
+}
+
 struct ff_track {
     AVFormatContext *fmt;
+    AVIOContext     *avio;
+    struct mem_avio *mem_io;
     AVCodecContext  *ctx;
     SwrContext      *swr;
     AVPacket        *pkt;
@@ -64,8 +112,29 @@ static void ff_track_close(struct ff_track *t)
     if (t->swr) swr_free(&t->swr);
     if (t->ctx) avcodec_free_context(&t->ctx);
     if (t->fmt) avformat_close_input(&t->fmt);
+    if (t->avio) {
+        av_freep(&t->avio->buffer);
+        avio_context_free(&t->avio);
+    }
+    if (t->mem_io) {
+        free(t->mem_io->data);
+        free(t->mem_io);
+    }
     free(t->pcm);
     memset(t, 0, sizeof(*t));
+}
+
+static uint32_t hw_rate_for_input(uint32_t in_sr)
+{
+    switch (in_sr) {
+    case 8000: case 11025: case 12000: case 16000:
+    case 22050: case 24000: case 32000: case 44100: case 48000:
+        return in_sr;
+    default:
+        if (in_sr > 0 && (in_sr % 44100U) == 0)
+            return 44100;
+        return 48000;
+    }
 }
 
 static bool ff_track_open(struct ff_track *t, const char *path)
@@ -73,8 +142,53 @@ static bool ff_track_open(struct ff_track *t, const char *path)
     memset(t, 0, sizeof(*t));
     if (!path || !*path) return false;
 
-    if (avformat_open_input(&t->fmt, path, NULL, NULL) < 0)
+    /* Pre-load tracks <= 24 MB into RAM so MicroSD (msdc1) stays asleep
+     * for the entire song during screen-off playback. */
+    struct stat fst;
+    if (stat(path, &fst) == 0 && fst.st_size > 0 &&
+        (uint64_t)fst.st_size <= (uint64_t)MEUI_RAM_TRACK_MAX_BYTES) {
+        FILE *fp = fopen(path, "rb");
+        if (fp) {
+            size_t fsz = (size_t)fst.st_size;
+            uint8_t *buf = malloc(fsz);
+            struct mem_avio *mio = buf ? calloc(1, sizeof(*mio)) : NULL;
+            uint8_t *io_buf = mio ? (uint8_t *)av_malloc(32768) : NULL;
+            if (buf && mio && io_buf && fread(buf, 1, fsz, fp) == fsz) {
+                mio->data = buf;
+                mio->size = fsz;
+                mio->pos = 0;
+                AVIOContext *avio = avio_alloc_context(io_buf, 32768, 0, mio,
+                                                       mem_avio_read, NULL, mem_avio_seek);
+                AVFormatContext *fmt = avio ? avformat_alloc_context() : NULL;
+                if (avio && fmt) {
+                    fmt->pb = avio;
+                    fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
+                    t->mem_io = mio;
+                    t->avio = avio;
+                    t->fmt = fmt;
+                } else {
+                    if (avio) {
+                        av_freep(&avio->buffer);
+                        avio_context_free(&avio);
+                    } else {
+                        av_free(io_buf);
+                    }
+                    free(mio);
+                    free(buf);
+                }
+            } else {
+                if (io_buf) av_free(io_buf);
+                free(mio);
+                free(buf);
+            }
+            fclose(fp);
+        }
+    }
+
+    if (avformat_open_input(&t->fmt, path, NULL, NULL) < 0) {
+        ff_track_close(t);
         return false;
+    }
     if (avformat_find_stream_info(t->fmt, NULL) < 0) {
         ff_track_close(t);
         return false;
@@ -100,7 +214,8 @@ static bool ff_track_open(struct ff_track *t, const char *path)
         return false;
     }
 
-    t->sample_rate = t->ctx->sample_rate > 0 ? (uint32_t)t->ctx->sample_rate : 44100;
+    uint32_t in_sr = t->ctx->sample_rate > 0 ? (uint32_t)t->ctx->sample_rate : 44100;
+    t->sample_rate = hw_rate_for_input(in_sr);
     if (st->duration != AV_NOPTS_VALUE && st->time_base.den > 0) {
         int64_t ms = av_rescale_q(st->duration, st->time_base, (AVRational){1, 1000});
         t->dur_ms = ms > 0 ? (uint32_t)ms : 0;
@@ -113,11 +228,16 @@ static bool ff_track_open(struct ff_track *t, const char *path)
     if (in_ch.nb_channels <= 0)
         av_channel_layout_default(&in_ch, 2);
 
-    if (swr_alloc_set_opts2(&t->swr,
-                            &out_ch, AV_SAMPLE_FMT_S16, (int)t->sample_rate,
-                            &in_ch, t->ctx->sample_fmt, (int)t->sample_rate,
-                            0, NULL) < 0 ||
-        swr_init(t->swr) < 0) {
+    /* Bypass libswresample when decoder already produces native stereo S16 at target HW rate */
+    if (t->ctx->sample_fmt == AV_SAMPLE_FMT_S16 &&
+        in_ch.nb_channels == 2 &&
+        in_sr == t->sample_rate) {
+        t->swr = NULL;
+    } else if (swr_alloc_set_opts2(&t->swr,
+                                   &out_ch, AV_SAMPLE_FMT_S16, (int)t->sample_rate,
+                                   &in_ch, t->ctx->sample_fmt, (int)in_sr,
+                                   0, NULL) < 0 ||
+               swr_init(t->swr) < 0) {
         ff_track_close(t);
         return false;
     }
@@ -135,7 +255,7 @@ static bool ff_track_open(struct ff_track *t, const char *path)
 
 static bool ff_track_append_pcm(struct ff_track *t, AVFrame *frm)
 {
-    int out_samples = swr_get_out_samples(t->swr, frm->nb_samples);
+    int out_samples = t->swr ? swr_get_out_samples(t->swr, frm->nb_samples) : frm->nb_samples;
     if (out_samples <= 0) return true;
 
     if (t->pcm_rd > 0) {
@@ -153,6 +273,13 @@ static bool ff_track_append_pcm(struct ff_track *t, AVFrame *frm)
         if (!np) return false;
         t->pcm = np;
         t->pcm_cap = nc;
+    }
+
+    if (!t->swr) {
+        memcpy(t->pcm + t->pcm_len * 2, frm->extended_data[0],
+               (size_t)out_samples * 2 * sizeof(int16_t));
+        t->pcm_len += (size_t)out_samples;
+        return true;
     }
 
     uint8_t *dst[1] = { (uint8_t *)(t->pcm + t->pcm_len * 2) };
@@ -214,7 +341,8 @@ static void ff_track_seek_ms(struct ff_track *t, uint32_t target_ms)
     int64_t ts = av_rescale_q((int64_t)target_ms, (AVRational){1, 1000}, st->time_base);
     av_seek_frame(t->fmt, t->stream_idx, ts, AVSEEK_FLAG_BACKWARD);
     avcodec_flush_buffers(t->ctx);
-    swr_init(t->swr);
+    if (t->swr)
+        swr_init(t->swr);
     t->pcm_rd = 0;
     t->pcm_len = 0;
     t->eof = false;
@@ -294,23 +422,122 @@ static void scale_stereo_pcm(int16_t *buf, size_t frames, int scale_q12)
 #define PCM_OUT_MASK   (PCM_OUT_FRAMES - 1)
 
 static pthread_mutex_t g_out_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_out_cond = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t  g_ctrl_cond = PTHREAD_COND_INITIALIZER;
 static pthread_t       g_out_thread;
 static int16_t         g_out_ring[PCM_OUT_FRAMES * 2];
 static size_t          g_out_rd = 0;
 static size_t          g_out_wr = 0;
 static uint32_t        g_out_sr = 44100;
 static bool            g_out_playing = false;
+static bool            g_out_drain_eof = false;
+static bool            g_out_hw_open = false;
+static bool            g_rx_active = false;
 static int             g_out_vol = 70;
+
+static void add_ms_to_ts(struct timespec *ts, int ms)
+{
+    clock_gettime(CLOCK_MONOTONIC, ts);
+    ts->tv_sec += ms / 1000;
+    ts->tv_nsec += (long)(ms % 1000) * 1000000L;
+    if (ts->tv_nsec >= 1000000000L) {
+        ts->tv_sec += 1;
+        ts->tv_nsec -= 1000000000L;
+    }
+}
+
+bool player_is_rx_active(void)
+{
+    pthread_mutex_lock(&g_out_mtx);
+    bool active = g_rx_active;
+    pthread_mutex_unlock(&g_out_mtx);
+    return active;
+}
+
+void player_wait_audio_closed(int timeout_ms)
+{
+    struct timespec ts;
+    add_ms_to_ts(&ts, timeout_ms > 0 ? timeout_ms : 250);
+    pthread_mutex_lock(&g_out_mtx);
+    while (g_out_hw_open && g_running) {
+        if (pthread_cond_timedwait(&g_out_cond, &g_out_mtx, &ts) == ETIMEDOUT)
+            break;
+    }
+    pthread_mutex_unlock(&g_out_mtx);
+}
 
 static void out_ring_flush(bool playing, uint32_t sr, int vol)
 {
     pthread_mutex_lock(&g_out_mtx);
+    if (g_rx_active) {
+        pthread_mutex_unlock(&g_out_mtx);
+        return;
+    }
     g_out_rd = 0;
     g_out_wr = 0;
+    g_out_drain_eof = false;
     g_out_playing = playing;
     if (sr > 0) g_out_sr = sr;
     g_out_vol = vol;
+    pthread_cond_broadcast(&g_out_cond);
     pthread_mutex_unlock(&g_out_mtx);
+}
+
+void player_receiver_set_active(bool active, unsigned long sample_rate)
+{
+    int vol = 70;
+    pthread_mutex_lock(&g_mtx);
+    if (active)
+        g_playing = false;
+    vol = g_volume_pct;
+    pthread_cond_broadcast(&g_ctrl_cond);
+    pthread_mutex_unlock(&g_mtx);
+
+    pthread_mutex_lock(&g_out_mtx);
+    g_rx_active = active;
+    g_out_rd = 0;
+    g_out_wr = 0;
+    g_out_drain_eof = false;
+    g_out_playing = active;
+    if (sample_rate > 0)
+        g_out_sr = (uint32_t)sample_rate;
+    g_out_vol = vol;
+    pthread_cond_broadcast(&g_out_cond);
+    pthread_mutex_unlock(&g_out_mtx);
+}
+
+size_t player_receiver_write_pcm(const int16_t *samples, size_t frames)
+{
+    if (!samples || frames == 0)
+        return 0;
+    int vol = 70;
+    pthread_mutex_lock(&g_mtx);
+    vol = g_volume_pct;
+    pthread_mutex_unlock(&g_mtx);
+
+    pthread_mutex_lock(&g_out_mtx);
+    if (!g_rx_active) {
+        pthread_mutex_unlock(&g_out_mtx);
+        return 0;
+    }
+    g_out_playing = true;
+    g_out_vol = vol;
+    size_t w = g_out_wr;
+    size_t r = g_out_rd;
+    size_t written = 0;
+    for (size_t i = 0; i < frames; i++) {
+        if (((w - r) & PCM_OUT_MASK) >= PCM_OUT_FRAMES - 2)
+            break;
+        g_out_ring[w * 2 + 0] = samples[i * 2 + 0];
+        g_out_ring[w * 2 + 1] = samples[i * 2 + 1];
+        w = (w + 1) & PCM_OUT_MASK;
+        written++;
+    }
+    g_out_wr = w;
+    if (written > 0)
+        pthread_cond_signal(&g_out_cond);
+    pthread_mutex_unlock(&g_out_mtx);
+    return written;
 }
 
 static size_t out_ring_used(void)
@@ -338,6 +565,7 @@ static void out_ring_push(const int16_t *pcm, size_t frames, uint32_t sr, int vo
         w = (w + 1) & PCM_OUT_MASK;
     }
     g_out_wr = w;
+    pthread_cond_signal(&g_out_cond);
     pthread_mutex_unlock(&g_out_mtx);
 }
 
@@ -399,24 +627,28 @@ static void *audio_output_worker(void *arg)
     (void)arg;
     setpriority(PRIO_PROCESS, 0, -10);
 
-    int16_t chunk[1024 * 2];
+    int16_t chunk[4096 * 2];
     bool dma_active = false;
     uint32_t wired_sr = 0;
 
     while (g_running) {
         bool playing = false;
+        bool drain_eof = false;
         uint32_t sr = 44100;
         int vol = 70;
         size_t got = 0;
+        bool rx_mode = false;
 
         pthread_mutex_lock(&g_out_mtx);
+        rx_mode = g_rx_active;
         playing = g_out_playing;
+        drain_eof = g_out_drain_eof;
         sr = g_out_sr;
         vol = g_out_vol;
         if (playing) {
             size_t avail = (g_out_wr - g_out_rd) & PCM_OUT_MASK;
             if (avail > 0) {
-                size_t want = avail < 1024 ? avail : 1024;
+                size_t want = avail < 4096 ? avail : 4096;
                 size_t r = g_out_rd;
                 for (size_t i = 0; i < want; i++) {
                     chunk[i * 2 + 0] = g_out_ring[r * 2 + 0];
@@ -425,6 +657,12 @@ static void *audio_output_worker(void *arg)
                 }
                 g_out_rd = r;
                 got = want;
+                if (((g_out_wr - g_out_rd) & PCM_OUT_MASK) <= (PCM_OUT_FRAMES / 2))
+                    pthread_cond_broadcast(&g_out_cond);
+            } else if (drain_eof) {
+                g_out_drain_eof = false;
+                g_out_playing = false;
+                playing = false;
             }
         }
         pthread_mutex_unlock(&g_out_mtx);
@@ -442,47 +680,73 @@ static void *audio_output_worker(void *arg)
                     y1_audio_set_deep_idle(true);
                     dma_active = false;
                 }
-                usleep(120000);
+                pthread_mutex_lock(&g_out_mtx);
+                if (g_out_hw_open) {
+                    g_out_hw_open = false;
+                    pthread_cond_broadcast(&g_out_cond);
+                }
+                while (g_running && !g_out_playing)
+                    pthread_cond_wait(&g_out_cond, &g_out_mtx);
+                pthread_mutex_unlock(&g_out_mtx);
             } else {
-                usleep(10000);
+                struct timespec ts;
+                add_ms_to_ts(&ts, 20);
+                pthread_mutex_lock(&g_out_mtx);
+                if (g_running && g_out_playing && ((g_out_wr - g_out_rd) & PCM_OUT_MASK) == 0)
+                    pthread_cond_timedwait(&g_out_cond, &g_out_mtx, &ts);
+                pthread_mutex_unlock(&g_out_mtx);
             }
             continue;
         }
 
         if (!dma_active) {
-            y1_audio_set_deep_idle(true);
+            y1_audio_set_deep_idle(rx_mode ? false : true);
             y1_audio_wake_lock(true);
             dma_active = true;
         }
 
-        if (y1_bt_a2dp_is_streaming()) {
+        if (!rx_mode && y1_bt_a2dp_is_streaming()) {
             if (y1_audio_is_open()) {
                 y1_audio_set_dma_running(false);
                 y1_audio_close();
                 wired_sr = 0;
+                pthread_mutex_lock(&g_out_mtx);
+                g_out_hw_open = false;
+                pthread_cond_broadcast(&g_out_cond);
+                pthread_mutex_unlock(&g_out_mtx);
             }
             pace_bt_a2dp_write(chunk, got, sr);
         } else {
             g_bt_pace_ns = 0;
             if (!y1_audio_is_open()) {
-                y1_audio_open(sr);
-                apply_hw_volume(vol);
-                wired_sr = sr;
+                if (y1_audio_open(sr) == 0) {
+                    apply_hw_volume(vol);
+                    wired_sr = sr;
+                    y1_audio_set_dma_running(true);
+                    pthread_mutex_lock(&g_out_mtx);
+                    g_out_hw_open = true;
+                    pthread_mutex_unlock(&g_out_mtx);
+                }
             } else if (wired_sr != sr) {
                 y1_audio_set_sample_rate(sr);
                 wired_sr = sr;
             }
-            y1_audio_set_dma_running(true);
             y1_audio_write_pcm(chunk, got * 4);
         }
     }
 
     if (y1_audio_is_open()) {
         y1_audio_set_dma_running(false);
-        y1_audio_wake_lock(false);
-        y1_audio_set_deep_idle(true);
         y1_audio_close();
     }
+    if (dma_active) {
+        y1_audio_wake_lock(false);
+        y1_audio_set_deep_idle(true);
+    }
+    pthread_mutex_lock(&g_out_mtx);
+    g_out_hw_open = false;
+    pthread_cond_broadcast(&g_out_cond);
+    pthread_mutex_unlock(&g_out_mtx);
     return NULL;
 }
 
@@ -589,9 +853,18 @@ static void *audio_worker(void *arg)
 
         if (!cur_open || !want_play) {
             pthread_mutex_lock(&g_out_mtx);
-            g_out_playing = false;
+            if (!g_rx_active && !g_out_drain_eof) {
+                g_out_playing = false;
+                pthread_cond_broadcast(&g_out_cond);
+            }
             pthread_mutex_unlock(&g_out_mtx);
-            usleep(120000);
+
+            pthread_mutex_lock(&g_mtx);
+            while (g_running && !g_reload_req && !g_stop_req && !g_has_seek_req &&
+                   (!g_playing || g_queue_len == 0)) {
+                pthread_cond_wait(&g_ctrl_cond, &g_mtx);
+            }
+            pthread_mutex_unlock(&g_mtx);
             continue;
         }
 
@@ -609,18 +882,38 @@ static void *audio_worker(void *arg)
         pthread_mutex_lock(&g_out_mtx);
         g_out_playing = true;
         g_out_vol = vol_pct;
+        pthread_cond_signal(&g_out_cond);
         pthread_mutex_unlock(&g_out_mtx);
 
-        /* Keep up to ~550ms buffered in RAM; sleep when buffer is comfortably full */
+        /* Burst-decode up to ~1.48s into RAM, then sleep until ring drains below
+         * 1/3 capacity so CPU and MicroSD stay in deep idle between bursts. */
         if (out_ring_used() >= PCM_OUT_FRAMES - 4096) {
-            if (cur_open) {
-                uint32_t dec_ms = ff_track_cur_ms(&cur_tr);
-                uint32_t buf_ms = (uint32_t)(((uint64_t)out_ring_used() * 1000ULL) / (cur_sr > 0 ? cur_sr : 44100));
-                pthread_mutex_lock(&g_mtx);
-                g_pos_ms = (dec_ms > buf_ms) ? (dec_ms - buf_ms) : 0;
-                pthread_mutex_unlock(&g_mtx);
+            while (g_running) {
+                if (cur_open) {
+                    uint32_t dec_ms = ff_track_cur_ms(&cur_tr);
+                    uint32_t buf_ms = (uint32_t)(((uint64_t)out_ring_used() * 1000ULL) / (cur_sr > 0 ? cur_sr : 44100));
+                    pthread_mutex_lock(&g_mtx);
+                    g_pos_ms = (dec_ms > buf_ms) ? (dec_ms - buf_ms) : 0;
+                    bool abort_sleep = (!g_playing || g_reload_req || g_stop_req || g_has_seek_req);
+                    pthread_mutex_unlock(&g_mtx);
+                    if (abort_sleep)
+                        break;
+                }
+                int wait_ms = y1_display_is_early_suspended() ? 600 : 250;
+                struct timespec ts;
+                add_ms_to_ts(&ts, wait_ms);
+                pthread_mutex_lock(&g_out_mtx);
+                size_t used = (g_out_wr - g_out_rd) & PCM_OUT_MASK;
+                if (used <= (PCM_OUT_FRAMES / 3) || !g_out_playing) {
+                    pthread_mutex_unlock(&g_out_mtx);
+                    break;
+                }
+                pthread_cond_timedwait(&g_out_cond, &g_out_mtx, &ts);
+                used = (g_out_wr - g_out_rd) & PCM_OUT_MASK;
+                pthread_mutex_unlock(&g_out_mtx);
+                if (used <= (PCM_OUT_FRAMES / 3))
+                    break;
             }
-            usleep(20000);
             continue;
         }
 
@@ -692,10 +985,16 @@ static void *audio_worker(void *arg)
                     continue;
                 }
             } else {
+                if (frames > 0)
+                    out_ring_push(out_buf, frames, cur_sr, vol_pct);
+                pthread_mutex_lock(&g_out_mtx);
+                g_out_drain_eof = true;
+                pthread_cond_signal(&g_out_cond);
+                pthread_mutex_unlock(&g_out_mtx);
                 pthread_mutex_lock(&g_mtx);
                 g_playing = false;
                 pthread_mutex_unlock(&g_mtx);
-                if (frames == 0) continue;
+                continue;
             }
         }
 
@@ -718,6 +1017,13 @@ static void *audio_worker(void *arg)
 
 void player_init(const struct ipod_db *db)
 {
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(&g_ctrl_cond, &attr);
+    pthread_cond_init(&g_out_cond, &attr);
+    pthread_condattr_destroy(&attr);
+
     g_db = db;
     srand((unsigned int)time(NULL));
     g_running = true;
@@ -747,6 +1053,12 @@ void player_shutdown(void)
 {
     if (!g_running) return;
     g_running = false;
+    pthread_mutex_lock(&g_mtx);
+    pthread_cond_broadcast(&g_ctrl_cond);
+    pthread_mutex_unlock(&g_mtx);
+    pthread_mutex_lock(&g_out_mtx);
+    pthread_cond_broadcast(&g_out_cond);
+    pthread_mutex_unlock(&g_out_mtx);
     pthread_join(g_out_thread, NULL);
     pthread_join(g_thread, NULL);
     pthread_mutex_lock(&g_mtx);
@@ -780,7 +1092,11 @@ void player_play_queue(const int *track_indices, int count, int start_pos)
         free(g_queue); free(g_orig_queue);
         g_queue = NULL; g_orig_queue = NULL; g_queue_len = 0;
     }
+    pthread_cond_broadcast(&g_ctrl_cond);
     pthread_mutex_unlock(&g_mtx);
+    pthread_mutex_lock(&g_out_mtx);
+    pthread_cond_broadcast(&g_out_cond);
+    pthread_mutex_unlock(&g_out_mtx);
 }
 
 void player_prepare_resume(const int *track_indices, int count, int start_pos, uint32_t pos_ms, int vol_pct)
@@ -810,6 +1126,7 @@ void player_prepare_resume(const int *track_indices, int count, int start_pos, u
         free(g_queue); free(g_orig_queue);
         g_queue = NULL; g_orig_queue = NULL; g_queue_len = 0;
     }
+    pthread_cond_broadcast(&g_ctrl_cond);
     pthread_mutex_unlock(&g_mtx);
 }
 
@@ -838,6 +1155,7 @@ void player_play_next(int track_idx)
             g_queue_dirty = true;
         }
     }
+    pthread_cond_broadcast(&g_ctrl_cond);
     pthread_mutex_unlock(&g_mtx);
 }
 
@@ -855,6 +1173,7 @@ void player_add_to_queue(int track_idx)
             g_reload_req = true;
         }
     }
+    pthread_cond_broadcast(&g_ctrl_cond);
     pthread_mutex_unlock(&g_mtx);
 }
 
@@ -866,7 +1185,11 @@ void player_jump_queue_pos(int pos)
         g_playing = true;
         g_reload_req = true;
     }
+    pthread_cond_broadcast(&g_ctrl_cond);
     pthread_mutex_unlock(&g_mtx);
+    pthread_mutex_lock(&g_out_mtx);
+    pthread_cond_broadcast(&g_out_cond);
+    pthread_mutex_unlock(&g_out_mtx);
 }
 
 void player_remove_queue_pos(int pos)
@@ -940,22 +1263,43 @@ int player_get_queue(int *out_indices, int max_count)
 
 void player_toggle_pause(void)
 {
+    bool now_playing = false;
     pthread_mutex_lock(&g_mtx);
     if (g_queue_len > 0) g_playing = !g_playing;
+    now_playing = g_playing;
+    pthread_cond_broadcast(&g_ctrl_cond);
     pthread_mutex_unlock(&g_mtx);
+    if (!now_playing) {
+        pthread_mutex_lock(&g_out_mtx);
+        if (!g_rx_active) {
+            g_out_drain_eof = false;
+            g_out_playing = false;
+        }
+        pthread_cond_broadcast(&g_out_cond);
+        pthread_mutex_unlock(&g_out_mtx);
+    }
 }
 
 void player_pause(void)
 {
     pthread_mutex_lock(&g_mtx);
     g_playing = false;
+    pthread_cond_broadcast(&g_ctrl_cond);
     pthread_mutex_unlock(&g_mtx);
+    pthread_mutex_lock(&g_out_mtx);
+    if (!g_rx_active) {
+        g_out_drain_eof = false;
+        g_out_playing = false;
+    }
+    pthread_cond_broadcast(&g_out_cond);
+    pthread_mutex_unlock(&g_out_mtx);
 }
 
 void player_play(void)
 {
     pthread_mutex_lock(&g_mtx);
     if (g_queue_len > 0) g_playing = true;
+    pthread_cond_broadcast(&g_ctrl_cond);
     pthread_mutex_unlock(&g_mtx);
 }
 
@@ -973,8 +1317,16 @@ void player_stop(void)
     g_queue_pos = 0;
     g_pos_ms = 0;
     g_dur_ms = 0;
+    pthread_cond_broadcast(&g_ctrl_cond);
     pthread_mutex_unlock(&g_mtx);
-    usleep(120000);
+    pthread_mutex_lock(&g_out_mtx);
+    if (!g_rx_active) {
+        g_out_drain_eof = false;
+        g_out_playing = false;
+    }
+    pthread_cond_broadcast(&g_out_cond);
+    pthread_mutex_unlock(&g_out_mtx);
+    player_wait_audio_closed(200);
 }
 
 void player_next(void)
@@ -985,7 +1337,11 @@ void player_next(void)
         g_playing = true;
         g_reload_req = true;
     }
+    pthread_cond_broadcast(&g_ctrl_cond);
     pthread_mutex_unlock(&g_mtx);
+    pthread_mutex_lock(&g_out_mtx);
+    pthread_cond_broadcast(&g_out_cond);
+    pthread_mutex_unlock(&g_out_mtx);
 }
 
 void player_prev(void)
@@ -1001,7 +1357,11 @@ void player_prev(void)
             g_reload_req = true;
         }
     }
+    pthread_cond_broadcast(&g_ctrl_cond);
     pthread_mutex_unlock(&g_mtx);
+    pthread_mutex_lock(&g_out_mtx);
+    pthread_cond_broadcast(&g_out_cond);
+    pthread_mutex_unlock(&g_out_mtx);
 }
 
 void player_seek_delta_ms(int delta_ms)
@@ -1009,7 +1369,11 @@ void player_seek_delta_ms(int delta_ms)
     pthread_mutex_lock(&g_mtx);
     g_seek_req_ms += delta_ms;
     g_has_seek_req = true;
+    pthread_cond_broadcast(&g_ctrl_cond);
     pthread_mutex_unlock(&g_mtx);
+    pthread_mutex_lock(&g_out_mtx);
+    pthread_cond_broadcast(&g_out_cond);
+    pthread_mutex_unlock(&g_out_mtx);
 }
 
 void player_set_volume(int vol_pct)

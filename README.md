@@ -47,7 +47,7 @@ https://innioasis.app/firmware_ko.html?brand=Innioasis&model=Y1&software=nugget-
 ### Manual Installation
 1. Obtain `boot_rockbox.img` and `rockbox_sdcard.zip`.
 2. Flash `boot_rockbox.img` to the `boot` partition using:
-   - SP Flash Tool: Load MT6572 scatter, check `BOOTIMG`, select `boot_rockbox.img`, click Download, and connect Y1 holding Volume Down.
+   - SP Flash Tool: Load MT6572 scatter, check `BOOTIMG`, select `boot_rockbox.img`, click Download, press the reset pinhole at the bottom of the Y1 once (the Y1 has no physical POWER or VOLUME buttons), and plug the device into your PC via USB.
    - Fastboot / python-mtk:
      ```bash
      python mtk.py w boot boot_rockbox.img

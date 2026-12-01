@@ -25,11 +25,20 @@ struct art_slot {
 
 static struct art_slot g_cache[ART_CACHE_SIZE];
 static uint32_t        g_stamp = 1;
+static struct art_bitmap g_file_art = { 0 };
+static uint32_t          g_file_art_gen = 0xFFFFFFFFu;
+static char              g_file_art_path[256] = "";
+static bool              g_file_art_valid = false;
+
+static bool decode_mem_to_rgb565(const uint8_t *data, size_t len, struct art_bitmap *out);
 
 void album_art_init(void)
 {
     memset(g_cache, 0, sizeof(g_cache));
     g_stamp = 1;
+    g_file_art_gen = 0xFFFFFFFFu;
+    g_file_art_path[0] = '\0';
+    g_file_art_valid = false;
 }
 
 void album_art_shutdown(void)
@@ -39,6 +48,53 @@ void album_art_shutdown(void)
         g_cache[i].bmp.rgb565 = NULL;
         g_cache[i].valid = false;
     }
+    free(g_file_art.rgb565);
+    g_file_art.rgb565 = NULL;
+    g_file_art.w = 0;
+    g_file_art.h = 0;
+    g_file_art_valid = false;
+    g_file_art_gen = 0xFFFFFFFFu;
+}
+
+const struct art_bitmap *album_art_get_for_file(const char *path, uint32_t generation)
+{
+    if (!path || !path[0])
+        return NULL;
+    if (generation == g_file_art_gen && strcmp(path, g_file_art_path) == 0)
+        return g_file_art_valid ? &g_file_art : NULL;
+
+    free(g_file_art.rgb565);
+    g_file_art.rgb565 = NULL;
+    g_file_art.w = 0;
+    g_file_art.h = 0;
+    g_file_art_valid = false;
+    g_file_art_gen = generation;
+    snprintf(g_file_art_path, sizeof(g_file_art_path), "%s", path);
+
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return NULL;
+    }
+    long sz = ftell(f);
+    if (sz <= 0 || sz > 2 * 1024 * 1024) {
+        fclose(f);
+        return NULL;
+    }
+    rewind(f);
+    uint8_t *buf = malloc((size_t)sz);
+    if (!buf) {
+        fclose(f);
+        return NULL;
+    }
+    size_t rd = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    if (rd > 0 && decode_mem_to_rgb565(buf, rd, &g_file_art))
+        g_file_art_valid = true;
+    free(buf);
+    return g_file_art_valid ? &g_file_art : NULL;
 }
 
 static bool decode_mem_to_rgb565(const uint8_t *data, size_t len, struct art_bitmap *out)

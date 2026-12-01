@@ -47,7 +47,7 @@ https://innioasis.app/firmware_ko.html?brand=Innioasis&model=Y1&software=nugget-
 ### 수동 설치 방법
 1. `boot_rockbox.img` 및 `rockbox_sdcard.zip`을 준비합니다.
 2. 다음 도구를 사용하여 `boot_rockbox.img`를 `boot` 파티션에 플래시합니다:
-   - SP Flash Tool: MT6572 scatter 로드, `BOOTIMG` 체크, `boot_rockbox.img` 선택 후 Download 클릭, 볼륨 다운 버튼을 누른 채로 Y1 연결.
+   - SP Flash Tool: MT6572 scatter 로드, `BOOTIMG` 체크, `boot_rockbox.img` 선택 후 Download 클릭, 기기 하단의 리셋 핀홀을 한 번 누른 뒤(Y1에는 물리 전원/볼륨 버튼이 없습니다) USB로 PC에 연결.
    - Fastboot / python-mtk:
      ```bash
      python mtk.py w boot boot_rockbox.img

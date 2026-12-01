@@ -50,6 +50,11 @@ static struct {
     int  debug_log;
     int  bt_codec;
     int  screenshot;       /* 0 = Off (default), 1 = MENU + Play -> /Screenshots */
+    int  smooth_wheel;     /* 0 = Off (default), 1 = On */
+    int  wheel_touch_btn;  /* 0 = Off, 1 = Require capacitive touch for wheel buttons */
+    int  wheel_speed;      /* 1..5 (default 3 = Normal) */
+    int  wheel_accel;      /* 0..3 (default 2 = Medium) */
+    int  wheel_inertia;    /* 0..3 (default 1 = Low) */
 } g_cfg = {
     .lang             = 0,
     .dark_mode        = 0,
@@ -64,7 +69,12 @@ static struct {
     .usb_perf_tune    = 1,
     .debug_log        = 0,
     .bt_codec         = Y1_BT_CODEC_SBC,
-    .screenshot       = 0
+    .screenshot       = 0,
+    .smooth_wheel     = 0,
+    .wheel_touch_btn  = 0,
+    .wheel_speed      = 3,
+    .wheel_accel      = 2,
+    .wheel_inertia    = 1
 };
 
 static bool g_should_exit = false;
@@ -131,7 +141,13 @@ static void save_settings_conf(void)
     fprintf(f, "debug_log=%d\n", g_cfg.debug_log);
     fprintf(f, "bt_codec=%d\n", g_cfg.bt_codec);
     fprintf(f, "screenshot=%d\n", g_cfg.screenshot);
+    fprintf(f, "smooth_wheel=%d\n", g_cfg.smooth_wheel);
+    fprintf(f, "wheel_touch_btn=%d\n", g_cfg.wheel_touch_btn);
+    fprintf(f, "wheel_speed=%d\n", g_cfg.wheel_speed);
+    fprintf(f, "wheel_accel=%d\n", g_cfg.wheel_accel);
+    fprintf(f, "wheel_inertia=%d\n", g_cfg.wheel_inertia);
     fclose(f);
+    y1_wheel_reload_config();
 }
 
 static void apply_all_settings(void)
@@ -180,9 +196,17 @@ static void load_settings_conf(void)
             else if (strcmp(key, "debug_log") == 0) g_cfg.debug_log = val;
             else if (strcmp(key, "bt_codec") == 0) g_cfg.bt_codec = val;
             else if (strcmp(key, "screenshot") == 0) g_cfg.screenshot = val ? 1 : 0;
+            else if (strcmp(key, "smooth_wheel") == 0) g_cfg.smooth_wheel = val ? 1 : 0;
+            else if (strcmp(key, "wheel_touch_btn") == 0) g_cfg.wheel_touch_btn = val ? 1 : 0;
+            else if (strcmp(key, "wheel_speed") == 0) g_cfg.wheel_speed = (val < 1) ? 1 : (val > 5 ? 5 : val);
+            else if (strcmp(key, "wheel_accel") == 0) g_cfg.wheel_accel = (val < 0) ? 0 : (val > 3 ? 3 : val);
+            else if (strcmp(key, "wheel_inertia") == 0) g_cfg.wheel_inertia = (val < 0) ? 0 : (val > 3 ? 3 : val);
         }
     }
     fclose(f);
+    if (access("/mnt/sdcard/.system/enable_smooth_wheel", F_OK) == 0)
+        g_cfg.smooth_wheel = 1;
+    y1_wheel_reload_config();
 }
 
 /* =========================================================================
@@ -362,6 +386,70 @@ static void act_vibrate_test(void)
 {
     y1_vibrate(g_cfg.vibrate_ms);
     show_toast(TR_ID(STR_HAPTIC_PULSE_SENT), 1000);
+}
+
+static const char *const wheel_speed_choices[] = { "Very Slow", "Slow", "Normal", "Fast", "Very Fast" };
+static const char *const wheel_speed_choices_ko[] = { "매우 느림", "느림", "보통", "빠름", "매우 빠름" };
+static const char *const wheel_level_choices[] = { "Off", "Low", "Medium", "High" };
+static const char *const wheel_level_choices_ko[] = { "끔", "약함", "중간", "강함" };
+
+static int get_smooth_wheel(void) { return g_cfg.smooth_wheel; }
+static void set_smooth_wheel(int v)
+{
+    g_cfg.smooth_wheel = v ? 1 : 0;
+    mkdir("/mnt/sdcard/.system", 0777);
+    if (g_cfg.smooth_wheel) {
+        FILE *f = fopen("/mnt/sdcard/.system/enable_smooth_wheel", "w");
+        if (f) { fprintf(f, "1\n"); fclose(f); }
+        if (access("/proc/y1_wheel_pads", F_OK) != 0) {
+            if (access("/lib/modules/nugget_wheel_fw.ko", F_OK) == 0) {
+                (void)!system("insmod /lib/modules/nugget_wheel_fw.ko op=apply");
+                usleep(120000);
+            }
+            if (access("/lib/modules/nugget_wheel_pads.ko", F_OK) == 0)
+                (void)!system("insmod /lib/modules/nugget_wheel_pads.ko");
+        }
+        save_settings_conf();
+        if (y1_wheel_pads_available()) {
+            y1_wheel_pads_set_enabled(true);
+            show_toast(TR("Smooth Clickwheel enabled", "부드러운 클릭휠 활성화됨"), 1400);
+        } else {
+            show_toast(TR("Saved (reboot to apply)", "저장됨 (재부팅 시 적용)"), 1400);
+        }
+    } else {
+        unlink("/mnt/sdcard/.system/enable_smooth_wheel");
+        y1_wheel_pads_set_enabled(false);
+        save_settings_conf();
+        show_toast(TR("Smooth Clickwheel disabled", "부드러운 클릭휠 비활성화됨"), 1200);
+    }
+}
+
+static int get_wheel_touch_btn(void) { return g_cfg.wheel_touch_btn; }
+static void set_wheel_touch_btn(int v)
+{
+    g_cfg.wheel_touch_btn = v ? 1 : 0;
+    save_settings_conf();
+}
+
+static int get_wheel_speed(void) { return g_cfg.wheel_speed - 1; }
+static void set_wheel_speed(int v)
+{
+    g_cfg.wheel_speed = (v < 0) ? 1 : (v > 4 ? 5 : v + 1);
+    save_settings_conf();
+}
+
+static int get_wheel_accel(void) { return g_cfg.wheel_accel; }
+static void set_wheel_accel(int v)
+{
+    g_cfg.wheel_accel = (v < 0) ? 0 : (v > 3 ? 3 : v);
+    save_settings_conf();
+}
+
+static int get_wheel_inertia(void) { return g_cfg.wheel_inertia; }
+static void set_wheel_inertia(int v)
+{
+    g_cfg.wheel_inertia = (v < 0) ? 0 : (v > 3 ? 3 : v);
+    save_settings_conf();
 }
 
 #define CFG_WP_MAX 256
@@ -788,6 +876,9 @@ static void act_clear_log(void)
     show_toast(TR_ID(STR_DEBUG_LOG_CLEARED), 1200);
 }
 
+static char g_bt_ext_owner[64] = "";
+static char g_wifi_ext_owner[64] = "";
+
 static int get_bt_enabled(void) { return y1_bt_is_enabled() ? 1 : 0; }
 static void set_bt_enabled(int v)
 {
@@ -825,7 +916,10 @@ static void act_bt_disconnect(void)
 
 static void info_bt_status(char *buf, size_t len)
 {
-    snprintf(buf, len, "%s", y1_bt_get_status_str());
+    if (g_bt_ext_owner[0])
+        snprintf(buf, len, TR("Controlled by %s", "%s에서 제어 중"), g_bt_ext_owner);
+    else
+        snprintf(buf, len, "%s", y1_bt_get_status_str());
 }
 
 static void act_return_bootmenu(void) { g_should_exit = true; }
@@ -1622,7 +1716,14 @@ static struct cfg_item status_items[] = {
     { NULL, STR_BATTERY_EN,    STR_BATTERY_KO,    STR_CHARGE_LEVEL_VOLTAGE_EN, STR_CHARGE_LEVEL_VOLTAGE_KO,     "battery-charging", CFG_TYPE_INFO, 0, 0, 0, NULL, NULL, NULL, 0, NULL, NULL, info_battery, NULL },    { NULL, STR_POWER_DRAW_EN, STR_POWER_DRAW_KO,STR_CURRENT_USB_POWER_EN,    STR_CURRENT_USB_POWER_KO, "activity",         CFG_TYPE_INFO, 0, 0, 0, NULL, NULL, NULL, 0, NULL, NULL, info_current, NULL },    { NULL, STR_PROCESSOR_EN,  STR_PROCESSOR_KO,  STR_LIVE_CLOCK_CORE_COUNT_EN,STR_LIVE_CLOCK_CORE_COUNT_KO,   "cpu",              CFG_TYPE_INFO, 0, 0, 0, NULL, NULL, NULL, 0, NULL, NULL, info_cpu,     NULL },    { NULL, STR_MEMORY_EN,     STR_MEMORY_KO,    STR_SYSTEM_RAM_USAGE_EN,       STR_SYSTEM_RAM_USAGE_KO,  "sliders",          CFG_TYPE_INFO, 0, 0, 0, NULL, NULL, NULL, 0, NULL, NULL, info_memory,  NULL },    { NULL, STR_SD_STORAGE_EN, STR_SD_STORAGE_KO, STR_MICROSD_FREE_SPACE_EN,     STR_MICROSD_FREE_SPACE_KO,     "hard-drive",       CFG_TYPE_INFO, 0, 0, 0, NULL, NULL, NULL, 0, NULL, NULL, info_storage, NULL },    { NULL, STR_KERNEL_EN,     STR_KERNEL_KO,      STR_LINUX_KERNEL_VERSION_EN,   STR_LINUX_KERNEL_VERSION_KO,      "info",             CFG_TYPE_INFO, 0, 0, 0, NULL, NULL, NULL, 0, NULL, NULL, info_kernel,  NULL },    { NULL, STR_UPTIME_EN,     STR_UPTIME_KO, STR_TIME_SINCE_BOOT_EN,        STR_TIME_SINCE_BOOT_KO,     "refresh-cw",       CFG_TYPE_INFO, 0, 0, 0, NULL, NULL, NULL, 0, NULL, NULL, info_uptime,  NULL },};
 
 static struct cfg_item display_items[] = {
-    { "dark_mode",      STR_DARK_MODE_EN,        STR_DARK_MODE_KO,       STR_DARK_MEUI_COLOR_THEME_EN,     STR_DARK_MEUI_COLOR_THEME_KO,  "sliders", CFG_TYPE_TOGGLE, 0, 1,   1, NULL, NULL, NULL, 0, get_dark_mode,  set_dark_mode,  NULL, NULL },    { NULL,             STR_WALLPAPER_EN,        STR_WALLPAPER_KO,        STR_PNG_JPG_BACKGROUND_IMAGE_EN,STR_PNG_JPG_BACKGROUND_IMAGE_KO,  "image",   CFG_TYPE_ACTION, 0, 0,   0, NULL, NULL, NULL, 0, NULL,           NULL,           NULL, act_open_wallpaper },    { NULL,             STR_FONT_EN,             STR_FONT_KO,            STR_CUSTOM_TTF_OTF_UI_FONT_EN,  STR_CUSTOM_TTF_OTF_UI_FONT_KO,  "sliders", CFG_TYPE_ACTION, 0, 0,   0, NULL, NULL, NULL, 0, NULL,           NULL,           NULL, act_open_font },    { "brightness_pct", STR_BRIGHTNESS_EN,       STR_BRIGHTNESS_KO,       STR_BACKLIGHT_INTENSITY_EN,       STR_BACKLIGHT_INTENSITY_KO,     "sun",     CFG_TYPE_INT,    5, 100, 5, "%",  NULL, NULL, 0, get_brightness, set_brightness, NULL, NULL },    { "eco_mode",       STR_DISPLAY_ECO_MODE_EN, STR_DISPLAY_ECO_MODE_KO, STR_PANEL_LOW_POWER_MODE_EN,      STR_PANEL_LOW_POWER_MODE_KO,       "sliders", CFG_TYPE_TRISTATE, 0, 2,  1, NULL, NULL, NULL, 0, get_eco_mode,   set_eco_mode,   NULL, NULL },    { "touch_scan",     STR_TOUCH_WHEEL_EN,      STR_TOUCH_WHEEL_KO,         STR_CAPACITIVE_WHEEL_SCANNING_EN, STR_CAPACITIVE_WHEEL_SCANNING_KO,  "activity",CFG_TYPE_TRISTATE, 0, 2,  1, NULL, NULL, NULL, 0, get_touch_scan, set_touch_scan, NULL, NULL },    { "vibrate_ms",     STR_HAPTIC_DURATION_EN,  STR_HAPTIC_DURATION_KO,       STR_MOTOR_PULSE_LENGTH_EN,        STR_MOTOR_PULSE_LENGTH_KO,    "vibrate", CFG_TYPE_INT,    5, 100, 5, "ms", NULL, NULL, 0, get_vibrate_ms, set_vibrate_ms, NULL, NULL },    { NULL,             STR_TEST_HAPTICS_EN,     STR_TEST_HAPTICS_KO,     STR_TRIGGER_VIBRATION_PULSE_EN,   STR_TRIGGER_VIBRATION_PULSE_KO,"vibrate", CFG_TYPE_ACTION, 0, 0,   0, NULL, NULL, NULL, 0, NULL,           NULL,           NULL, act_vibrate_test },};
+    { "dark_mode",      STR_DARK_MODE_EN,        STR_DARK_MODE_KO,       STR_DARK_MEUI_COLOR_THEME_EN,     STR_DARK_MEUI_COLOR_THEME_KO,  "sliders", CFG_TYPE_TOGGLE, 0, 1,   1, NULL, NULL, NULL, 0, get_dark_mode,  set_dark_mode,  NULL, NULL },    { NULL,             STR_WALLPAPER_EN,        STR_WALLPAPER_KO,        STR_PNG_JPG_BACKGROUND_IMAGE_EN,STR_PNG_JPG_BACKGROUND_IMAGE_KO,  "image",   CFG_TYPE_ACTION, 0, 0,   0, NULL, NULL, NULL, 0, NULL,           NULL,           NULL, act_open_wallpaper },    { NULL,             STR_FONT_EN,             STR_FONT_KO,            STR_CUSTOM_TTF_OTF_UI_FONT_EN,  STR_CUSTOM_TTF_OTF_UI_FONT_KO,  "sliders", CFG_TYPE_ACTION, 0, 0,   0, NULL, NULL, NULL, 0, NULL,           NULL,           NULL, act_open_font },    { "brightness_pct", STR_BRIGHTNESS_EN,       STR_BRIGHTNESS_KO,       STR_BACKLIGHT_INTENSITY_EN,       STR_BACKLIGHT_INTENSITY_KO,     "sun",     CFG_TYPE_INT,    5, 100, 5, "%",  NULL, NULL, 0, get_brightness, set_brightness, NULL, NULL },    { "eco_mode",       STR_DISPLAY_ECO_MODE_EN, STR_DISPLAY_ECO_MODE_KO, STR_PANEL_LOW_POWER_MODE_EN,      STR_PANEL_LOW_POWER_MODE_KO,       "sliders", CFG_TYPE_TRISTATE, 0, 2,  1, NULL, NULL, NULL, 0, get_eco_mode,   set_eco_mode,   NULL, NULL },    { "touch_scan",     STR_TOUCH_WHEEL_EN,      STR_TOUCH_WHEEL_KO,         STR_CAPACITIVE_WHEEL_SCANNING_EN, STR_CAPACITIVE_WHEEL_SCANNING_KO,  "activity",CFG_TYPE_TRISTATE, 0, 2,  1, NULL, NULL, NULL, 0, get_touch_scan, set_touch_scan, NULL, NULL },    { "smooth_wheel",   "Smooth Clickwheel",     "부드러운 클릭휠",          "16-step capacitive pad wheel",   "16단계 정전식 패드 휠",            "disc",    CFG_TYPE_TOGGLE,   0, 1,  1, NULL, NULL, NULL, 0, get_smooth_wheel, set_smooth_wheel, NULL, NULL },    { "vibrate_ms",     STR_HAPTIC_DURATION_EN,  STR_HAPTIC_DURATION_KO,       STR_MOTOR_PULSE_LENGTH_EN,        STR_MOTOR_PULSE_LENGTH_KO,    "vibrate", CFG_TYPE_INT,    5, 100, 5, "ms", NULL, NULL, 0, get_vibrate_ms, set_vibrate_ms, NULL, NULL },    { NULL,             STR_TEST_HAPTICS_EN,     STR_TEST_HAPTICS_KO,     STR_TRIGGER_VIBRATION_PULSE_EN,   STR_TRIGGER_VIBRATION_PULSE_KO,"vibrate", CFG_TYPE_ACTION, 0, 0,   0, NULL, NULL, NULL, 0, NULL,           NULL,           NULL, act_vibrate_test },};
+
+static struct cfg_item clickwheel_items[] = {
+    { "wheel_touch_btn", "Touch Required for Button", "터치 후 버튼 입력",  "Require finger touch for wheel keys", "터치 중일 때만 휠 버튼 입력", "activity", CFG_TYPE_TOGGLE, 0, 1, 1, NULL, NULL, NULL, 0, get_wheel_touch_btn, set_wheel_touch_btn, NULL, NULL },
+    { "wheel_speed",     "Speed",                     "속도",               "Steps per full wheel revolution",     "한 바퀴 회전당 단계 수",       "sliders",  CFG_TYPE_CHOICE, 0, 4, 1, NULL, wheel_speed_choices, wheel_speed_choices_ko, 5, get_wheel_speed, set_wheel_speed, NULL, NULL },
+    { "wheel_accel",     "Acceleration",              "가속",               "Fast spin speed multiplier",          "빠른 회전 시 가속 배율",       "activity", CFG_TYPE_CHOICE, 0, 3, 1, NULL, wheel_level_choices, wheel_level_choices_ko, 4, get_wheel_accel, set_wheel_accel, NULL, NULL },
+    { "wheel_inertia",   "Inertia",                   "관성",               "Coast after lifting finger",          "손을 뗀 후 관성 스크롤",       "disc",     CFG_TYPE_CHOICE, 0, 3, 1, NULL, wheel_level_choices, wheel_level_choices_ko, 4, get_wheel_inertia, set_wheel_inertia, NULL, NULL },
+};
 
 static struct cfg_item cpu_items[] = {
     { "cpu_mode",         STR_CPU_GOVERNOR_EN,     STR_CPU_GOVERNOR_KO,      STR_FREQUENCY_SCALING_POLICY_EN, STR_FREQUENCY_SCALING_POLICY_KO,   "cpu",     CFG_TYPE_CHOICE,   0, 5, 1, NULL, cpu_mode_choices, cpu_mode_choices_ko, 6, get_cpu_mode,     set_cpu_mode,     NULL, NULL },    { "dual_core",        STR_DUAL_CORE_EN,        STR_DUAL_CORE_KO,       STR_ENABLE_SECOND_CORTEX_A7_EN,  STR_ENABLE_SECOND_CORTEX_A7_KO, "cpu",     CFG_TYPE_TRISTATE, 0, 2, 1, NULL, NULL,             NULL,                0, get_dual_core,    set_dual_core,    NULL, NULL },    { "screen_off_clamp", STR_SCREEN_OFF_CLAMP_EN, STR_SCREEN_OFF_CLAMP_KO,  STR_CLAMP_TO_390MHZ_OFF_SCREEN_EN,STR_CLAMP_TO_390MHZ_OFF_SCREEN_KO,"sliders",CFG_TYPE_TRISTATE, 0, 2, 1, NULL, NULL,             NULL,                0, get_screen_clamp, set_screen_clamp, NULL, NULL },    { NULL,               STR_LIVE_CLOCK_EN,       STR_LIVE_CLOCK_KO,       STR_CURRENT_CPU_FREQUENCY_EN,    STR_CURRENT_CPU_FREQUENCY_KO,      "activity",CFG_TYPE_INFO,   0, 0, 0, NULL, NULL,             NULL,                0, NULL,             NULL,             info_cpu, NULL },};
@@ -1642,7 +1743,10 @@ static void set_wifi_enable(int v)
 }
 static void info_wifi_status(char *buf, size_t len)
 {
-    snprintf(buf, len, "%s", y1_wifi_get_status_str());
+    if (g_wifi_ext_owner[0])
+        snprintf(buf, len, TR("Controlled by %s", "%s에서 제어 중"), g_wifi_ext_owner);
+    else
+        snprintf(buf, len, "%s", y1_wifi_get_status_str());
 }
 static void info_wifi_ip(char *buf, size_t len)
 {
@@ -1673,9 +1777,12 @@ static struct cfg_item usb_items[] = {
 static struct cfg_item power_items[] = {
     { "lang",       STR_LANGUAGE_EN,      STR_LANGUAGE_KO,  STR_SWITCH_ENGLISH_EN,        STR_SWITCH_ENGLISH_KO,           "globe",      CFG_TYPE_CHOICE, 0, 1, 1, NULL, lang_choices, lang_choices, 2, get_lang,       set_lang,       NULL, NULL },    { "screenshot", STR_SCREENSHOT_EN,    STR_SCREENSHOT_KO,         STR_MENU_PLAY_SAVES_TO_SCREENSHOTS_EN, STR_MENU_PLAY_SAVES_TO_SCREENSHOTS_KO, "camera",     CFG_TYPE_TOGGLE, 0, 1, 1, NULL, NULL,         NULL,         0, get_screenshot, set_screenshot, NULL, NULL },    { "debug_log",  STR_Y1_DEBUG_LOG_EN,  STR_Y1_DEBUG_LOG_KO,   STR_WRITE_SYSTEM_Y1_DEBUG_TXT_EN,     STR_WRITE_SYSTEM_Y1_DEBUG_TXT_KO,    "info",       CFG_TYPE_TOGGLE, 0, 1, 1, NULL, NULL,         NULL,         0, get_debug_log,  set_debug_log,  NULL, NULL },    { NULL,        STR_CLEAR_LOG_EN,     STR_CLEAR_LOG_KO,        STR_DELETE_Y1_DEBUG_TXT_EN,        STR_DELETE_Y1_DEBUG_TXT_KO,  "trash-2",    CFG_TYPE_ACTION, 0, 0, 0, NULL, NULL,         NULL,         0, NULL,          NULL,          NULL, act_clear_log },    { NULL,        STR_RESET_SETTINGS_EN,STR_RESET_SETTINGS_KO,      STR_RESTORE_DEFAULT_SETTINGS_EN,   STR_RESTORE_DEFAULT_SETTINGS_KO,  "rotate-ccw", CFG_TYPE_ACTION, 0, 0, 0, NULL, NULL,         NULL,         0, NULL,          NULL,          NULL, act_reset_settings },    { NULL,        STR_EXIT_CONFIGAPP_EN,STR_EXIT_CONFIGAPP_KO,     STR_RETURN_TO_CALLER_EN,           STR_RETURN_TO_CALLER_KO, "arrow-left", CFG_TYPE_ACTION, 0, 0, 0, NULL, NULL,         NULL,         0, NULL,          NULL,          NULL, act_return_bootmenu },    { NULL,        STR_REBOOT_DEVICE_EN, STR_REBOOT_DEVICE_KO,      STR_RESTART_THE_Y1_EN,             STR_RESTART_THE_Y1_KO,           "rotate-ccw", CFG_TYPE_ACTION, 0, 0, 0, NULL, NULL,         NULL,         0, NULL,          NULL,          NULL, act_reboot },    { NULL,        STR_POWER_OFF_EN,     STR_POWER_OFF_KO,        STR_SHUT_DOWN_SAFELY_EN,           STR_SHUT_DOWN_SAFELY_KO,     "power",      CFG_TYPE_ACTION, 0, 0, 0, NULL, NULL,         NULL,         0, NULL,          NULL,          NULL, act_poweroff },};
 
+static void act_quit_running_app(void);
+
 static struct cfg_item launch_items[] = {
     { NULL, STR_DEFAULT_LAUNCH_APP_EN,     STR_DEFAULT_LAUNCH_APP_KO,          STR_APP_STARTED_ON_BOOT_EN,           STR_APP_STARTED_ON_BOOT_KO,       "play",       CFG_TYPE_CHOICE, 0, 2, 1, NULL, default_player_choices, default_player_choices, 3, get_default_player, set_default_player, NULL, NULL },
     { NULL, STR_RESCAN_SOFTWARE_EN,        STR_RESCAN_SOFTWARE_KO,         STR_SCAN_HIDDEN_FOLDERS_ON_SD_EN,     STR_SCAN_HIDDEN_FOLDERS_ON_SD_KO,  "refresh-cw", CFG_TYPE_ACTION, 0, 0, 0, NULL, NULL,                   NULL,                   0, NULL,               NULL,               NULL, scan_launch_apps },
+    { NULL, "Quit Running App",            "실행 중인 앱 종료",            "Close running background/parent app", "실행 중인 배경/상위 앱 종료",      "x",          CFG_TYPE_ACTION, 0, 0, 0, NULL, NULL,                   NULL,                   0, NULL,               NULL,               NULL, act_quit_running_app },
 };
 
 static struct cfg_item serial_items[] = {
@@ -1688,12 +1795,39 @@ static struct cfg_item debug_items[] = {
     { NULL, STR_SAVE_DEBUG_INFO_EN, STR_SAVE_DEBUG_INFO_KO, STR_WRITE_DEBUGINFO_TXT_TO_SD_EN, STR_WRITE_DEBUGINFO_TXT_TO_SD_KO, "hard-drive", CFG_TYPE_ACTION, 0, 0, 0, NULL, NULL, NULL, 0, NULL, NULL, NULL, act_save_debug_info },};
 
 static struct cfg_item exit_power_items[] = {
-    { NULL, STR_EXIT_CONFIGAPP_EN, STR_EXIT_CONFIGAPP_KO, STR_RETURN_TO_CALLER_EN, STR_RETURN_TO_CALLER_KO, "arrow-left", CFG_TYPE_ACTION, 0, 0, 0, NULL, NULL, NULL, 0, NULL, NULL, NULL, act_return_bootmenu },    { NULL, STR_REBOOT_DEVICE_EN,  STR_REBOOT_DEVICE_KO,  STR_RESTART_THE_Y1_EN,   STR_RESTART_THE_Y1_KO,           "rotate-ccw", CFG_TYPE_ACTION, 0, 0, 0, NULL, NULL, NULL, 0, NULL, NULL, NULL, act_reboot },    { NULL, STR_SHUT_DOWN_EN,      STR_SHUT_DOWN_KO,    STR_POWER_OFF_SAFELY_EN, STR_POWER_OFF_SAFELY_KO,     "power",      CFG_TYPE_ACTION, 0, 0, 0, NULL, NULL, NULL, 0, NULL, NULL, NULL, act_poweroff },};
+    { NULL, STR_EXIT_CONFIGAPP_EN, STR_EXIT_CONFIGAPP_KO, STR_RETURN_TO_CALLER_EN, STR_RETURN_TO_CALLER_KO, "arrow-left", CFG_TYPE_ACTION, 0, 0, 0, NULL, NULL, NULL, 0, NULL, NULL, NULL, act_return_bootmenu },    { NULL, "Quit Running App", "실행 중인 앱 종료", "Close running background/parent app", "실행 중인 배경/상위 앱 종료", "x", CFG_TYPE_ACTION, 0, 0, 0, NULL, NULL, NULL, 0, NULL, NULL, NULL, act_quit_running_app },    { NULL, STR_REBOOT_DEVICE_EN,  STR_REBOOT_DEVICE_KO,  STR_RESTART_THE_Y1_EN,   STR_RESTART_THE_Y1_KO,           "rotate-ccw", CFG_TYPE_ACTION, 0, 0, 0, NULL, NULL, NULL, 0, NULL, NULL, NULL, act_reboot },    { NULL, STR_SHUT_DOWN_EN,      STR_SHUT_DOWN_KO,    STR_POWER_OFF_SAFELY_EN, STR_POWER_OFF_SAFELY_KO,     "power",      CFG_TYPE_ACTION, 0, 0, 0, NULL, NULL, NULL, 0, NULL, NULL, NULL, act_poweroff },};
 
 static struct cfg_page g_pages[] = {
-    { "launch",   STR_LAUNCH_EN,            STR_LAUNCH_KO,             STR_START_INSTALLED_SOFTWARE_EN,   STR_START_INSTALLED_SOFTWARE_KO,     "play",      0xFF10B981U, launch_items,   (int)(sizeof(launch_items) / sizeof(launch_items[0])),     false, false, true,  false },    { "status",   STR_SYSTEM_STATUS_EN,     STR_SYSTEM_STATUS_KO,      STR_BATTERY_CPU_RAM_DISK_EN,   STR_BATTERY_CPU_RAM_DISK_KO, "activity",  0xFF16A34AU, status_items,   (int)(sizeof(status_items) / sizeof(status_items[0])),     false, false, false, false },    { "display",  STR_DISPLAY_HAPTICS_EN, STR_DISPLAY_HAPTICS_KO,     STR_BRIGHTNESS_WHEEL_MOTOR_EN,  STR_BRIGHTNESS_WHEEL_MOTOR_KO,      "sun",       0xFFD97706U, display_items,  (int)(sizeof(display_items) / sizeof(display_items[0])),   false, false, false, false },    { "cpu",      STR_CPU_POWER_EN,       STR_CPU_POWER_KO,      STR_GOVERNOR_CORE_HOTPLUG_EN,    STR_GOVERNOR_CORE_HOTPLUG_KO,        "cpu",       0xFF2563EBU, cpu_items,      (int)(sizeof(cpu_items) / sizeof(cpu_items[0])),           false, false, false, false },    { "datetime", STR_DATE_TIME_EN,       STR_DATE_TIME_KO,     STR_S_12_HOUR_CLOCK_RTC_EN,        STR_S_12_HOUR_CLOCK_RTC_KO,       "clock",     0xFF0EA5E9U, datetime_items, (int)(sizeof(datetime_items) / sizeof(datetime_items[0])), false, false, false, false },    { "bt",       STR_BLUETOOTH_EN,         STR_BLUETOOTH_KO,         STR_SCAN_PAIR_A2DP_CODEC_EN,    STR_SCAN_PAIR_A2DP_CODEC_KO,    "bluetooth", 0xFF0284C7U, bt_items,       (int)(sizeof(bt_items) / sizeof(bt_items[0])),             true,  false, false, false },    { "wifi",     STR_WI_FI_EN,             STR_WI_FI_KO,            STR_SCAN_CONNECT_WIRELESS_EN,    STR_SCAN_CONNECT_WIRELESS_KO, "wifi",      0xFF0284C7U, wifi_items,     (int)(sizeof(wifi_items) / sizeof(wifi_items[0])),           false, true,  false, false },    { "usb",      STR_USB_STORAGE_EN,     STR_USB_STORAGE_KO,    STR_IPOD_MODE_DISK_SYNC_EN,      STR_IPOD_MODE_DISK_SYNC_KO,        "usb",       0xFF7C3AEDU, usb_items,      (int)(sizeof(usb_items) / sizeof(usb_items[0])),           false, false, false, false },    { "serial",   STR_SERIAL_TERMINAL_EN,   STR_SERIAL_TERMINAL_KO,    STR_USB_ACM_ROOT_CONSOLE_EN,       STR_USB_ACM_ROOT_CONSOLE_KO,            "terminal",  0xFF0F766EU, serial_items,   (int)(sizeof(serial_items) / sizeof(serial_items[0])),     false, false, false, false },    { "debug",    STR_DEBUG_INFO_EN,        STR_DEBUG_INFO_KO,      STR_HARDWARE_SYSTEM_DUMP_EN,     STR_HARDWARE_SYSTEM_DUMP_KO,    "bug",       0xFF6366F1U, debug_items,    (int)(sizeof(debug_items) / sizeof(debug_items[0])),      false, false, false, true  },    { "system",   STR_SYSTEM_POWER_EN,    STR_SYSTEM_POWER_KO,   STR_LANGUAGE_DEBUG_LOGS_EN,      STR_LANGUAGE_DEBUG_LOGS_KO,        "settings",  0xFF64748BU, power_items,      (int)(sizeof(power_items) / sizeof(power_items[0])),           false, false, false, false },    { "exit",     STR_EXIT_SHUT_DOWN_EN,  STR_EXIT_SHUT_DOWN_KO, STR_EXIT_APP_OR_POWER_OFF_EN,      STR_EXIT_APP_OR_POWER_OFF_KO,     "power",     0xFFDC2626U, exit_power_items, (int)(sizeof(exit_power_items) / sizeof(exit_power_items[0])), false, false, false, false },};
+    { "launch",     STR_LAUNCH_EN,            STR_LAUNCH_KO,             STR_START_INSTALLED_SOFTWARE_EN,   STR_START_INSTALLED_SOFTWARE_KO,     "play",      0xFF10B981U, launch_items,     (int)(sizeof(launch_items) / sizeof(launch_items[0])),     false, false, true,  false },    { "status",   STR_SYSTEM_STATUS_EN,     STR_SYSTEM_STATUS_KO,      STR_BATTERY_CPU_RAM_DISK_EN,   STR_BATTERY_CPU_RAM_DISK_KO, "activity",  0xFF16A34AU, status_items,   (int)(sizeof(status_items) / sizeof(status_items[0])),     false, false, false, false },    { "display",  STR_DISPLAY_HAPTICS_EN, STR_DISPLAY_HAPTICS_KO,     STR_BRIGHTNESS_WHEEL_MOTOR_EN,  STR_BRIGHTNESS_WHEEL_MOTOR_KO,      "sun",       0xFFD97706U, display_items,  (int)(sizeof(display_items) / sizeof(display_items[0])),   false, false, false, false },    { "clickwheel", "Clickwheel",             "클릭휠",                  "Touch, speed, accel & inertia",   "터치, 속도, 가속 및 관성",          "disc",      0xFFF59E0BU, clickwheel_items, (int)(sizeof(clickwheel_items) / sizeof(clickwheel_items[0])), false, false, false, false },    { "cpu",      STR_CPU_POWER_EN,       STR_CPU_POWER_KO,      STR_GOVERNOR_CORE_HOTPLUG_EN,    STR_GOVERNOR_CORE_HOTPLUG_KO,        "cpu",       0xFF2563EBU, cpu_items,      (int)(sizeof(cpu_items) / sizeof(cpu_items[0])),           false, false, false, false },    { "datetime", STR_DATE_TIME_EN,       STR_DATE_TIME_KO,     STR_S_12_HOUR_CLOCK_RTC_EN,        STR_S_12_HOUR_CLOCK_RTC_KO,       "clock",     0xFF0EA5E9U, datetime_items, (int)(sizeof(datetime_items) / sizeof(datetime_items[0])), false, false, false, false },    { "bt",       STR_BLUETOOTH_EN,         STR_BLUETOOTH_KO,         STR_SCAN_PAIR_A2DP_CODEC_EN,    STR_SCAN_PAIR_A2DP_CODEC_KO,    "bluetooth", 0xFF0284C7U, bt_items,       (int)(sizeof(bt_items) / sizeof(bt_items[0])),             true,  false, false, false },    { "wifi",     STR_WI_FI_EN,             STR_WI_FI_KO,            STR_SCAN_CONNECT_WIRELESS_EN,    STR_SCAN_CONNECT_WIRELESS_KO, "wifi",      0xFF0284C7U, wifi_items,     (int)(sizeof(wifi_items) / sizeof(wifi_items[0])),           false, true,  false, false },    { "usb",      STR_USB_STORAGE_EN,     STR_USB_STORAGE_KO,    STR_IPOD_MODE_DISK_SYNC_EN,      STR_IPOD_MODE_DISK_SYNC_KO,        "usb",       0xFF7C3AEDU, usb_items,      (int)(sizeof(usb_items) / sizeof(usb_items[0])),           false, false, false, false },    { "serial",   STR_SERIAL_TERMINAL_EN,   STR_SERIAL_TERMINAL_KO,    STR_USB_ACM_ROOT_CONSOLE_EN,       STR_USB_ACM_ROOT_CONSOLE_KO,            "terminal",  0xFF0F766EU, serial_items,   (int)(sizeof(serial_items) / sizeof(serial_items[0])),     false, false, false, false },    { "debug",    STR_DEBUG_INFO_EN,        STR_DEBUG_INFO_KO,      STR_HARDWARE_SYSTEM_DUMP_EN,     STR_HARDWARE_SYSTEM_DUMP_KO,    "bug",       0xFF6366F1U, debug_items,    (int)(sizeof(debug_items) / sizeof(debug_items[0])),      false, false, false, true  },    { "system",   STR_SYSTEM_POWER_EN,    STR_SYSTEM_POWER_KO,   STR_LANGUAGE_DEBUG_LOGS_EN,      STR_LANGUAGE_DEBUG_LOGS_KO,        "settings",  0xFF64748BU, power_items,      (int)(sizeof(power_items) / sizeof(power_items[0])),           false, false, false, false },    { "exit",     STR_EXIT_SHUT_DOWN_EN,  STR_EXIT_SHUT_DOWN_KO, STR_EXIT_APP_OR_POWER_OFF_EN,      STR_EXIT_APP_OR_POWER_OFF_KO,     "power",     0xFFDC2626U, exit_power_items, (int)(sizeof(exit_power_items) / sizeof(exit_power_items[0])), false, false, false, false },};
 
 #define NUM_PAGES ((int)(sizeof(g_pages) / sizeof(g_pages[0])))
+
+static bool page_is_visible(int idx)
+{
+    if (idx < 0 || idx >= NUM_PAGES) return false;
+    if (strcmp(g_pages[idx].id, "clickwheel") == 0)
+        return g_cfg.smooth_wheel != 0;
+    return true;
+}
+
+static int visible_page_count(void)
+{
+    int n = 0;
+    for (int i = 0; i < NUM_PAGES; i++)
+        if (page_is_visible(i)) n++;
+    return n;
+}
+
+static int visible_page_at(int vis_idx)
+{
+    int cur = 0;
+    for (int i = 0; i < NUM_PAGES; i++) {
+        if (!page_is_visible(i)) continue;
+        if (cur == vis_idx) return i;
+        cur++;
+    }
+    return 0;
+}
 
 /* =========================================================================
  * UI Navigation & Rendering State
@@ -1713,6 +1847,7 @@ static int   g_choice_sel = 0;
 
 /* App Switch Confirmation Modal (when launched from MeUI/Rockbox) */
 static bool  g_switch_open = false;
+static bool  g_switch_is_quit = false;
 static int   g_switch_sel = 1;
 static int   g_switch_target_idx = -1;
 static pid_t g_switch_pid = 0;
@@ -1725,6 +1860,17 @@ static int      g_scroll_last_dir = 0;
 static bool     g_abc_active = false;
 static uint64_t g_abc_until_ms = 0;
 static char     g_abc_label[8] = "";
+
+#define ABC_SCROLL_MIN_VELOCITY_STEPS_S_X10 125
+
+static bool cfg_scroll_velocity_is_fast(uint64_t elapsed_ms)
+{
+    if (elapsed_ms == 0)
+        return false;
+
+    uint64_t velocity_steps_s_x10 = 10000ULL / elapsed_ms;
+    return velocity_steps_s_x10 >= ABC_SCROLL_MIN_VELOCITY_STEPS_S_X10;
+}
 
 static uint64_t cfg_now_ms(void)
 {
@@ -1887,8 +2033,12 @@ static void render_home(int ox)
     int step_y = card_h + gap_y;
     int visible_rows = 2;
 
+    int vis_n = visible_page_count();
+    if (g_home_sel >= vis_n) g_home_sel = vis_n - 1;
+    if (g_home_sel < 0) g_home_sel = 0;
+
     int sel_row = g_home_sel / cols;
-    int total_rows = (NUM_PAGES + cols - 1) / cols;
+    int total_rows = (vis_n + cols - 1) / cols;
     if (sel_row < g_home_row_scroll)
         g_home_row_scroll = sel_row;
     if (sel_row >= g_home_row_scroll + visible_rows)
@@ -1900,13 +2050,14 @@ static void render_home(int ox)
 
     gfx_set_clip_y(60, UI_H - 4);
     uint64_t tnow = cfg_now_ms();
-    for (int i = 0; i < NUM_PAGES; i++) {
-        int col = i % cols;
-        int row = i / cols;
+    for (int vi = 0; vi < vis_n; vi++) {
+        int i = visible_page_at(vi);
+        int col = vi % cols;
+        int row = vi / cols;
         int x = pad_x + ox + col * (card_w + gap_x);
         int y = top_y + (int)roundf(((float)row - g_home_row_scroll_anim) * (float)step_y);
         if (y + card_h < 60 || y > UI_H) continue;
-        bool sel = (i == g_home_sel);
+        bool sel = (vi == g_home_sel);
         float t = cfg_item_pill_get(-1, i, sel, tnow);
         /* Grid card: slightly round more on selection (24 -> 36), not a pill */
         int r = (int)roundf(24.0f + t * 12.0f);
@@ -2016,7 +2167,9 @@ static void render_choice_modal(const struct cfg_item *it)
 
 static void render_switch_modal(void)
 {
-    if (!g_switch_open || g_switch_target_idx < 0 || g_switch_target_idx >= g_launch_count)
+    if (!g_switch_open)
+        return;
+    if (!g_switch_is_quit && (g_switch_target_idx < 0 || g_switch_target_idx >= g_launch_count))
         return;
     gfx_set_text_shadow(false);
     int mw = 410, mh = 196;
@@ -2025,13 +2178,19 @@ static void render_switch_modal(void)
 
     gfx_fill_round_rect(mx, my, mw, mh, 30, COL_MODAL_BG);
     gfx_stroke_round_rect(mx, my, mw, mh, 30, 2, COL_BORDER_HI);
-    gfx_draw_text_ellipsize(mx + 24, my + 22, mw - 48, TR_ID(STR_CLOSE_APP_TITLE),
+    gfx_draw_text_ellipsize(mx + 24, my + 22, mw - 48,
+                            g_switch_is_quit ? TR("Quit Running App?", "실행 중인 앱 종료?") : TR_ID(STR_CLOSE_APP_TITLE),
                             24.0f, UI_FONT_SEMIBOLD, COL_TEXT);
 
     char body[160];
-    snprintf(body, sizeof(body), TR_ID(STR_CLOSE_APP_BODY),
-             g_switch_cur_name[0] ? g_switch_cur_name : "App",
-             g_launch_apps[g_switch_target_idx].name);
+    if (g_switch_is_quit) {
+        snprintf(body, sizeof(body), TR("Close %s and stay in ConfigApp?", "%s을(를) 종료하고 ConfigApp에 남을까요?"),
+                 g_switch_cur_name[0] ? g_switch_cur_name : "App");
+    } else {
+        snprintf(body, sizeof(body), TR_ID(STR_CLOSE_APP_BODY),
+                 g_switch_cur_name[0] ? g_switch_cur_name : "App",
+                 g_launch_apps[g_switch_target_idx].name);
+    }
     gfx_draw_text_ellipsize(mx + 24, my + 66, mw - 48, body,
                             21.0f, UI_FONT_REGULAR, COL_TEXT_DIM);
 
@@ -2054,6 +2213,21 @@ static void render_switch_modal(void)
                   g_switch_sel == 1 ? COL_ACCENT_TEXT : COL_TEXT);
 }
 
+static void format_proc_friendly_name(const char *comm, char *out, size_t out_sz)
+{
+    if (!out || out_sz == 0) return;
+    if (!comm || !comm[0]) {
+        snprintf(out, out_sz, "App");
+        return;
+    }
+    if (strcmp(comm, "meui") == 0)
+        snprintf(out, out_sz, "MeUI");
+    else if (strcmp(comm, "rockbox") == 0)
+        snprintf(out, out_sz, "Rockbox");
+    else
+        snprintf(out, out_sz, "%s", comm);
+}
+
 static pid_t find_running_app_pid(char *out_name, size_t out_sz)
 {
     DIR *d = opendir("/proc");
@@ -2074,10 +2248,7 @@ static pid_t find_running_app_pid(char *out_name, size_t out_sz)
             if (nl) *nl = '\0';
             if (strcmp(comm, "meui") == 0 || strcmp(comm, "rockbox") == 0) {
                 found = pid;
-                if (out_name && out_sz > 0) {
-                    snprintf(out_name, out_sz, "%s",
-                             strcmp(comm, "meui") == 0 ? "MeUI" : "Rockbox");
-                }
+                format_proc_friendly_name(comm, out_name, out_sz);
                 fclose(f);
                 break;
             }
@@ -2085,7 +2256,157 @@ static pid_t find_running_app_pid(char *out_name, size_t out_sz)
         fclose(f);
     }
     closedir(d);
+
+    if (found == 0) {
+        pid_t ppid = getppid();
+        if (ppid > 1 && ppid != self) {
+            char cpath[64], comm[64] = "";
+            snprintf(cpath, sizeof(cpath), "/proc/%d/comm", (int)ppid);
+            FILE *f = fopen(cpath, "r");
+            if (f) {
+                if (fgets(comm, sizeof(comm), f)) {
+                    char *nl = strchr(comm, '\n');
+                    if (nl) *nl = '\0';
+                    if (comm[0] &&
+                        strcmp(comm, "init") != 0 &&
+                        strcmp(comm, "sh") != 0 &&
+                        strcmp(comm, "ash") != 0 &&
+                        strcmp(comm, "busybox") != 0 &&
+                        strcmp(comm, "configapp") != 0) {
+                        found = ppid;
+                        format_proc_friendly_name(comm, out_name, out_sz);
+                    }
+                }
+                fclose(f);
+            }
+        }
+    }
     return found;
+}
+
+static bool read_live_owner_file(const char *path, char *out_name, size_t out_sz)
+{
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return false;
+    int pid = 0;
+    char comm[64] = "";
+    if (fscanf(f, "%d", &pid) == 1) {
+        int c;
+        while ((c = fgetc(f)) != EOF && c != '\n') {}
+        if (fgets(comm, sizeof(comm), f)) {
+            char *nl = strchr(comm, '\n');
+            if (nl) *nl = '\0';
+        }
+    }
+    fclose(f);
+
+    if (pid <= 1 || pid == (int)getpid())
+        return false;
+
+    char ppath[64];
+    snprintf(ppath, sizeof(ppath), "/proc/%d", pid);
+    if (access(ppath, F_OK) != 0) {
+        unlink(path);
+        return false;
+    }
+
+    if (!comm[0]) {
+        char cpath[64];
+        snprintf(cpath, sizeof(cpath), "/proc/%d/comm", pid);
+        FILE *cf = fopen(cpath, "r");
+        if (cf) {
+            if (fgets(comm, sizeof(comm), cf)) {
+                char *nl = strchr(comm, '\n');
+                if (nl) *nl = '\0';
+            }
+            fclose(cf);
+        }
+    }
+    format_proc_friendly_name(comm, out_name, out_sz);
+    return true;
+}
+
+static bool bt_external_owner(char *out_name, size_t out_sz)
+{
+    if (read_live_owner_file("/tmp/y1_bt_owner", out_name, out_sz))
+        return true;
+
+    DIR *d = opendir("/proc");
+    if (!d) return false;
+    pid_t self = getpid();
+    bool found = false;
+    struct dirent *de;
+    while (!found && (de = readdir(d)) != NULL) {
+        if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
+        pid_t pid = (pid_t)atoi(de->d_name);
+        if (pid <= 1 || pid == self) continue;
+
+        char fddir[64];
+        snprintf(fddir, sizeof(fddir), "/proc/%d/fd", (int)pid);
+        DIR *fdp = opendir(fddir);
+        if (!fdp) continue;
+        struct dirent *fde;
+        while ((fde = readdir(fdp)) != NULL) {
+            if (fde->d_name[0] == '.') continue;
+            char linkpath[96], target[128];
+            snprintf(linkpath, sizeof(linkpath), "%s/%s", fddir, fde->d_name);
+            ssize_t len = readlink(linkpath, target, sizeof(target) - 1);
+            if (len > 0) {
+                target[len] = '\0';
+                if (strcmp(target, "/dev/stpbt") == 0) {
+                    char cpath[64], comm[64] = "";
+                    snprintf(cpath, sizeof(cpath), "/proc/%d/comm", (int)pid);
+                    FILE *cf = fopen(cpath, "r");
+                    if (cf) {
+                        if (fgets(comm, sizeof(comm), cf)) {
+                            char *nl = strchr(comm, '\n');
+                            if (nl) *nl = '\0';
+                        }
+                        fclose(cf);
+                    }
+                    format_proc_friendly_name(comm, out_name, out_sz);
+                    found = true;
+                    break;
+                }
+            }
+        }
+        closedir(fdp);
+    }
+    closedir(d);
+    return found;
+}
+
+static bool wifi_external_owner(char *out_name, size_t out_sz)
+{
+    if (read_live_owner_file("/tmp/y1_wifi_owner", out_name, out_sz))
+        return true;
+    if (!y1_wifi_is_enabled() && access("/sys/class/net/wlan0", F_OK) == 0 &&
+        find_running_app_pid(out_name, out_sz) > 0)
+        return true;
+    return false;
+}
+
+static void refresh_ext_radio_owners(void)
+{
+    if (!bt_external_owner(g_bt_ext_owner, sizeof(g_bt_ext_owner)))
+        g_bt_ext_owner[0] = '\0';
+    if (!wifi_external_owner(g_wifi_ext_owner, sizeof(g_wifi_ext_owner)))
+        g_wifi_ext_owner[0] = '\0';
+}
+
+static void act_quit_running_app(void)
+{
+    pid_t run_pid = !g_boot_mode ? find_running_app_pid(g_switch_cur_name, sizeof(g_switch_cur_name)) : 0;
+    if (run_pid <= 0) {
+        show_toast(TR("No running app to quit", "종료할 실행 중인 앱 없음"), 1400);
+        return;
+    }
+    g_switch_pid = run_pid;
+    g_switch_is_quit = true;
+    g_switch_target_idx = -1;
+    g_switch_sel = 1;
+    g_switch_open = true;
 }
 
 static void execute_app_switch(const char *exec_path, pid_t kill_pid)
@@ -2137,16 +2458,21 @@ static void render_page(int ox)
     const struct cfg_page *pg = &g_pages[g_active_page];
     draw_header(TR(pg->title, pg->title_ko), pg->icon);
 
-    if (pg->is_bt_page)
+    if (pg->is_bt_page || pg->is_wifi_page)
+        refresh_ext_radio_owners();
+    bool page_locked = (pg->is_bt_page && g_bt_ext_owner[0]) ||
+                       (pg->is_wifi_page && g_wifi_ext_owner[0]);
+
+    if (pg->is_bt_page && !page_locked)
         refresh_bt_list();
-    if (pg->is_wifi_page)
+    if (pg->is_wifi_page && !page_locked)
         refresh_wifi_list();
     if (pg->is_debug_page && g_dbg_count == 0)
         refresh_debug_info();
 
     int extra_rows = 0;
-    if (pg->is_bt_page) extra_rows = g_bt_dev_count;
-    else if (pg->is_wifi_page) extra_rows = g_wifi_net_count;
+    if (pg->is_bt_page && !page_locked) extra_rows = g_bt_dev_count;
+    else if (pg->is_wifi_page && !page_locked) extra_rows = g_wifi_net_count;
     else if (pg->is_launch_page) extra_rows = g_launch_count;
     else if (pg->is_debug_page) extra_rows = g_dbg_count;
     int total_rows = pg->num_items + extra_rows;
@@ -2185,15 +2511,24 @@ static void render_page(int ox)
 
         if (idx < pg->num_items) {
             const struct cfg_item *it = &pg->items[idx];
-            gfx_draw_icon(it->icon ? it->icon : "sliders", x + 14, y + 20, 28, COL_TEXT);
+            bool item_disabled = page_locked && (it->type != CFG_TYPE_INFO);
+            uint32_t title_col = item_disabled ? COL_TEXT_MUTED : COL_TEXT;
+            gfx_draw_icon(it->icon ? it->icon : "sliders", x + 14, y + 20, 28, title_col);
             gfx_draw_text_ellipsize(x + 52, y + 7, 232, TR(it->label, it->label_ko), 24.0f,
-                                    UI_FONT_SEMIBOLD, COL_TEXT);
+                                    UI_FONT_SEMIBOLD, title_col);
             if (it->subtitle) {
                 gfx_draw_text_ellipsize(x + 52, y + 38, 232, TR(it->subtitle, it->subtitle_ko),
                                         18.5f, UI_FONT_REGULAR, COL_TEXT_MUTED);
             }
 
-            if (it->type == CFG_TYPE_TOGGLE && it->get_int) {
+            if (item_disabled) {
+                const char *badge = TR("In Use", "사용 중");
+                int vw = gfx_text_width(badge, 18.5f, UI_FONT_SEMIBOLD);
+                int bw = vw + 24;
+                int bx = x + w - 16 - bw;
+                gfx_fill_round_rect(bx, y + 16, bw, 36, 18, sel ? COL_SURFACE : COL_SURFACE_HI);
+                gfx_draw_text(bx + 12, y + 21, badge, 18.5f, UI_FONT_SEMIBOLD, COL_TEXT_MUTED);
+            } else if (it->type == CFG_TYPE_TOGGLE && it->get_int) {
                 int on = it->get_int();
                 float t = cfg_sw_get(g_active_page, idx, on ? 1.0f : 0.0f, cfg_now_ms());
                 int pw = 58, ph = 34;
@@ -2607,12 +2942,13 @@ static void handle_button(uint32_t btn)
         return;
     }
     if (g_active_page < 0) {
+        int vis_n = visible_page_count();
         if (btn == Y1_BTN_SCROLL_FWD || btn == Y1_BTN_RIGHT) {
-            g_home_sel = (g_home_sel + 1) % NUM_PAGES;
+            g_home_sel = (g_home_sel + 1) % vis_n;
         } else if (btn == Y1_BTN_SCROLL_BACK || btn == Y1_BTN_LEFT) {
-            g_home_sel = (g_home_sel + NUM_PAGES - 1) % NUM_PAGES;
+            g_home_sel = (g_home_sel + vis_n - 1) % vis_n;
         } else if (btn == Y1_BTN_SELECT || btn == Y1_BTN_PLAY) {
-            g_active_page = g_home_sel;
+            g_active_page = visible_page_at(g_home_sel);
             g_trans_x = 90.0f;
             g_item_sel = 0;
             g_item_scroll = 0;
@@ -2621,12 +2957,19 @@ static void handle_button(uint32_t btn)
             g_editing_slider = false;
             g_editing_choice = false;
             g_switch_open = false;
+            g_switch_is_quit = false;
             if (strcmp(g_pages[g_active_page].id, "datetime") == 0)
                 load_datetime_from_sys();
-            if (g_pages[g_active_page].is_bt_page)
-                y1_bt_init();
-            if (g_pages[g_active_page].is_wifi_page)
-                y1_wifi_init();
+            if (g_pages[g_active_page].is_bt_page) {
+                refresh_ext_radio_owners();
+                if (!g_bt_ext_owner[0])
+                    y1_bt_init();
+            }
+            if (g_pages[g_active_page].is_wifi_page) {
+                refresh_ext_radio_owners();
+                if (!g_wifi_ext_owner[0])
+                    y1_wifi_init();
+            }
             if (g_pages[g_active_page].is_launch_page)
                 scan_launch_apps();
             if (g_pages[g_active_page].is_debug_page)
@@ -2642,14 +2985,38 @@ static void handle_button(uint32_t btn)
     if (g_switch_open) {
         if (btn == Y1_BTN_MENU) {
             g_switch_open = false;
+            g_switch_is_quit = false;
         } else if (btn == Y1_BTN_SCROLL_FWD || btn == Y1_BTN_SCROLL_BACK ||
                    btn == Y1_BTN_LEFT || btn == Y1_BTN_RIGHT) {
             g_switch_sel = g_switch_sel ? 0 : 1;
         } else if (btn == Y1_BTN_SELECT) {
-            if (g_switch_sel == 1 && g_switch_target_idx >= 0 && g_switch_target_idx < g_launch_count) {
+            if (g_switch_sel == 1 && g_switch_is_quit) {
+                if (g_switch_pid == getppid()) {
+                    const char *cfg_self = (access("/mnt/sdcard/.system/configapp/configapp", X_OK) == 0)
+                                               ? "/mnt/sdcard/.system/configapp/configapp"
+                                               : "/.system/configapp/configapp";
+                    execute_app_switch(cfg_self, g_switch_pid);
+                } else if (g_switch_pid > 0) {
+                    kill(g_switch_pid, SIGTERM);
+                    char ppath[64];
+                    snprintf(ppath, sizeof(ppath), "/proc/%d", (int)g_switch_pid);
+                    for (int i = 0; i < 30; i++) {
+                        if (access(ppath, F_OK) != 0) break;
+                        usleep(50000);
+                    }
+                    if (access(ppath, F_OK) == 0)
+                        kill(g_switch_pid, SIGKILL);
+                    refresh_ext_radio_owners();
+                    char msg[96];
+                    snprintf(msg, sizeof(msg), TR("Closed %s", "%s 종료됨"),
+                             g_switch_cur_name[0] ? g_switch_cur_name : "App");
+                    show_toast(msg, 1400);
+                }
+            } else if (g_switch_sel == 1 && g_switch_target_idx >= 0 && g_switch_target_idx < g_launch_count) {
                 execute_app_switch(g_launch_apps[g_switch_target_idx].exec_path, g_switch_pid);
             }
             g_switch_open = false;
+            g_switch_is_quit = false;
         }
         return;
     }
@@ -2693,9 +3060,14 @@ static void handle_button(uint32_t btn)
         return;
     }
 
+    if (pg->is_bt_page || pg->is_wifi_page)
+        refresh_ext_radio_owners();
+    bool page_locked = (pg->is_bt_page && g_bt_ext_owner[0]) ||
+                       (pg->is_wifi_page && g_wifi_ext_owner[0]);
+
     int extra_rows = 0;
-    if (pg->is_bt_page) extra_rows = g_bt_dev_count;
-    else if (pg->is_wifi_page) extra_rows = g_wifi_net_count;
+    if (pg->is_bt_page && !page_locked) extra_rows = g_bt_dev_count;
+    else if (pg->is_wifi_page && !page_locked) extra_rows = g_wifi_net_count;
     else if (pg->is_launch_page) extra_rows = g_launch_count;
     else if (pg->is_debug_page) extra_rows = g_dbg_count;
     int total_rows = pg->num_items + extra_rows;
@@ -2703,16 +3075,34 @@ static void handle_button(uint32_t btn)
         if (total_rows > 0) {
             int dir = (btn == Y1_BTN_SCROLL_FWD) ? 1 : -1;
             uint64_t tnow = cfg_now_ms();
-            if (dir == g_scroll_last_dir && (tnow - g_scroll_last_ms) <= 95)
+            bool smooth = y1_wheel_pads_is_enabled();
+            uint64_t fast_win_ms = 95;
+            uint64_t elapsed_ms = tnow - g_scroll_last_ms;
+            bool same_dir = dir == g_scroll_last_dir && g_scroll_last_ms != 0;
+            bool fast_by_velocity = smooth && same_dir &&
+                                    cfg_scroll_velocity_is_fast(elapsed_ms);
+            if (!smooth && same_dir && elapsed_ms <= fast_win_ms)
                 g_scroll_fast_streak++;
-            else
+            else if (!smooth)
                 g_scroll_fast_streak = 1;
+            else
+                g_scroll_fast_streak = 0;
             g_scroll_last_dir = dir;
             g_scroll_last_ms = tnow;
 
-            if (total_rows >= 8 && (g_abc_active || g_scroll_fast_streak >= 20)) {
+            static int s_abc_div = 0;
+            if (!g_abc_active) s_abc_div = 0;
+            int abc_thresh = 20;
+            if (total_rows >= 8 &&
+                (g_abc_active ||
+                 (smooth ? fast_by_velocity : g_scroll_fast_streak >= abc_thresh))) {
+                bool was_active = g_abc_active;
                 g_abc_active = true;
                 g_abc_until_ms = tnow + 1100;
+                if (was_active && smooth) {
+                    s_abc_div ^= 1;
+                    if (s_abc_div) return;
+                }
                 char cur_l[8] = "";
                 int cur_b = cfg_abc_bucket(cfg_row_label(pg, g_item_sel), cur_l, sizeof(cur_l));
                 int next_idx = (g_item_sel + total_rows + dir) % total_rows;
@@ -2737,6 +3127,13 @@ static void handle_button(uint32_t btn)
         g_active_page = -1;
         g_trans_x = -90.0f;
     } else if (btn == Y1_BTN_SELECT || btn == Y1_BTN_RIGHT || btn == Y1_BTN_LEFT) {
+        if (page_locked) {
+            const char *owner = pg->is_bt_page ? g_bt_ext_owner : g_wifi_ext_owner;
+            char msg[128];
+            snprintf(msg, sizeof(msg), TR("Controlled by %s (quit it first)", "%s에서 제어 중 (먼저 종료하세요)"), owner);
+            show_toast(msg, 1600);
+            return;
+        }
         if (g_item_sel < pg->num_items) {
             const struct cfg_item *it = &pg->items[g_item_sel];
             if (it->type == CFG_TYPE_TOGGLE && it->get_int && it->set_int) {
@@ -2779,6 +3176,7 @@ static void handle_button(uint32_t btn)
                 pid_t run_pid = !g_boot_mode ? find_running_app_pid(g_switch_cur_name, sizeof(g_switch_cur_name)) : 0;
                 if (run_pid > 0) {
                     g_switch_pid = run_pid;
+                    g_switch_is_quit = false;
                     g_switch_target_idx = l_idx;
                     g_switch_sel = 1;
                     g_switch_open = true;
@@ -3233,6 +3631,11 @@ static int run_configapp_cli(int argc, char **argv)
     }
     if (strcmp(cmd, "bt") == 0 && argc >= 3) {
         const char *sub = argv[2];
+        char owner[64] = "";
+        if (strcmp(sub, "status") != 0 && bt_external_owner(owner, sizeof(owner))) {
+            fprintf(stderr, "Bluetooth is controlled by %s (quit it first)\n", owner);
+            return 1;
+        }
         y1_bt_init();
         if (strcmp(sub, "on") == 0) y1_bt_set_enabled(true);
         else if (strcmp(sub, "off") == 0) y1_bt_set_enabled(false);
@@ -3246,6 +3649,11 @@ static int run_configapp_cli(int argc, char **argv)
     }
     if (strcmp(cmd, "wifi") == 0 && argc >= 3) {
         const char *sub = argv[2];
+        char owner[64] = "";
+        if (strcmp(sub, "status") != 0 && wifi_external_owner(owner, sizeof(owner))) {
+            fprintf(stderr, "Wi-Fi is controlled by %s (quit it first)\n", owner);
+            return 1;
+        }
         y1_wifi_init();
         if (strcmp(sub, "on") == 0) y1_wifi_set_enabled(true);
         else if (strcmp(sub, "off") == 0) y1_wifi_set_enabled(false);
@@ -3296,6 +3704,8 @@ int main(int argc, char **argv)
 
     load_settings_conf();
     apply_all_settings();
+    if (g_cfg.smooth_wheel && y1_wheel_pads_available())
+        y1_wheel_pads_set_enabled(true);
 
     gfx_init();
     g_cached_cpu_mhz = y1_cpu_get_freq_mhz();

@@ -49,4 +49,9 @@ void player_set_repeat(enum repeat_mode mode);
 
 void player_get_status(struct player_status *out);
 
+void   player_receiver_set_active(bool active, unsigned long sample_rate);
+size_t player_receiver_write_pcm(const int16_t *samples, size_t frames);
+bool   player_is_rx_active(void);
+void   player_wait_audio_closed(int timeout_ms);
+
 #endif /* MEUI_AUDIO_PLAYER_H */

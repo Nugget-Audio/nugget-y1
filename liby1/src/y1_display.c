@@ -40,10 +40,13 @@ static int blue_shift = 0;
 static uint32_t rgb565_lut[65536] __attribute__((aligned(64)));
 static bool lut_inited = false;
 static uint32_t sw_backbuf[Y1_FB_WIDTH * Y1_FB_HEIGHT] __attribute__((aligned(64)));
+static bool sw_backbuf_valid = false;
 
 static int  bl_fd = -1;
 static int  last_bl_hw_val = -1;
-static bool early_suspended = false;
+static volatile bool early_suspended = false;
+static bool g_pads_restore_on_wake = false;
+static pthread_mutex_t disp_pwr_mtx = PTHREAD_MUTEX_INITIALIZER;
 
 static inline uint32_t rgb565_to_xrgb8888_calc(uint32_t px)
 {
@@ -128,6 +131,15 @@ int y1_fb_init(void)
 
     init_rgb565_lut();
 
+    /* Ensure kernel requested_suspend_state is PM_SUSPEND_ON (0) before
+     * powering on MTKFB. If a previous app left /sys/power/state in "mem" (3),
+     * MTKFB_POWERON re-enables CG_MMSYS1 clocks while later "mem" writes become
+     * a 3->3 no-op, preventing mtkfb_early_suspend() from gating CG_MMSYS1 and
+     * permanently blocking SPM Deep Idle. */
+    y1_sysfs_write("/sys/power/wake_lock", "rockbox_active\n");
+    y1_sysfs_write("/sys/power/state", "on\n");
+    early_suspended = false;
+
     /* Power on MT6572 display controller */
     int r_pon = ioctl(fb_fd, MTKFB_POWERON);
     y1_logf("[liby1-fb] MTKFB_POWERON ret=%d (errno=%d)\n", r_pon, errno);
@@ -199,12 +211,19 @@ void y1_fb_flip(void)
 {
     if (fb_fd < 0)
         return;
-    vinfo.yoffset = 0;
-    vinfo.xoffset = 0;
-    vinfo.activate = FB_ACTIVATE_NOW | FB_ACTIVATE_FORCE;
-    if (ioctl(fb_fd, FBIOPAN_DISPLAY, &vinfo) < 0) {
-        y1_logf("[liby1-fb] FBIOPAN_DISPLAY failed (errno=%d)\n", errno);
+    for (int attempt = 0; attempt < 8; attempt++) {
+        vinfo.yoffset = 0;
+        vinfo.xoffset = 0;
+        vinfo.activate = FB_ACTIVATE_NOW | FB_ACTIVATE_FORCE;
+        if (ioctl(fb_fd, FBIOPAN_DISPLAY, &vinfo) == 0)
+            return;
+        if (errno != EBUSY && errno != EAGAIN && errno != EINTR) {
+            y1_logf("[liby1-fb] FBIOPAN_DISPLAY failed (errno=%d)\n", errno);
+            return;
+        }
+        usleep(15000);
     }
+    y1_logf("[liby1-fb] FBIOPAN_DISPLAY timed out (errno=%d)\n", errno);
 }
 
 void y1_fb_set_eco_mode(bool eco_on)
@@ -257,6 +276,7 @@ void y1_fb_blit_rgb565_rect(const uint16_t *src_base, int src_stride_px,
                        (size_t)width * 4);
             }
         }
+        sw_backbuf_valid = true;
     } else {
         for (int r = y; r < y + height; r++) {
             const uint16_t *src_row = src_base + r * src_stride_px + x;
@@ -406,6 +426,8 @@ void y1_fb_present_xrgb8888(const uint32_t *pixels_480x360)
 
     int stride = y1_fb_stride();
     if (vinfo.bits_per_pixel == 32) {
+        memcpy(sw_backbuf, pixels_480x360, Y1_FB_WIDTH * Y1_FB_HEIGHT * 4);
+        sw_backbuf_valid = true;
         if (stride == Y1_FB_WIDTH * 4) {
             memcpy(mapped_fb, pixels_480x360, Y1_FB_WIDTH * Y1_FB_HEIGHT * 4);
         } else {
@@ -548,8 +570,8 @@ void y1_backlight_set_raw(int val)
         long long elapsed_us =
             (long long)(now.tv_sec - last_bl_write_ts.tv_sec) * 1000000LL +
             (long long)(now.tv_nsec - last_bl_write_ts.tv_nsec) / 1000LL;
-        if (elapsed_us >= 0 && elapsed_us < 35000LL) {
-            usleep((useconds_t)(35000LL - elapsed_us));
+        if (elapsed_us >= 0 && elapsed_us < 8000LL) {
+            usleep((useconds_t)(8000LL - elapsed_us));
         }
     }
 
@@ -598,6 +620,19 @@ void y1_display_enter_early_suspend(void)
         return;
     }
 
+    pthread_mutex_lock(&disp_pwr_mtx);
+    if (early_suspended) {
+        pthread_mutex_unlock(&disp_pwr_mtx);
+        return;
+    }
+
+    /* Always blank backlight and disable raw 8-pad wheel polling before suspend.
+     * Keep /proc/tpd_keys_enable=1 so 3.1.2 mtk-tpd does not lock out physical
+     * clickwheel buttons (e.g. double-click MENU to unhold) during suspend. */
+    y1_backlight_set_raw(0);
+    g_pads_restore_on_wake = y1_wheel_pads_is_enabled();
+    y1_wheel_pads_set_enabled(false);
+
     /* Hold userspace wakelock so kernel autosleep does not freeze userspace
      * threads while writing 'mem' to /sys/power/state to run early_suspend:
      * - mtkfb_early_suspend: powers off LCD panel, display engine, 60Hz VSync,
@@ -606,24 +641,29 @@ void y1_display_enter_early_suspend(void)
      * - mali_early_suspend_handler: powers off Mali-400 GPU */
     y1_sysfs_write("/sys/power/wake_lock", "rockbox_active\n");
 
-    y1_sysfs_write("/proc/spm_fs/dpidle", "1 cpu_pdn\n");
-    y1_sysfs_write("/proc/spm_fs/dpidle", "1 infra_pdn\n");
-    y1_sysfs_write("/proc/spm_fs/dpidle", "1 pwrlevel\n");
-    y1_sysfs_write("/sys/power/idle_state", "1\n");
-    y1_sysfs_write("/sys/power/dpidle_state", "cpupdn 1\n");
-    y1_sysfs_write("/sys/power/dpidle_state", "time 0\n");
-    y1_sysfs_write("/sys/power/dpidle_state", "1\n");
-    y1_sysfs_write("/sys/power/rgidle_state", "1\n");
+    if (!y1_bt_is_receiver_mode()) {
+        y1_sysfs_write("/proc/spm_fs/dpidle", "1 infra_pdn\n");
+        y1_sysfs_write("/sys/power/dpidle_state", "cpupdn 1\n");
+        y1_sysfs_write("/sys/power/dpidle_state", "time 0\n");
+        y1_sysfs_write("/sys/power/dpidle_state", "dpidle 1\n");
+        y1_sysfs_write("/sys/power/rgidle_state", "rgidle 1\n");
+    }
 
     if (y1_sysfs_write("/sys/power/state", "mem\n")) {
         early_suspended = true;
+        pthread_mutex_lock(&bl_mutex);
         last_bl_hw_val = -1;
+        pthread_mutex_unlock(&bl_mutex);
         y1_log("[liby1-bl] entered kernel early_suspend ('mem' -> /sys/power/state)\n");
     }
+    pthread_mutex_unlock(&disp_pwr_mtx);
 }
 
 void y1_display_exit_early_suspend(void)
 {
+    pthread_mutex_lock(&disp_pwr_mtx);
+    bool was_suspended = early_suspended;
+
     y1_sysfs_write("/sys/power/wake_lock", "rockbox_active\n");
     y1_cpu_set_screen_off_clamp(false);
 
@@ -631,22 +671,46 @@ void y1_display_exit_early_suspend(void)
         y1_log("[liby1-bl] wrote 'on' to /sys/power/state\n");
     }
 
-    if (early_suspended) {
-        /* Wait for kernel late_resume workqueue to finish DSI/DBI panel init,
-         * then explicitly issue FB_BLANK_UNBLANK and MTKFB_POWERON. */
-        usleep(120000);
+    if (was_suspended) {
+        /* Wait for kernel late_resume workqueue to finish DSI/DBI panel reset & init
+         * before unblanking and flipping, so panel GRAM is never left black. */
+        usleep(150000);
         early_suspended = false;
+        pthread_mutex_lock(&bl_mutex);
         last_bl_hw_val = -1;
+        pthread_mutex_unlock(&bl_mutex);
     }
 
     if (fb_fd >= 0) {
-        (void)ioctl(fb_fd, FBIOBLANK, FB_BLANK_UNBLANK);
-        (void)ioctl(fb_fd, MTKFB_POWERON);
-        usleep(15000);
+        for (int attempt = 0; attempt < 6; attempt++) {
+            (void)ioctl(fb_fd, FBIOBLANK, FB_BLANK_UNBLANK);
+            int r = ioctl(fb_fd, MTKFB_POWERON);
+            if (r == 0 || (errno != EBUSY && errno != EAGAIN && errno != EINTR))
+                break;
+            usleep(25000);
+        }
+        usleep(20000);
+
+        /* Re-copy last frame from sw_backbuf into mapped_fb in case panel reset
+         * cleared display memory, then pan with retry until accepted. */
+        if (was_suspended && sw_backbuf_valid && mapped_fb && vinfo.bits_per_pixel == 32) {
+            int stride = y1_fb_stride();
+            if (stride == Y1_FB_WIDTH * 4) {
+                memcpy(mapped_fb, sw_backbuf, Y1_FB_WIDTH * Y1_FB_HEIGHT * 4);
+            } else {
+                for (int r = 0; r < Y1_FB_HEIGHT; r++) {
+                    memcpy(mapped_fb + r * stride, &sw_backbuf[r * Y1_FB_WIDTH], Y1_FB_WIDTH * 4);
+                }
+            }
+        }
     }
-    y1_fb_set_eco_mode(false);
     y1_fb_flip();
     y1_input_set_touch_scanning(true);
+    if (g_pads_restore_on_wake) {
+        y1_wheel_pads_set_enabled(true);
+        g_pads_restore_on_wake = false;
+    }
+    pthread_mutex_unlock(&disp_pwr_mtx);
 }
 
 bool y1_display_is_early_suspended(void)
@@ -656,9 +720,12 @@ bool y1_display_is_early_suspended(void)
 
 void y1_power_set_idle_sleep(bool allow_suspend)
 {
+    pthread_mutex_lock(&disp_pwr_mtx);
     if (allow_suspend) {
-        if (y1_usb_is_storage_attached())
+        if (y1_usb_is_storage_attached() || y1_bt_is_receiver_mode() || !early_suspended) {
+            pthread_mutex_unlock(&disp_pwr_mtx);
             return;
+        }
         y1_sysfs_write("/sys/power/wake_unlock", "rockbox_active\n");
         y1_sysfs_write("/sys/power/wake_unlock", "y1play\n");
         y1_sysfs_write("/sys/power/state", "mem\n");
@@ -666,5 +733,6 @@ void y1_power_set_idle_sleep(bool allow_suspend)
     } else {
         y1_sysfs_write("/sys/power/wake_lock", "rockbox_active\n");
     }
+    pthread_mutex_unlock(&disp_pwr_mtx);
 }
 

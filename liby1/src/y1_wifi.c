@@ -678,8 +678,8 @@ static void *wifi_worker_thread(void *arg)
         pthread_mutex_lock(&wifi_mtx);
         if (wifi_target_enabled && !wifi_req_scan && !wifi_req_connect && !wifi_req_disconnect) {
             struct timespec ts;
-            clock_gettime(CLOCK_REALTIME, &ts);
-            ts.tv_sec += 2;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            ts.tv_sec += y1_display_is_early_suspended() ? 30 : 2;
             pthread_cond_timedwait(&wifi_cond, &wifi_mtx, &ts);
         }
         pthread_mutex_unlock(&wifi_mtx);
@@ -687,11 +687,48 @@ static void *wifi_worker_thread(void *arg)
     return NULL;
 }
 
+static void wifi_write_owner_file(void)
+{
+    char comm[64] = "app";
+    FILE *cf = fopen("/proc/self/comm", "r");
+    if (cf) {
+        if (fgets(comm, sizeof(comm), cf)) {
+            char *nl = strchr(comm, '\n');
+            if (nl) *nl = '\0';
+        }
+        fclose(cf);
+    }
+    FILE *f = fopen("/tmp/y1_wifi_owner", "w");
+    if (f) {
+        fprintf(f, "%d\n%s\n", (int)getpid(), comm);
+        fclose(f);
+    }
+}
+
+static void wifi_clear_owner_file(void)
+{
+    FILE *f = fopen("/tmp/y1_wifi_owner", "r");
+    if (!f)
+        return;
+    int pid = 0;
+    if (fscanf(f, "%d", &pid) == 1 && pid == (int)getpid()) {
+        fclose(f);
+        unlink("/tmp/y1_wifi_owner");
+        return;
+    }
+    fclose(f);
+}
+
 void y1_wifi_init(void)
 {
     pthread_mutex_lock(&wifi_mtx);
     load_wifi_db_locked();
     if (!wifi_thread_started) {
+        pthread_condattr_t attr;
+        pthread_condattr_init(&attr);
+        pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+        pthread_cond_init(&wifi_cond, &attr);
+        pthread_condattr_destroy(&attr);
         wifi_thread_started = true;
         pthread_create(&wifi_thread, NULL, wifi_worker_thread, NULL);
     }
@@ -703,6 +740,10 @@ void y1_wifi_set_enabled(bool enable)
     y1_wifi_init();
     pthread_mutex_lock(&wifi_mtx);
     wifi_target_enabled = enable;
+    if (enable)
+        wifi_write_owner_file();
+    else
+        wifi_clear_owner_file();
     pthread_cond_broadcast(&wifi_cond);
     pthread_mutex_unlock(&wifi_mtx);
 }

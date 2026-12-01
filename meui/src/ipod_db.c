@@ -625,6 +625,15 @@ static bool load_itunesdb_stream(struct ipod_db *db, FILE *f)
                     uint32_t num_mhod = rd32(mhit_head + 12);
                     if (mhit_len < mhit_hdr || tp + mhit_len > mhsd_end) break;
 
+                    uint32_t media_type = 0;
+                    if (mhit_hdr >= 212) {
+                        uint8_t mt_buf[4];
+                        if (fseeko(f, (off_t)(tp + 208), SEEK_SET) == 0 &&
+                            fread(mt_buf, 1, 4, f) == 4) {
+                            media_type = rd32(mt_buf);
+                        }
+                    }
+
                     size_t body_len = mhit_len - mhit_hdr;
                     if (body_len > chunk_cap) {
                         size_t nc = body_len < 65536 ? 65536 : body_len;
@@ -664,7 +673,11 @@ static bool load_itunesdb_stream(struct ipod_db *db, FILE *f)
                         else
                             snprintf(fs_buf, sizeof(fs_buf), "/mnt/sdcard/%s", loc);
 
-                        if (has_audio_ext(fs_buf) && ensure_track_cap(db, db->track_count + 1)) {
+                        bool is_video_item = ((media_type & (0x02U | 0x20U | 0x40U)) != 0) ||
+                                             has_ext_ci(fs_buf, ".m4v") ||
+                                             has_ext_ci(fs_buf, ".mov") ||
+                                             has_ext_ci(fs_buf, ".mkv");
+                        if (!is_video_item && has_audio_ext(fs_buf) && ensure_track_cap(db, db->track_count + 1)) {
                             if (!title[0]) {
                                 const char *sl = strrchr(fs_buf, '/');
                                 snprintf(title, sizeof(title), "%.127s", sl ? sl + 1 : fs_buf);
