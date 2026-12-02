@@ -50,7 +50,7 @@ https://innioasis.app/firmware_ko.html?brand=Innioasis&model=Y1&software=nugget-
    - SP Flash Tool: MT6572 scatter 로드, `BOOTIMG` 체크, `boot_rockbox.img` 선택 후 Download 클릭, 기기 하단의 리셋 핀홀을 한 번 누른 뒤(Y1에는 물리 전원/볼륨 버튼이 없습니다) USB로 PC에 연결.
    - Fastboot / python-mtk:
      ```bash
-     python mtk.py w boot boot_rockbox.img
+     python mtk.py w bootimg boot_rockbox.img
      ```
 3. MicroSD 카드를 FAT32 또는 exFAT 형식으로 포맷합니다.
 4. `.rockbox` 디렉터리가 최상위 루트에 위치하도록 `rockbox_sdcard.zip` 압축을 카드 루트에 직접 풉니다.

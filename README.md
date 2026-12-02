@@ -50,7 +50,7 @@ https://innioasis.app/firmware.html?brand=Innioasis&model=Y1&software=nugget-roc
    - SP Flash Tool: Load MT6572 scatter, check `BOOTIMG`, select `boot_rockbox.img`, click Download, press the reset pinhole at the bottom of the Y1 once (the Y1 has no physical POWER or VOLUME buttons), and plug the device into your PC via USB.
    - Fastboot / python-mtk:
      ```bash
-     python mtk.py w boot boot_rockbox.img
+     python mtk.py w bootimg boot_rockbox.img
      ```
 3. Format MicroSD card as FAT32 or exFAT.
 4. Extract `rockbox_sdcard.zip` directly to the card root so that `.rockbox` is located at the top level.
