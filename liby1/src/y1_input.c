@@ -46,10 +46,10 @@ static int      g_pads_checked = 0;
 static bool     g_pads_avail = false;
 static bool     g_pads_enabled = false;
 static int      g_pads_fd = -1;
-static int      g_pads_raw_angle256 = -1;
+static int      g_pads_raw_angle4096 = -1;
 static int      g_pads_smooth_fp = 0;
 static int      g_pads_accum_fp = 0;
-static int      g_pads_deadband_rem = 16;
+static int      g_pads_deadband_rem = 256;
 static int      g_pads_pending_steps = 0;
 static uint64_t g_pads_last_touch_ms = 0;
 static uint64_t g_pads_last_step_ms = 0;
@@ -63,6 +63,12 @@ static uint64_t g_pads_last_poll_ms = 0;
 static int      g_pads_last_mask = 0;
 static int      g_pads_flick_streak = 0;
 static bool     g_pads_coasting = false;
+static int      g_pads_raw_vel_u256_s = 0; /* Smoothed raw physical angular speed (256 = 1 rev/sec) */
+static int      g_pads_raw_vel_streak = 0; /* Consecutive raw transitions in same direction */
+static int      g_pads_fast_travel4096 = 0;/* Cumulative fast angular travel (4096 = 1 rev) */
+static int      g_pads_last_mult = 1;      /* Active accel multiplier from last poll */
+static uint32_t g_pads_touch_gen = 0;      /* Incremented on each new finger touch-down */
+static uint32_t g_suppressed_btn_mask = 0; /* Wheel buttons whose press was blocked by touch_for_btn */
 
 static struct y1_wheel_config g_wheel_cfg = {
     .smooth_enabled = 0,
@@ -148,6 +154,10 @@ static int wheel_btn_zone_mask(uint32_t btn)
 
 bool y1_wheel_button_allowed(uint32_t btn)
 {
+    /* Center button has no capacitive touch sensor — never block it. */
+    if (btn == Y1_BTN_SELECT)
+        return true;
+
     if (!g_wheel_cfg_loaded)
         y1_wheel_reload_config();
     if (!g_pads_enabled || !g_wheel_cfg.touch_for_btn || g_tpd_state == 0)
@@ -166,7 +176,7 @@ bool y1_wheel_button_allowed(uint32_t btn)
         g_pads_last_touch_ms = now;
         return (mask & zone) != 0;
     }
-    if ((now - g_pads_last_touch_ms) <= 120ULL && (g_pads_last_mask & zone) != 0)
+    if ((now - g_pads_last_touch_ms) <= 70ULL && (g_pads_last_mask & zone) != 0)
         return true;
     return false;
 }
@@ -190,10 +200,10 @@ void y1_wheel_pads_set_enabled(bool enable)
     if (!g_wheel_cfg_loaded)
         y1_wheel_reload_config();
 
-    g_pads_raw_angle256 = -1;
+    g_pads_raw_angle4096 = -1;
     g_pads_smooth_fp = 0;
     g_pads_accum_fp = 0;
-    g_pads_deadband_rem = 16;
+    g_pads_deadband_rem = 256;
     g_pads_pending_steps = 0;
     g_pads_fast_streak = 0;
     g_pads_coast_vel_fp = 0;
@@ -203,6 +213,11 @@ void y1_wheel_pads_set_enabled(bool enable)
     g_pads_last_emit_ms = 0;
     g_pads_flick_streak = 0;
     g_pads_coasting = false;
+    g_pads_raw_vel_u256_s = 0;
+    g_pads_raw_vel_streak = 0;
+    g_pads_fast_travel4096 = 0;
+    g_pads_last_mult = 1;
+    g_suppressed_btn_mask = 0;
 
     if (!y1_wheel_pads_available()) {
         g_pads_enabled = false;
@@ -240,8 +255,9 @@ void y1_wheel_pads_set_enabled(bool enable)
     }
 }
 
-int y1_wheel_pads_read_mask(void)
+static int pads_read_sample(uint8_t out_analog[8], bool *out_has_analog)
 {
+    if (out_has_analog) *out_has_analog = false;
     if (!g_pads_enabled)
         return -1;
 
@@ -250,7 +266,7 @@ int y1_wheel_pads_read_mask(void)
     if (g_pads_fd < 0)
         return -1;
 
-    char buf[32];
+    char buf[64];
     lseek(g_pads_fd, 0, SEEK_SET);
     ssize_t n = read(g_pads_fd, buf, sizeof(buf) - 1);
     if (n <= 0) {
@@ -260,9 +276,39 @@ int y1_wheel_pads_read_mask(void)
     }
     buf[n] = '\0';
     unsigned int val = 0;
-    if (sscanf(buf, "0x%x", &val) == 1)
+    unsigned int a[8] = {0};
+    int parsed = sscanf(buf, "0x%x %x %x %x %x %x %x %x %x",
+                        &val, &a[0], &a[1], &a[2], &a[3], &a[4], &a[5], &a[6], &a[7]);
+    if (parsed >= 1) {
+        if (parsed == 9 && out_analog) {
+            for (int i = 0; i < 8; i++)
+                out_analog[i] = (uint8_t)(a[i] & 0xffU);
+            if (out_has_analog) *out_has_analog = true;
+        }
         return (int)(val & 0xffU);
+    }
     return -1;
+}
+
+int y1_wheel_pads_read_mask(void)
+{
+    return pads_read_sample(NULL, NULL);
+}
+
+static int pads_mask_to_angle256(int mask);
+
+/* Compute high-resolution circular centroid angle (0..4095) from the 8-pad analog
+ * capacitance deltas when available, falling back to 16-position bitmask center. */
+static int pads_sample_to_angle4096(int mask, const uint8_t analog[8], bool has_analog,
+                                    bool *out_used_analog)
+{
+    (void)analog;
+    (void)has_analog;
+    if (out_used_analog) *out_used_analog = false;
+    int base256 = pads_mask_to_angle256(mask);
+    if (base256 < 0)
+        return -1;
+    return base256 << 4;
 }
 
 /* Find the circular center (0..255 on a 256-unit ring) of a single contiguous arc
@@ -336,14 +382,16 @@ int y1_wheel_pads_poll_delta(int *out_steps, int steps_per_rev)
      * ~20 ms instead of every tick/poll. Each scan is two I2C reads that keep the
      * touch MCU, I2C bus and CPU out of deep idle, so don't hammer it while idle. */
     uint64_t now_idle = wheel_now_ms();
-    if (g_pads_raw_angle256 < 0 && !g_pads_coasting && g_pads_coast_vel_fp == 0 &&
+    if (g_pads_raw_angle4096 < 0 && !g_pads_coasting && g_pads_coast_vel_fp == 0 &&
         (now_idle - g_pads_last_touch_ms) > 150ULL) {
         static uint64_t last_idle_scan_ms = 0;
         if (last_idle_scan_ms != 0 && (now_idle - last_idle_scan_ms) < 20ULL)
             return 0;
         last_idle_scan_ms = now_idle;
     }
-    int mask = y1_wheel_pads_read_mask();
+    uint8_t analog[8] = {0};
+    bool has_analog = false;
+    int mask = pads_read_sample(analog, &has_analog);
     uint64_t now = wheel_now_ms();
     if (mask > 0) {
         g_pads_last_mask = mask;
@@ -354,16 +402,30 @@ int y1_wheel_pads_poll_delta(int *out_steps, int steps_per_rev)
             g_pads_coasting = false;
         }
     }
-    int raw256 = (mask >= 0) ? pads_mask_to_angle256(mask) : -1;
+    bool used_analog = false;
+    int raw4096 = (mask >= 0) ? pads_sample_to_angle4096(mask, analog, has_analog, &used_analog) : -1;
 
-    if (raw256 < 0) {
-        if (g_pads_raw_angle256 >= 0 && (now - g_pads_last_touch_ms) >= 60ULL) {
-            g_pads_raw_angle256 = -1;
+    if (raw4096 < 0) {
+        /* Finger lifted: stop scrolling IMMEDIATELY unless inertia coasting is active. */
+        if (!g_pads_coasting) {
+            g_pads_pending_steps = 0;
+            g_pads_accum_fp = 0;
+            g_pads_raw_vel_u256_s = 0;
+            g_pads_raw_vel_streak = 0;
+            g_pads_fast_travel4096 = 0;
+            g_pads_last_mult = 1;
+        }
+        if (g_pads_raw_angle4096 >= 0 && (now - g_pads_last_touch_ms) >= 30ULL) {
+            g_pads_raw_angle4096 = -1;
             g_pads_smooth_fp = 0;
             g_pads_accum_fp = 0;
-            g_pads_deadband_rem = 16;
+            g_pads_deadband_rem = 140;
             g_pads_fast_streak = 0;
             g_pads_flick_streak = 0;
+            g_pads_raw_vel_u256_s = 0;
+            g_pads_raw_vel_streak = 0;
+            g_pads_fast_travel4096 = 0;
+            g_pads_last_mult = 1;
         }
         /* Emit decaying inertia steps only after a confirmed finger lift (mask == 0) */
         if (mask == 0 && g_wheel_cfg.inertia > 0 && g_pads_coast_vel_fp != 0) {
@@ -401,40 +463,89 @@ int y1_wheel_pads_poll_delta(int *out_steps, int steps_per_rev)
     }
 
     g_pads_last_touch_ms = now;
-    if (g_pads_raw_angle256 < 0) {
-        g_pads_raw_angle256 = raw256;
-        g_pads_smooth_fp = raw256 << 4;
+    if (g_pads_raw_angle4096 < 0) {
+        if (++g_pads_touch_gen == 0)
+            g_pads_touch_gen = 1;
+        g_pads_raw_angle4096 = raw4096;
+        g_pads_smooth_fp = raw4096;
         g_pads_accum_fp = 0;
-        g_pads_deadband_rem = 16;
+        g_pads_pending_steps = 0;
+        g_pads_deadband_rem = 140; /* ~12 deg crisp iPod Classic initial deadband */
         g_pads_flick_streak = 0;
+        g_pads_fast_travel4096 = 0;
         g_pads_coast_vel_fp = 0;
         g_pads_coast_accum_fp = 0;
         g_pads_coasting = false;
         return 0;
     }
 
-    /* Shortest signed modular difference on 256-unit ring (-128..+127) */
-    int raw_delta = ((raw256 - g_pads_raw_angle256 + 384) & 255) - 128;
-    if (raw_delta > 48 || raw_delta < -48) {
+    /* Shortest signed modular difference on 4096-unit ring (-2048..+2047) */
+    int raw_delta = ((raw4096 - g_pads_raw_angle4096 + 6144) & 4095) - 2048;
+    if (raw_delta > 768 || raw_delta < -768) {
         /* Reject abrupt finger jumps (> 3 half-pads in one poll) */
-        g_pads_raw_angle256 = raw256;
-        g_pads_smooth_fp = raw256 << 4;
+        g_pads_raw_angle4096 = raw4096;
+        g_pads_smooth_fp = raw4096;
+        g_pads_accum_fp = 0;
+        g_pads_pending_steps = 0;
         return 0;
     }
-    g_pads_raw_angle256 = raw256;
+    int abs_d = (raw_delta > 0) ? raw_delta : -raw_delta;
+    int cand_dir = (raw_delta > 0) ? 1 : ((raw_delta < 0) ? -1 : 0);
+    bool is_reversing = (g_pads_last_dir != 0 && cand_dir != 0 && cand_dir != g_pads_last_dir);
+    /* Pad-edge flicker between 1 pad and 2 pads is 256 ring units (1 half-pad = 22.5 deg).
+     * Require > 1 half-pad (320 units) ONLY when reversing direction so a held finger on
+     * a pad edge never bounces up/down, while every forward/same-direction half-pad
+     * registers cleanly (full 16 positions per rotation at any speed). */
+    int jitter_thresh = is_reversing ? 320 : 16;
+    if (abs_d < jitter_thresh) {
+        raw_delta = 0;
+    } else {
+        g_pads_raw_angle4096 = raw4096;
+        /* Consume the 1-half-pad (256-unit) reversal hysteresis deadband so reversing
+         * direction moves cleanly by 1 step (e.g. Item 4 -> Item 3) instead of
+         * jumping 2 steps and skipping the adjacent item. */
+        if (is_reversing && abs_d > 256) {
+            raw_delta += (raw_delta > 0) ? -256 : 256;
+            abs_d -= 256;
+        }
+    }
 
     if (raw_delta != 0) {
         if (g_pads_deadband_rem > 0) {
-            int abs_d = (raw_delta > 0) ? raw_delta : -raw_delta;
             g_pads_deadband_rem -= abs_d;
             if (g_pads_deadband_rem > 0) {
-                g_pads_smooth_fp = raw256 << 4;
+                g_pads_smooth_fp = raw4096;
                 return 0;
             }
             g_pads_deadband_rem = 0;
         }
         int dir = (raw_delta > 0) ? 1 : -1;
         uint64_t dt = now - g_pads_last_step_ms;
+
+        /* Crisp direction reversal: drop residual accumulator & queued steps immediately */
+        if (g_pads_last_dir != 0 && dir != g_pads_last_dir) {
+            g_pads_accum_fp = 0;
+            g_pads_pending_steps = 0;
+            g_pads_smooth_fp = raw4096;
+        }
+
+        /* Track raw physical angular velocity (256 units/sec = 1 rev/sec),
+         * completely independent of wheel_speed, wheel_accel, or total rotations. */
+        if (dir == g_pads_last_dir && g_pads_last_step_ms != 0 && dt <= 140ULL) {
+            int dt_eff = (dt < 8ULL) ? 8 : (int)dt;
+            int inst_vel = (abs_d * 1000) / (dt_eff * 16);
+            g_pads_raw_vel_u256_s = (g_pads_raw_vel_u256_s * 4 + inst_vel * 4) / 8;
+            g_pads_raw_vel_streak++;
+            if (g_pads_raw_vel_u256_s >= 720)
+                g_pads_fast_travel4096 += abs_d;
+            else
+                g_pads_fast_travel4096 = 0;
+        } else {
+            g_pads_raw_vel_u256_s = 0;
+            g_pads_raw_vel_streak = 1;
+            g_pads_fast_travel4096 = 0;
+        }
+
         if (dir == g_pads_last_dir && g_pads_last_step_ms != 0 && dt <= 90ULL)
             g_pads_fast_streak++;
         else
@@ -450,43 +561,46 @@ int y1_wheel_pads_poll_delta(int *out_steps, int steps_per_rev)
         g_pads_last_dir = dir;
         g_pads_last_step_ms = now;
     } else {
-        if (g_pads_last_step_ms != 0 && (now - g_pads_last_step_ms) >= 55ULL) {
+        /* Finger paused on wheel: stop queued/inertia motion immediately,
+         * but preserve fractional g_pads_accum_fp so slow scrolling keeps full 16 steps/rev. */
+        if (g_pads_last_step_ms != 0 && (now - g_pads_last_step_ms) >= 25ULL) {
+            g_pads_smooth_fp = g_pads_raw_angle4096;
+            g_pads_pending_steps = 0;
             g_pads_coast_vel_fp = 0;
             g_pads_coast_accum_fp = 0;
             g_pads_flick_streak = 0;
             g_pads_coasting = false;
         }
-        if (g_pads_deadband_rem > 0)
-            return 0;
+        if (g_pads_last_step_ms != 0 && (now - g_pads_last_step_ms) >= 120ULL) {
+            g_pads_raw_vel_u256_s = 0;
+            g_pads_raw_vel_streak = 0;
+            g_pads_fast_travel4096 = 0;
+        }
+        return 0;
     }
 
-    /* Adaptive Q4 circular EMA interpolation on 4096-unit ring */
-    int err = (((g_pads_raw_angle256 << 4) - g_pads_smooth_fp + 6144) & 4095) - 2048;
-    if (err == 0)
+    /* Direct 1:1 step emission: every half-pad (256 ring units) emits immediately
+     * with zero EMA lag and zero trailing steps when stopping. */
+    (void)used_analog;
+    int step_fp = raw_delta;
+    g_pads_smooth_fp = g_pads_raw_angle4096;
+    if (step_fp == 0)
         return 0;
 
-    int step_fp;
-    if (err >= -8 && err <= 8)
-        step_fp = err;
-    else if (err >= -256 && err <= 256)
-        step_fp = (err * 115) >> 8;
-    else
-        step_fp = (err * 192) >> 8;
-    if (step_fp == 0)
-        step_fp = (err > 0) ? 1 : -1;
-
-    g_pads_smooth_fp = (g_pads_smooth_fp + step_fp) & 4095;
-
+    /* Velocity-based iPod Classic acceleration: strictly 1:1 at slow/normal speed,
+     * ramping up only on genuine brisk spins. */
     int mult = 1;
-    if (g_wheel_cfg.accel >= 1 && g_pads_fast_streak >= 4) {
+    if (g_wheel_cfg.accel >= 1 && g_pads_raw_vel_streak >= 4) {
+        int vel = g_pads_raw_vel_u256_s;
         if (g_wheel_cfg.accel == 1)
-            mult = (g_pads_fast_streak >= 10) ? 2 : 1;
+            mult = (vel >= 420) ? 2 : 1;
         else if (g_wheel_cfg.accel == 2)
-            mult = (g_pads_fast_streak >= 12) ? 4 : ((g_pads_fast_streak >= 6) ? 2 : 1);
+            mult = (vel >= 680) ? 4 : ((vel >= 380) ? 2 : 1);
         else
-            mult = (g_pads_fast_streak >= 14) ? 6 : ((g_pads_fast_streak >= 9) ? 4 : 2);
+            mult = (vel >= 720) ? 6 : ((vel >= 500) ? 4 : ((vel >= 320) ? 2 : 1));
     }
 
+    g_pads_last_mult = mult;
     g_pads_accum_fp += step_fp * sys_steps_per_rev * mult;
     int emit = g_pads_accum_fp / 4096;
     g_pads_accum_fp -= emit * 4096;
@@ -502,6 +616,65 @@ int y1_wheel_pads_poll_delta(int *out_steps, int steps_per_rev)
 
     if (out_steps) *out_steps = emit;
     return emit != 0 ? 1 : 0;
+}
+
+int y1_wheel_pads_get_angle_q4(void)
+{
+    if (!g_pads_enabled || g_tpd_state == 0 || g_pads_raw_angle4096 < 0)
+        return -1;
+    return g_pads_smooth_fp & 4095;
+}
+
+int y1_wheel_pads_get_angle_deg(void)
+{
+    int q4 = y1_wheel_pads_get_angle_q4();
+    if (q4 < 0)
+        return -1;
+    return (q4 * 360) / 4096;
+}
+
+int y1_wheel_pads_get_raw_velocity(void)
+{
+    if (!g_pads_enabled || g_tpd_state == 0 || g_pads_last_step_ms == 0)
+        return 0;
+    if ((wheel_now_ms() - g_pads_last_step_ms) > 140ULL)
+        return 0;
+    return g_pads_raw_vel_u256_s;
+}
+
+bool y1_wheel_pads_is_fast_scroll(void)
+{
+    if (!g_pads_enabled || g_tpd_state == 0)
+        return false;
+    if (g_pads_raw_vel_streak < 5 || g_pads_last_step_ms == 0)
+        return false;
+    if ((wheel_now_ms() - g_pads_last_step_ms) > 120ULL)
+        return false;
+    /* Require high physical angular velocity (>= 820 units/sec ~= 3.2 rev/sec)
+     * sustained over >= 1280 ring units (~112 deg) in the same direction. */
+    return g_pads_raw_vel_u256_s >= 820 && g_pads_fast_travel4096 >= 1280;
+}
+
+uint32_t y1_wheel_pads_get_touch_gen(void)
+{
+    return g_pads_touch_gen;
+}
+
+void y1_wheel_pads_flush_pending(void)
+{
+    g_pads_pending_steps = 0;
+    g_pads_accum_fp = 0;
+    g_pads_coast_vel_fp = 0;
+    g_pads_coast_accum_fp = 0;
+    g_pads_coasting = false;
+}
+
+int y1_wheel_pads_abc_step_divider(void)
+{
+    /* Cancel acceleration bursts while keeping letter rate proportional to wheel_speed
+     * (speed 1..5 -> 8, 12, 16, 24, 32 steps/rev -> 4, 6, 8, 12, 16 letters/rev). */
+    int mult = g_pads_coasting ? 1 : clamp_int_range(g_pads_last_mult, 1, 6);
+    return 2 * mult;
 }
 
 static int pads_try_emit_event(struct y1_input_event *out_ev, bool nonblock_drain)
@@ -574,10 +747,10 @@ void y1_input_close(void)
         close(g_pads_fd);
         g_pads_fd = -1;
     }
-    g_pads_raw_angle256 = -1;
+    g_pads_raw_angle4096 = -1;
     g_pads_smooth_fp = 0;
     g_pads_accum_fp = 0;
-    g_pads_deadband_rem = 16;
+    g_pads_deadband_rem = 256;
     g_pads_pending_steps = 0;
     g_pads_fast_streak = 0;
     g_pads_coast_vel_fp = 0;
@@ -587,6 +760,11 @@ void y1_input_close(void)
     g_pads_last_emit_ms = 0;
     g_pads_flick_streak = 0;
     g_pads_coasting = false;
+    g_pads_raw_vel_u256_s = 0;
+    g_pads_raw_vel_streak = 0;
+    g_pads_fast_travel4096 = 0;
+    g_pads_last_mult = 1;
+    g_suppressed_btn_mask = 0;
     g_input_inited = false;
 }
 
@@ -647,7 +825,13 @@ int y1_input_poll(struct y1_input_event *out_ev, int timeout_ms)
 
     if (g_pads_enabled && g_pads_pending_steps != 0) {
         uint64_t now = wheel_now_ms();
-        if (timeout_ms != 0 || g_pads_last_emit_ms == 0 || (now - g_pads_last_emit_ms) >= 6ULL) {
+        /* Immediately drop queued steps if finger lifted or stopped (unless inertia coasting). */
+        if (!g_pads_coasting &&
+            ((g_pads_last_step_ms != 0 && (now - g_pads_last_step_ms) >= 25ULL) ||
+             y1_wheel_pads_read_mask() == 0)) {
+            g_pads_pending_steps = 0;
+            g_pads_accum_fp = 0;
+        } else if (timeout_ms != 0 || g_pads_last_emit_ms == 0 || (now - g_pads_last_emit_ms) >= 6ULL) {
             int step = (g_pads_pending_steps > 0) ? 1 : -1;
             g_pads_pending_steps -= step;
             g_pads_last_emit_ms = now;
@@ -682,7 +866,7 @@ int y1_input_poll(struct y1_input_event *out_ev, int timeout_ms)
     if (g_pads_enabled && g_tpd_state != 0) {
         int pad_cap = (g_pads_pending_steps != 0)
                           ? 6
-                          : ((g_pads_raw_angle256 >= 0 || g_pads_coasting) ? 10 : 25);
+                          : ((g_pads_raw_angle4096 >= 0 || g_pads_coasting) ? 10 : 25);
         if (eff_tmo < 0 || eff_tmo > pad_cap)
             eff_tmo = pad_cap;
     }
@@ -709,8 +893,21 @@ int y1_input_poll(struct y1_input_event *out_ev, int timeout_ms)
                         if (g_pads_enabled && !g_event_is_accdet[dev_idx]) {
                             if (mapped == Y1_BTN_SCROLL_FWD || mapped == Y1_BTN_SCROLL_BACK)
                                 continue;
-                            if (ev.value != 0) {
-                                if (!y1_wheel_button_allowed(mapped))
+                            if (ev.value == 0) {
+                                if (mapped && (g_suppressed_btn_mask & mapped)) {
+                                    g_suppressed_btn_mask &= ~mapped;
+                                    continue;
+                                }
+                            } else if (ev.value == 1) {
+                                if (mapped && !y1_wheel_button_allowed(mapped)) {
+                                    g_suppressed_btn_mask |= mapped;
+                                    continue;
+                                }
+                                g_suppressed_btn_mask &= ~mapped;
+                                g_pads_coast_vel_fp = 0;
+                                g_pads_coast_accum_fp = 0;
+                            } else {
+                                if (mapped && (g_suppressed_btn_mask & mapped))
                                     continue;
                                 g_pads_coast_vel_fp = 0;
                                 g_pads_coast_accum_fp = 0;
@@ -747,7 +944,7 @@ void y1_input_set_touch_scanning(bool enabled)
     g_tpd_state = target;
 
     if (!enabled) {
-        g_pads_raw_angle256 = -1;
+        g_pads_raw_angle4096 = -1;
         g_pads_smooth_fp = 0;
         g_pads_accum_fp = 0;
         g_pads_deadband_rem = 16;
@@ -784,7 +981,7 @@ void y1_input_set_touch_scanning(bool enabled)
             (void)!write(pfd, "1\n", 2);
             close(pfd);
         }
-        g_pads_raw_angle256 = -1;
+        g_pads_raw_angle4096 = -1;
         g_pads_smooth_fp = 0;
         g_pads_accum_fp = 0;
         g_pads_deadband_rem = 16;

@@ -45,6 +45,7 @@ static bool sw_backbuf_valid = false;
 static int  bl_fd = -1;
 static int  last_bl_hw_val = -1;
 static volatile bool early_suspended = false;
+static bool mem_suspend_entered = false;
 static bool g_pads_restore_on_wake = false;
 static pthread_mutex_t disp_pwr_mtx = PTHREAD_MUTEX_INITIALIZER;
 
@@ -663,6 +664,8 @@ void y1_display_exit_early_suspend(void)
 {
     pthread_mutex_lock(&disp_pwr_mtx);
     bool was_suspended = early_suspended;
+    bool was_mem_suspend = mem_suspend_entered;
+    mem_suspend_entered = false;
 
     y1_sysfs_write("/sys/power/wake_lock", "rockbox_active\n");
     y1_cpu_set_screen_off_clamp(false);
@@ -711,6 +714,10 @@ void y1_display_exit_early_suspend(void)
         g_pads_restore_on_wake = false;
     }
     pthread_mutex_unlock(&disp_pwr_mtx);
+
+    if (was_suspended && was_mem_suspend) {
+        y1_audio_reinit_if_open();
+    }
 }
 
 bool y1_display_is_early_suspended(void)
@@ -728,9 +735,11 @@ void y1_power_set_idle_sleep(bool allow_suspend)
         }
         y1_sysfs_write("/sys/power/wake_unlock", "rockbox_active\n");
         y1_sysfs_write("/sys/power/wake_unlock", "y1play\n");
+        mem_suspend_entered = true;
         y1_sysfs_write("/sys/power/state", "mem\n");
         y1_log("[liby1-pwr] Released wakelocks for true mem suspend\n");
     } else {
+        mem_suspend_entered = false;
         y1_sysfs_write("/sys/power/wake_lock", "rockbox_active\n");
     }
     pthread_mutex_unlock(&disp_pwr_mtx);

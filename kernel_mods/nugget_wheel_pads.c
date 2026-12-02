@@ -24,9 +24,11 @@
 #define MCU_REG_MASK_LO  7
 #define MCU_REG_MASK_HI  8
 #define MCU_REG_SIG      9
+#define MCU_REG_ANA_BASE 10
 #define MCU_MODE_SLEEP   1U
 #define MCU_MODE_PADS    2U
 #define MCU_SIG_NUGGET   0x5aU
+#define MCU_SIG_NUGGET2  0x5bU
 #define MCU_SIG_ALT      0xa5U
 
 /* Exported Linux 3.4.5 kernel symbols */
@@ -49,11 +51,12 @@ typedef int (*proc_write_cb)(void *file, const char *buffer,
 static i2c_rd_fn g_i2c_read;
 static i2c_wr_fn g_i2c_write;
 static int       g_pad_mode_on;
+static int       g_has_analog;
 static void     *g_proc_node;
 
 static int wheel_sig_valid(uint8_t sig)
 {
-    return (sig == MCU_SIG_NUGGET || sig == MCU_SIG_ALT);
+    return (sig == MCU_SIG_NUGGET || sig == MCU_SIG_NUGGET2 || sig == MCU_SIG_ALT);
 }
 
 static int pads_proc_read(char *page, char **start, long off,
@@ -74,8 +77,8 @@ static int pads_proc_read(char *page, char **start, long off,
     } else {
         uint8_t lo = g_i2c_read(MCU_REG_MASK_LO);
         uint8_t hi = g_i2c_read(MCU_REG_MASK_HI);
-        unsigned int mask = (((unsigned int)hi) << 8) | (unsigned int)lo;
-        len = snprintf(page, 16, "0x%04x\n", mask & 0x00ffU);
+        unsigned int mask = ((((unsigned int)hi) << 8) | (unsigned int)lo) & 0x00ffU;
+        len = snprintf(page, 16, "0x%04x\n", mask);
     }
 
     if (eof) *eof = 1;
@@ -101,8 +104,12 @@ static int pads_proc_write(void *file, const char *buffer,
     kbuf[n] = '\0';
 
     want_on = (kbuf[0] == '1') ? 1 : 0;
-    if (want_on && !wheel_sig_valid(g_i2c_read(MCU_REG_SIG)))
-        return -ENODEV_VAL;
+    if (want_on) {
+        uint8_t sig = g_i2c_read(MCU_REG_SIG);
+        if (!wheel_sig_valid(sig))
+            return -ENODEV_VAL;
+        g_has_analog = (sig == MCU_SIG_NUGGET2);
+    }
 
     wr = g_i2c_write(MCU_REG_MODE, want_on ? MCU_MODE_PADS : MCU_MODE_SLEEP);
     if (wr != 2)
@@ -136,8 +143,10 @@ int init_module(void)
     *(proc_read_cb *)((uint8_t *)g_proc_node + 0x30)  = pads_proc_read;
     *(proc_write_cb *)((uint8_t *)g_proc_node + 0x34) = pads_proc_write;
     g_pad_mode_on = 0;
+    g_has_analog = (sig == MCU_SIG_NUGGET2);
 
-    printk("<6>[nugget_wheel_pads] /proc/y1_wheel_pads ready (sig=0x%02x)\n", sig);
+    printk("<6>[nugget_wheel_pads] /proc/y1_wheel_pads ready (sig=0x%02x analog=%d)\n",
+           sig, g_has_analog);
     return 0;
 }
 

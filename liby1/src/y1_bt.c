@@ -2676,6 +2676,12 @@ static void handle_hci_event(const uint8_t *pkt, size_t len)
                     avdtp_initiator = initiated;
                     acl_handle = handle & 0x0FFF;
                     acl_connect_ms = bt_monotonic_ms();
+                    if (!bt_receiver_mode) {
+                        /* Disable Page/Inquiry Scan while connected to headphones to stop
+                         * periodic 1.28s MT6627 2.4GHz RX listen windows during playback. */
+                        uint8_t scan_off = 0x00;
+                        hci_send_cmd(0x0C1A, &scan_off, 1);
+                    }
                     sbc_is_xq = false;
                     memcpy(active_bdaddr, bd, 6);
 
@@ -2751,6 +2757,11 @@ static void handle_hci_event(const uint8_t *pkt, size_t len)
             }
             reset_bt_session();
             sbc_is_xq = false;
+            {
+                /* Re-enable Page Scan (or Inquiry+Page in receiver mode) when disconnected */
+                uint8_t scan_en = bt_receiver_mode ? 0x03 : 0x02;
+                hci_send_cmd(0x0C1A, &scan_en, 1);
+            }
             pthread_mutex_lock(&bt_mtx);
             for (int i = 0; i < bt_num_devices; i++)
                 bt_devices[i].connected = false;
@@ -3663,11 +3674,14 @@ static void *bt_worker_thread(void *arg)
             uint64_t now_us = bt_monotonic_us();
             if (next_a2dp_tx_us > now_us) {
                 uint64_t rem_ms = (next_a2dp_tx_us - now_us + 999ULL) / 1000ULL;
-                timeout_ms = (rem_ms > 20ULL) ? 20 : (rem_ms < 1ULL ? 1 : (int)rem_ms);
+                timeout_ms = (rem_ms > 30ULL) ? 30 : (rem_ms < 1ULL ? 1 : (int)rem_ms);
+            } else if (acl_inflight >= acl_max_pkts) {
+                /* Controller credit window full: wake immediately on Number_Of_Completed_Packets POLLIN */
+                timeout_ms = 25;
             } else if (pcm_ring_r == pcm_ring_w) {
-                timeout_ms = 15;
+                timeout_ms = 20;
             } else {
-                timeout_ms = 2;
+                timeout_ms = 4;
             }
         }
         else if (in_sniff_mode || acl_handle == 0xFFFF)

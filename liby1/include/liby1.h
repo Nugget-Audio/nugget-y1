@@ -224,6 +224,13 @@ void y1_wheel_pads_set_enabled(bool enable);
 bool y1_wheel_pads_is_enabled(void);
 int  y1_wheel_pads_read_mask(void);
 int  y1_wheel_pads_poll_delta(int *out_steps, int steps_per_rev);
+int  y1_wheel_pads_get_angle_q4(void);  /* 0..4095 (0..360 deg), -1 if untouched */
+int  y1_wheel_pads_get_angle_deg(void); /* 0..359 deg, -1 if untouched */
+int  y1_wheel_pads_get_raw_velocity(void);
+bool y1_wheel_pads_is_fast_scroll(void);
+int  y1_wheel_pads_abc_step_divider(void);
+uint32_t y1_wheel_pads_get_touch_gen(void);
+void y1_wheel_pads_flush_pending(void);
 
 /**
  * System-wide Smooth Clickwheel configuration (managed by ConfigApp,
@@ -255,9 +262,10 @@ enum y1_audio_rec_source {
     Y1_REC_SOURCE_LINE_FM       = 2
 };
 
-/** Open and configure /dev/eac, AFE clocks, 32KB DL1 DMA, and MT6323 Headphone Amp. */
+/** Open and configure /dev/eac, AFE clocks, 64KB DL1 DMA, and MT6323 Headphone Amp. */
 int  y1_audio_open(unsigned long sample_rate);
 void y1_audio_close(void);
+void y1_audio_reinit_if_open(void);
 bool y1_audio_is_open(void);
 int  y1_audio_get_fd(void);
 
@@ -322,6 +330,7 @@ bool y1_usb_attach_mass_storage(void);
 void y1_usb_detach_mass_storage(void);
 bool y1_usb_is_storage_attached(void);
 bool y1_usb_check_host_ejected(void);
+bool y1_usb_reattach_if_ejected(void);
 bool y1_usb_is_serial_active(void);
 void y1_usb_tune_performance(bool enable);
 bool y1_rtc_set_time(time_t t);

@@ -366,9 +366,13 @@ static int audio_open_locked(unsigned long sample_rate)
     ioctl(eac_fd, SET_EARPIECE_OFF, 0);
     programmed_sampr = 0;
 
-    /* 3. Power up MT6323 PMIC Audio Clocks & AFE Master Switch BEFORE sample rate & DAC power-up */
-    set_anareg(eac_fd, 0x106, 1, 0xffff);       /* PMIC TOP_CKPDN_CON0: Power on audio clock */
-    set_anareg(eac_fd, 0x10c, 0x100, 0x100);    /* PMIC TOP_CKG_CON1 bit 8: Audio 13M clock gating */
+    /* 3. Power up MT6323 PMIC Audio Clocks & AFE Master Switch BEFORE sample rate & DAC power-up.
+     *    Clear both CON0/CON1 directly and via their CLR regs so clocks are guaranteed ON
+     *    even after a prior y1_audio_close() or kernel mem suspend. */
+    set_anareg(eac_fd, 0x0102, 0x0000, 0x0001); /* PMIC TOP_CKPDN_CON0 bit 0 = 0 (audio clock ON) */
+    set_anareg(eac_fd, 0x0106, 0x0001, 0x0001); /* PMIC TOP_CKPDN_CON0_CLR bit 0 */
+    set_anareg(eac_fd, 0x0108, 0x0000, 0x0100); /* PMIC TOP_CKPDN_CON1 bit 8 = 0 (13M audio clock ON) */
+    set_anareg(eac_fd, 0x010c, 0x0100, 0x0100); /* PMIC TOP_CKPDN_CON1_CLR bit 8 */
     set_afereg(eac_fd, 0x10, 1, 1);             /* Enable AFE_ON (bit 0) */
 
     /* 4. Program hardware sample rate & wake PMIC digital clock domain (0x4014, top_ctl_trigger, 0x4000) */
@@ -406,10 +410,16 @@ static int audio_open_locked(unsigned long sample_rate)
     }
 
     /* 8. Finalize PMIC CDC Clock Synchronization, Master Enable, and Headphone Amp Unmute */
+    ioctl(eac_fd, SET_HEADPHONE_ON, 3);
+    /* Re-assert PMIC audio & 13MHz clocks after SET_HEADPHONE_ON in case kernel
+     * audio power-state left TOP_CKPDN_CON0 bit 0 gated after sleep/close. */
+    set_anareg(eac_fd, 0x0102, 0x0000, 0x0001);
+    set_anareg(eac_fd, 0x0106, 0x0001, 0x0001);
+    set_anareg(eac_fd, 0x0108, 0x0000, 0x0100);
+    set_anareg(eac_fd, 0x010c, 0x0100, 0x0100);
     set_anareg(eac_fd, 0x4014, 1, 1);
     top_ctl_trigger(eac_fd);
     set_anareg(eac_fd, 0x4000, 1, 1);
-    ioctl(eac_fd, SET_HEADPHONE_ON, 3);
     usleep(2000);
 
     /* Unmute PMIC digital downlink gain (0 dB unity) after analog & clocks settle */
@@ -482,6 +492,35 @@ void y1_audio_close(void)
     pthread_mutex_unlock(&audio_mtx);
 }
 
+void y1_audio_reinit_if_open(void)
+{
+    pthread_mutex_lock(&audio_mtx);
+    if (eac_fd < 0) {
+        pthread_mutex_unlock(&audio_mtx);
+        return;
+    }
+    unsigned long saved_sr = current_sampr ? current_sampr : 44100;
+    bool saved_dma = dma_is_running;
+
+    /* Tear down stale /dev/eac state left over from kernel mem suspend */
+    set_afereg(eac_fd, 0x10, 0, (1 << 0) | (1 << 1));
+    ioctl(eac_fd, SET_HEADPHONE_OFF, 0);
+    ioctl(eac_fd, FREE_MEMIF_FP, 0);
+    ioctl(eac_fd, AUDDRV_FREE_DL1_BUF, 0);
+    ioctl(eac_fd, FREE_MEMIF_BUF, 0);
+    audio_clocks(0);
+    close(eac_fd);
+    eac_fd = -1;
+    programmed_sampr = 0;
+    current_hp_idx_l = -1;
+    current_hp_idx_r = -1;
+    dma_is_running = saved_dma;
+
+    y1_log("[liby1-audio] Re-initializing wired audio codec after sleep resume\n");
+    audio_open_locked(saved_sr);
+    pthread_mutex_unlock(&audio_mtx);
+}
+
 static bool audio_set_sample_rate_locked(unsigned long sampr)
 {
     current_sampr = sampr;
@@ -530,9 +569,10 @@ static bool audio_set_sample_rate_locked(unsigned long sampr)
     bool ok = true;
     if (set_afereg(eac_fd, 0x14, rate_code, 0x0f) < 0) ok = false;
     if (set_afereg(eac_fd, 0x3a0, (rate_code << 4) | 1, 0xf1) < 0) ok = false;
-    /* Program AFE IRQ1 counter to 4096 stereo frames (~92.9ms @ 44.1kHz, 1/4 of
-     * the 64KB DL1 DMA ring) to halve screen-off playback CPU & SPM dpidle wakeups. */
-    if (set_afereg(eac_fd, 0x3ac, 4096, ~0U) < 0) ok = false;
+    /* Program AFE IRQ1 counter to 6144 stereo frames (~139.3ms @ 44.1kHz, 3/8 of
+     * the 64KB DL1 DMA ring) to cut screen-off wired playback CPU & SPM dpidle wakeups
+     * while keeping 232ms of DMA underrun headroom. */
+    if (set_afereg(eac_fd, 0x3ac, 6144, ~0U) < 0) ok = false;
     if (set_anareg(eac_fd, 0x4024, (pmic_newif_rate << 12) | 0x330, 0xffff) < 0) ok = false;
     if (set_anareg(eac_fd, 0x4002, rate_code, 0x0f) < 0) ok = false;
     if (set_afereg(eac_fd, 0x34, (rate_code << 8) | 0x09, ~0U) < 0) ok = false;

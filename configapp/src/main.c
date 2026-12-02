@@ -1861,15 +1861,33 @@ static bool     g_abc_active = false;
 static uint64_t g_abc_until_ms = 0;
 static char     g_abc_label[8] = "";
 
-#define ABC_SCROLL_MIN_VELOCITY_STEPS_S_X10 125
-
-static bool cfg_scroll_velocity_is_fast(uint64_t elapsed_ms)
+static bool cfg_wheel_allow_wrap(int cur, int total, int dir, int tag)
 {
-    if (elapsed_ms == 0)
-        return false;
+    if (total <= 1 || !y1_wheel_pads_is_enabled())
+        return true;
 
-    uint64_t velocity_steps_s_x10 = 10000ULL / elapsed_ms;
-    return velocity_steps_s_x10 >= ABC_SCROLL_MIN_VELOCITY_STEPS_S_X10;
+    static uint32_t s_wrap_gen = 0;
+    static int      s_wrap_tag = -99;
+    static bool     s_can_wrap_start = false;
+    static bool     s_can_wrap_end = false;
+
+    uint32_t tgen = y1_wheel_pads_get_touch_gen();
+    if (tgen != s_wrap_gen || tag != s_wrap_tag) {
+        s_wrap_gen = tgen;
+        s_wrap_tag = tag;
+        s_can_wrap_start = (cur == 0);
+        s_can_wrap_end = (cur >= total - 1);
+    }
+
+    bool allowed = false;
+    if (dir < 0 && cur == 0)
+        allowed = s_can_wrap_start;
+    else if (dir > 0 && cur >= total - 1)
+        allowed = s_can_wrap_end;
+
+    s_can_wrap_start = false;
+    s_can_wrap_end = false;
+    return allowed;
 }
 
 static uint64_t cfg_now_ms(void)
@@ -2944,9 +2962,15 @@ static void handle_button(uint32_t btn)
     if (g_active_page < 0) {
         int vis_n = visible_page_count();
         if (btn == Y1_BTN_SCROLL_FWD || btn == Y1_BTN_RIGHT) {
-            g_home_sel = (g_home_sel + 1) % vis_n;
+            bool allow_wrap = (btn == Y1_BTN_RIGHT) || cfg_wheel_allow_wrap(g_home_sel, vis_n, 1, -1);
+            int next = g_home_sel + 1;
+            if (next >= vis_n) next = allow_wrap ? 0 : (vis_n - 1);
+            g_home_sel = next;
         } else if (btn == Y1_BTN_SCROLL_BACK || btn == Y1_BTN_LEFT) {
-            g_home_sel = (g_home_sel + vis_n - 1) % vis_n;
+            bool allow_wrap = (btn == Y1_BTN_LEFT) || cfg_wheel_allow_wrap(g_home_sel, vis_n, -1, -1);
+            int next = g_home_sel - 1;
+            if (next < 0) next = allow_wrap ? (vis_n - 1) : 0;
+            g_home_sel = next;
         } else if (btn == Y1_BTN_SELECT || btn == Y1_BTN_PLAY) {
             g_active_page = visible_page_at(g_home_sel);
             g_trans_x = 90.0f;
@@ -3079,8 +3103,7 @@ static void handle_button(uint32_t btn)
             uint64_t fast_win_ms = 95;
             uint64_t elapsed_ms = tnow - g_scroll_last_ms;
             bool same_dir = dir == g_scroll_last_dir && g_scroll_last_ms != 0;
-            bool fast_by_velocity = smooth && same_dir &&
-                                    cfg_scroll_velocity_is_fast(elapsed_ms);
+            bool fast_by_velocity = smooth && y1_wheel_pads_is_fast_scroll();
             if (!smooth && same_dir && elapsed_ms <= fast_win_ms)
                 g_scroll_fast_streak++;
             else if (!smooth)
@@ -3091,7 +3114,8 @@ static void handle_button(uint32_t btn)
             g_scroll_last_ms = tnow;
 
             static int s_abc_div = 0;
-            if (!g_abc_active) s_abc_div = 0;
+            static uint64_t s_abc_ignore_until_ms = 0;
+            if (!g_abc_active || !same_dir) s_abc_div = 0;
             int abc_thresh = 20;
             if (total_rows >= 8 &&
                 (g_abc_active ||
@@ -3099,15 +3123,34 @@ static void handle_button(uint32_t btn)
                 bool was_active = g_abc_active;
                 g_abc_active = true;
                 g_abc_until_ms = tnow + 1100;
-                if (was_active && smooth) {
-                    s_abc_div ^= 1;
-                    if (s_abc_div) return;
+                if (!was_active) {
+                    /* On activation: show current letter and ignore leftover activation spin inputs */
+                    cfg_abc_bucket(cfg_row_label(pg, g_item_sel), g_abc_label, sizeof(g_abc_label));
+                    s_abc_div = 0;
+                    s_abc_ignore_until_ms = tnow + 180;
+                    y1_wheel_pads_flush_pending();
+                    return;
                 }
+                if (tnow < s_abc_ignore_until_ms)
+                    return;
+                if (smooth) {
+                    int div = y1_wheel_pads_abc_step_divider();
+                    if (++s_abc_div < div) return;
+                    s_abc_div = 0;
+                }
+                bool allow_wrap = cfg_wheel_allow_wrap(g_item_sel, total_rows, dir, g_active_page);
                 char cur_l[8] = "";
                 int cur_b = cfg_abc_bucket(cfg_row_label(pg, g_item_sel), cur_l, sizeof(cur_l));
-                int next_idx = (g_item_sel + total_rows + dir) % total_rows;
+                int next_idx = g_item_sel;
                 for (int step = 1; step < total_rows; step++) {
-                    int cand = (g_item_sel + total_rows + dir * step) % total_rows;
+                    int cand = g_item_sel + dir * step;
+                    if (cand < 0 || cand >= total_rows) {
+                        if (!allow_wrap) {
+                            next_idx = (dir < 0) ? 0 : (total_rows - 1);
+                            break;
+                        }
+                        cand = (cand + total_rows) % total_rows;
+                    }
                     char cl[8] = "";
                     int cb = cfg_abc_bucket(cfg_row_label(pg, cand), cl, sizeof(cl));
                     if (cb != cur_b) {
@@ -3120,7 +3163,11 @@ static void handle_button(uint32_t btn)
                 if (!g_abc_label[0])
                     cfg_abc_bucket(cfg_row_label(pg, g_item_sel), g_abc_label, sizeof(g_abc_label));
             } else {
-                g_item_sel = (g_item_sel + total_rows + dir) % total_rows;
+                bool allow_wrap = cfg_wheel_allow_wrap(g_item_sel, total_rows, dir, g_active_page);
+                int next = g_item_sel + dir;
+                if (next < 0) next = allow_wrap ? (total_rows - 1) : 0;
+                else if (next >= total_rows) next = allow_wrap ? 0 : (total_rows - 1);
+                g_item_sel = next;
             }
         }
     } else if (btn == Y1_BTN_MENU) {
@@ -3716,11 +3763,16 @@ int main(int argc, char **argv)
     struct timespec last_refresh;
     clock_gettime(CLOCK_MONOTONIC, &last_refresh);
     uint64_t last_hw_ms = cfg_now_ms();
+    uint64_t last_usb_keep_ms = last_hw_ms;
     uint64_t last_render_dur_ms = 0;
     bool dirty = true;
 
     while (!g_should_exit) {
         uint64_t tnow = cfg_now_ms();
+        if (y1_usb_is_storage_attached() && (tnow - last_usb_keep_ms >= 500)) {
+            last_usb_keep_ms = tnow;
+            y1_usb_reattach_if_ejected();
+        }
         if (tnow - last_hw_ms >= 5000) {
             last_hw_ms = tnow;
             int nc = y1_cpu_get_freq_mhz();
@@ -3744,7 +3796,7 @@ int main(int argc, char **argv)
                              cfg_sw_any_active());
         int wait_ms = (dirty || anim_pending)
             ? ((last_render_dur_ms < 15) ? (16 - (int)last_render_dur_ms) : 1)
-            : 2000;
+            : (y1_usb_is_storage_attached() ? 500 : 2000);
 
         struct y1_input_event ev;
         if (y1_input_poll(&ev, wait_ms) > 0) {

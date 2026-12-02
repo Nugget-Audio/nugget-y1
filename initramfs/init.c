@@ -2493,7 +2493,35 @@ static void run_fallback_text_menu(int event_fds[16])
                                 }
                             }
                             int exit_usb = 0;
+                            const char *fb_lun0 = NULL;
+                            if (access("/dev/block/mmcblk1", F_OK) == 0)
+                                fb_lun0 = "/dev/block/mmcblk1";
+                            else if (access("/dev/mmcblk1", F_OK) == 0)
+                                fb_lun0 = "/dev/mmcblk1";
+                            else if (active_sd_dev[0] && access(active_sd_dev, F_OK) == 0)
+                                fb_lun0 = active_sd_dev;
                             while (!exit_usb) {
+                                /* If PC clicked Eject, keep the USB LUN attached (do not unmount). */
+                                if (fb_lun0) {
+                                    char lbuf[128] = {0};
+                                    int lfd = open("/sys/class/android_usb/android0/f_mass_storage/lun0/file", O_RDONLY);
+                                    if (lfd < 0)
+                                        lfd = open("/sys/class/android_usb/android0/f_mass_storage/lun/file", O_RDONLY);
+                                    if (lfd >= 0) {
+                                        ssize_t lr = read(lfd, lbuf, sizeof(lbuf) - 1);
+                                        close(lfd);
+                                        if (lr <= 0 || lbuf[0] == '\n' || lbuf[0] == '\0') {
+                                            char rebuf[140];
+                                            snprintf(rebuf, sizeof(rebuf), "%s\n", fb_lun0);
+                                            write_sysfs("/sys/class/android_usb/android0/f_mass_storage/lun0/file", rebuf);
+                                            write_sysfs("/sys/class/android_usb/android0/f_mass_storage/lun/file", rebuf);
+                                            if (active_ext_dev[0] && access(active_ext_dev, F_OK) == 0) {
+                                                snprintf(rebuf, sizeof(rebuf), "%s\n", active_ext_dev);
+                                                write_sysfs("/sys/class/android_usb/android0/f_mass_storage/lun1/file", rebuf);
+                                            }
+                                        }
+                                    }
+                                }
                                 struct pollfd upfd[16];
                                 nfds_t un = 0;
                                 int umap[16];
@@ -3236,7 +3264,10 @@ static void setup_usb_gadget(const char *sd_dev, const char *ext_dev, int allow_
         write_sysfs("/sys/class/android_usb/android0/f_mass_storage/lun1/file", "\n");
     }
 
-    /* 6. Tune MMC block queue for maximum USB 2.0 sequential throughput */
+    /* 6. Tune MMC block queue & VM writeback for maximum USB 2.0 sequential throughput */
+    write_sysfs("/proc/sys/vm/dirty_background_ratio", "5\n");
+    write_sysfs("/proc/sys/vm/dirty_ratio", "60\n");
+    write_sysfs("/proc/sys/vm/dirty_writeback_centisecs", "100\n");
     write_sysfs("/sys/block/mmcblk1/queue/scheduler", "deadline\n");
     write_sysfs("/sys/block/mmcblk1/queue/scheduler", "noop\n");
     write_sysfs("/sys/block/mmcblk1/queue/read_ahead_kb", "2048\n");

@@ -89,17 +89,6 @@ static bool     g_abc_active = false;
 static uint64_t g_abc_until_ms = 0;
 static char     g_abc_label[8] = "";
 
-#define ABC_SCROLL_MIN_VELOCITY_STEPS_S_X10 125
-
-static bool meui_scroll_velocity_is_fast(uint64_t elapsed_ms)
-{
-    if (elapsed_ms == 0)
-        return false;
-
-    uint64_t velocity_steps_s_x10 = 10000ULL / elapsed_ms;
-    return velocity_steps_s_x10 >= ABC_SCROLL_MIN_VELOCITY_STEPS_S_X10;
-}
-
 /* Safe Volume Warning Modal (> 60 dB) */
 static bool     g_vol_warn_open = false;
 static int      g_vol_warn_sel = 0; /* 0 = No, 1 = Yes */
@@ -3228,6 +3217,8 @@ static void handle_short_select(const struct player_status *st)
     }
 }
 
+static bool meui_wheel_allow_wrap(int cur, int total, int dir, int tag);
+
 static void handle_non_select_button(uint32_t btn, int ev_value)
 {
     /* Photo Full View controls: clickwheel = zoom, Menu = back, Prev/Next = photo, Play = 1m slideshow */
@@ -3413,8 +3404,14 @@ static void handle_non_select_button(uint32_t btn, int ev_value)
     }
 
     if (g_screen == SCR_HOME) {
-        if (btn == Y1_BTN_SCROLL_FWD) g_home_sel = (g_home_sel + 1) % NUM_HOME_ITEMS;
-        else if (btn == Y1_BTN_SCROLL_BACK) g_home_sel = (g_home_sel + NUM_HOME_ITEMS - 1) % NUM_HOME_ITEMS;
+        if (btn == Y1_BTN_SCROLL_FWD || btn == Y1_BTN_SCROLL_BACK) {
+            int dir = (btn == Y1_BTN_SCROLL_FWD) ? 1 : -1;
+            bool allow_wrap = meui_wheel_allow_wrap(g_home_sel, NUM_HOME_ITEMS, dir, (int)SCR_HOME);
+            int next = g_home_sel + dir;
+            if (next < 0) next = allow_wrap ? (NUM_HOME_ITEMS - 1) : 0;
+            else if (next >= NUM_HOME_ITEMS) next = allow_wrap ? 0 : (NUM_HOME_ITEMS - 1);
+            g_home_sel = next;
+        }
         return;
     }
 
@@ -3433,8 +3430,7 @@ static void handle_non_select_button(uint32_t btn, int ev_value)
         uint64_t fast_win_ms = 95;
         uint64_t elapsed_ms = tnow - g_scroll_last_ms;
         bool same_dir = dir == g_scroll_last_dir && g_scroll_last_ms != 0;
-        bool fast_by_velocity = smooth && same_dir &&
-                                meui_scroll_velocity_is_fast(elapsed_ms);
+        bool fast_by_velocity = smooth && y1_wheel_pads_is_fast_scroll();
         if (!smooth && same_dir && elapsed_ms <= fast_win_ms)
             g_scroll_fast_streak++;
         else if (!smooth)
@@ -3445,7 +3441,8 @@ static void handle_non_select_button(uint32_t btn, int ev_value)
         g_scroll_last_ms = tnow;
 
         static int s_abc_div = 0;
-        if (!g_abc_active) s_abc_div = 0;
+        static uint64_t s_abc_ignore_until_ms = 0;
+        if (!g_abc_active || !same_dir) s_abc_div = 0;
         int abc_thresh = 16;
         if (screen_is_abc_sortable(g_screen) && total >= 20 &&
             (g_abc_active ||
@@ -3453,15 +3450,34 @@ static void handle_non_select_button(uint32_t btn, int ev_value)
             bool was_active = g_abc_active;
             g_abc_active = true;
             g_abc_until_ms = tnow + 1100;
-            if (was_active && smooth) {
-                s_abc_div ^= 1;
-                if (s_abc_div) return;
+            if (!was_active) {
+                /* On activation: show current letter and ignore leftover activation spin inputs */
+                meui_abc_bucket(list_item_sort_name(g_list_sel), g_abc_label, sizeof(g_abc_label));
+                s_abc_div = 0;
+                s_abc_ignore_until_ms = tnow + 180;
+                y1_wheel_pads_flush_pending();
+                return;
             }
+            if (tnow < s_abc_ignore_until_ms)
+                return;
+            if (smooth) {
+                int div = y1_wheel_pads_abc_step_divider();
+                if (++s_abc_div < div) return;
+                s_abc_div = 0;
+            }
+            bool allow_wrap = meui_wheel_allow_wrap(g_list_sel, total, dir, (int)g_screen);
             char cur_l[8] = "";
             int cur_b = meui_abc_bucket(list_item_sort_name(g_list_sel), cur_l, sizeof(cur_l));
-            int next_idx = (g_list_sel + total + dir) % total;
+            int next_idx = g_list_sel;
             for (int step = 1; step < total; step++) {
-                int cand = (g_list_sel + total + dir * step) % total;
+                int cand = g_list_sel + dir * step;
+                if (cand < 0 || cand >= total) {
+                    if (!allow_wrap) {
+                        next_idx = (dir < 0) ? 0 : (total - 1);
+                        break;
+                    }
+                    cand = (cand + total) % total;
+                }
                 char cl[8] = "";
                 int cb = meui_abc_bucket(list_item_sort_name(cand), cl, sizeof(cl));
                 if (cb != cur_b) {
@@ -3474,6 +3490,7 @@ static void handle_non_select_button(uint32_t btn, int ev_value)
             if (!g_abc_label[0])
                 meui_abc_bucket(list_item_sort_name(g_list_sel), g_abc_label, sizeof(g_abc_label));
         } else {
+            bool allow_wrap = meui_wheel_allow_wrap(g_list_sel, total, dir, (int)g_screen);
             int accel = 1;
             if (!smooth && total >= 12 && g_scroll_fast_streak >= 4) {
                 if (g_scroll_fast_streak >= 12) accel = (total >= 200) ? 8 : 5;
@@ -3481,7 +3498,10 @@ static void handle_non_select_button(uint32_t btn, int ev_value)
                 else accel = 2;
             }
             if (accel == 1) {
-                g_list_sel = (g_list_sel + total + dir) % total;
+                int next = g_list_sel + dir;
+                if (next < 0) next = allow_wrap ? (total - 1) : 0;
+                else if (next >= total) next = allow_wrap ? 0 : (total - 1);
+                g_list_sel = next;
             } else {
                 int next = g_list_sel + dir * accel;
                 if (next < 0) next = 0;
@@ -3490,6 +3510,35 @@ static void handle_non_select_button(uint32_t btn, int ev_value)
             }
         }
     }
+}
+
+static bool meui_wheel_allow_wrap(int cur, int total, int dir, int tag)
+{
+    if (total <= 1 || !y1_wheel_pads_is_enabled())
+        return true;
+
+    static uint32_t s_wrap_gen = 0;
+    static int      s_wrap_tag = -1;
+    static bool     s_can_wrap_start = false;
+    static bool     s_can_wrap_end = false;
+
+    uint32_t tgen = y1_wheel_pads_get_touch_gen();
+    if (tgen != s_wrap_gen || tag != s_wrap_tag) {
+        s_wrap_gen = tgen;
+        s_wrap_tag = tag;
+        s_can_wrap_start = (cur == 0);
+        s_can_wrap_end = (cur >= total - 1);
+    }
+
+    bool allowed = false;
+    if (dir < 0 && cur == 0)
+        allowed = s_can_wrap_start;
+    else if (dir > 0 && cur >= total - 1)
+        allowed = s_can_wrap_end;
+
+    s_can_wrap_start = false;
+    s_can_wrap_end = false;
+    return allowed;
 }
 
 static void on_signal(int sig) { (void)sig; g_should_exit = true; }

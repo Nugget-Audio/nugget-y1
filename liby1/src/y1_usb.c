@@ -177,6 +177,9 @@ void y1_usb_tune_performance(bool enable)
         }
 
         if (!usb_perf_boosted) {
+            y1_sysfs_write("/proc/sys/vm/dirty_background_ratio", "5\n");
+            y1_sysfs_write("/proc/sys/vm/dirty_ratio", "60\n");
+            y1_sysfs_write("/proc/sys/vm/dirty_writeback_centisecs", "100\n");
             y1_sysfs_write("/proc/cpufreq/usb_raise_freq", "1\n");
             y1_cpu_boost_for_conversion(true);
             usb_perf_boosted = true;
@@ -196,6 +199,9 @@ void y1_usb_tune_performance(bool enable)
         y1_sysfs_write("/sys/block/mmcblk1/queue/iostats", "1\n");
 
         if (usb_perf_boosted) {
+            y1_sysfs_write("/proc/sys/vm/dirty_background_ratio", "10\n");
+            y1_sysfs_write("/proc/sys/vm/dirty_ratio", "20\n");
+            y1_sysfs_write("/proc/sys/vm/dirty_writeback_centisecs", "60000\n");
             y1_sysfs_write("/proc/cpufreq/usb_raise_freq", "0\n");
             y1_cpu_boost_for_conversion(false);
             usb_perf_boosted = false;
@@ -595,5 +601,34 @@ bool y1_usb_check_host_ejected(void)
         return true;
     }
     return false;
+}
+
+bool y1_usb_reattach_if_ejected(void)
+{
+    if (!storage_attached || y1_usb_is_serial_active())
+        return false;
+
+    char file[128];
+    bool read_ok = y1_sysfs_read("/sys/class/android_usb/android0/f_mass_storage/lun0/file",
+                                 file, sizeof(file));
+    if (!read_ok)
+        read_ok = y1_sysfs_read("/sys/class/android_usb/android0/f_mass_storage/lun/file",
+                                file, sizeof(file));
+
+    if (!read_ok || file[0] != '\0')
+        return false;
+
+    const char *target = find_sd_device();
+    if (!target)
+        return false;
+
+    write_usb_line("/sys/class/android_usb/android0/f_mass_storage/lun0/file", target);
+    write_usb_line("/sys/class/android_usb/android0/f_mass_storage/lun/file", target);
+    if (!y1_usb_get_ipod_mode()) {
+        const char *ext = find_ext_device();
+        if (ext)
+            write_usb_line("/sys/class/android_usb/android0/f_mass_storage/lun1/file", ext);
+    }
+    return true;
 }
 
