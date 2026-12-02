@@ -739,8 +739,14 @@ void y1_power_set_idle_sleep(bool allow_suspend)
         y1_sysfs_write("/sys/power/state", "mem\n");
         y1_log("[liby1-pwr] Released wakelocks for true mem suspend\n");
     } else {
+        bool was_mem = mem_suspend_entered;
         mem_suspend_entered = false;
         y1_sysfs_write("/sys/power/wake_lock", "rockbox_active\n");
+        pthread_mutex_unlock(&disp_pwr_mtx);
+        if (was_mem) {
+            y1_audio_reinit_if_open();
+        }
+        return;
     }
     pthread_mutex_unlock(&disp_pwr_mtx);
 }

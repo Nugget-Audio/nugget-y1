@@ -658,11 +658,35 @@ void y1_audio_set_hp_analog_gain(int idx_l, int idx_r)
     pthread_mutex_unlock(&audio_mtx);
 }
 
+static bool kernel_ana_clk_is_off(void)
+{
+    FILE *fp = fopen("/proc/audio", "r");
+    if (!fp)
+        return false;
+    char line[128];
+    bool off = false;
+    for (int i = 0; i < 8 && fgets(line, sizeof(line), fp); i++) {
+        unsigned int val = 1;
+        if (sscanf(line, "Aud_ANA_Clk_cntr = 0x%x", &val) == 1) {
+            off = (val == 0);
+            break;
+        }
+    }
+    fclose(fp);
+    return off;
+}
+
 void y1_audio_set_dma_running(bool running)
 {
     pthread_mutex_lock(&audio_mtx);
     bool changed = (dma_is_running != running);
     dma_is_running = running;
+    if (eac_fd >= 0 && running && changed && kernel_ana_clk_is_off()) {
+        /* MT6572 AudDrv_Suspend drops Aud_ANA_Clk_cntr to 0 across mem suspend;
+         * if it is still 0 when DMA starts, re-enable ANA/AIF clock & codec. */
+        y1_log("[liby1-audio] Aud_ANA_Clk_cntr == 0 on DMA start; restoring AIF/ANA clock\n");
+        ioctl(eac_fd, AUD_DRV_AIF_CLK, 1);
+    }
     if (eac_fd >= 0 && changed) {
         if (running)
             set_afereg(eac_fd, 0x10, (1 << 0) | (1 << 1), (1 << 0) | (1 << 1));
