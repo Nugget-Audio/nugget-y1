@@ -1199,11 +1199,11 @@ static void optimize_power_and_battery(void)
      * threads when we trigger early_suspend ('mem' -> /sys/power/state) */
     write_sysfs("/sys/power/wake_lock", "rockbox_active\n");
 
-    /* 3. Pin unused Mali-400 GPU to lowest MT6572 OPP (299 MHz) and unbind
-     *    the mali-utgard driver (Nugget renders exclusively via /dev/fb0 CPU
-     *    framebuffer; VDEC uses /dev/Vcodec, not Mali-400). */
+    /* 3. Pin unused Mali-400 GPU to lowest MT6572 OPP (299 MHz).
+     *    Do NOT unbind mali-utgard.0: mali_remove() frees Mali subsystems and
+     *    clears mali_platform_device without unregistering mali_early_suspend,
+     *    causing a kernel panic on sleep. CG_MFG is already clock-gated at 0% load. */
     write_sysfs("/proc/gpufreq/gpufreq_fix_frequency", "299000\n");
-    write_sysfs("/sys/bus/platform/drivers/mali-utgard/unbind", "mali-utgard.0\n");
 
     /* 4. Linux Kernel Scheduler & VM dirty page flush tuning */
     write_sysfs("/proc/sys/kernel/sched_tunable_scaling", "0\n");
