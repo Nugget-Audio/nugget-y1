@@ -1032,7 +1032,7 @@ if [[ "$BUILD_BOOTIMG" -eq 1 ]]; then
         if [[ -z "${STOCK_BOOT:-}" || ! -s "${STOCK_BOOT:-}" ]]; then
             echo "[!] Stock boot.img not found."
             echo "    Download Y1 Type A stock ROM (rom.zip) from:"
-            echo "    https://github.com/y1-community/y1-ata-rom/releases/download/0.1/rom.zip"
+            echo "    https://github.com/y1-community/y1-stock-rom/releases/download/3.1.2/rom.zip"
             echo "    Extract boot.img to $SCRIPT_DIR/stock_rom/boot.img (or set STOCK_BOOT=/path/to/boot.img)."
             exit 1
         fi
