@@ -64,7 +64,17 @@ static int current_hp_idx_r = -1;
 static int saved_hp_idx_l = 7;
 static int saved_hp_idx_r = 7;
 static bool dma_is_running = false;
+static bool audio_needs_resync = false;
+static bool audio_needs_full_reinit = false;
 static int wakelock_fd = -1;
+
+struct kernel_audio_state {
+    bool valid;
+    bool afe_clk_off;
+    bool ana_clk_off;
+    bool dl_src2_off;
+    bool irq1_off;
+};
 
 static inline int set_afereg(int fd, uint32_t offset, uint32_t val, uint32_t mask)
 {
@@ -78,11 +88,22 @@ static inline int set_anareg(int fd, uint32_t offset, uint32_t val, uint32_t mas
     return ioctl(fd, AUDDRV_SET_ANAREG, &reg);
 }
 
-static inline uint32_t get_anareg(int fd, uint32_t offset)
+static inline bool try_get_anareg(int fd, uint32_t offset, uint32_t *out)
 {
     struct y1_reg_ctl reg = { offset, 0, ~0U };
-    if (ioctl(fd, AUDDRV_GET_ANAREG, &reg) == 0)
-        return reg.value;
+    if (ioctl(fd, AUDDRV_GET_ANAREG, &reg) == 0) {
+        if (out)
+            *out = reg.value;
+        return true;
+    }
+    return false;
+}
+
+static inline uint32_t get_anareg(int fd, uint32_t offset)
+{
+    uint32_t val = 0;
+    if (try_get_anareg(fd, offset, &val))
+        return val;
     return 0;
 }
 
@@ -91,6 +112,49 @@ static inline void top_ctl_trigger(int fd)
     uint32_t val = get_anareg(fd, 0x4016);
     uint32_t toggle = (val ^ 0x300) & 0x300;
     set_anareg(fd, 0x4016, toggle, 0x300);
+}
+
+static void pmic_enable_audio_clocks_locked(int fd)
+{
+    /* Clear both TOP_CKPDN_CON0/CON1 directly and via their CLR regs so MT6323
+     * audio & 13MHz clocks are guaranteed ON even after y1_audio_close() or
+     * kernel mem suspend. Mask 0xffff on _CLR regs prevents clearing unrelated
+     * bits if a _CLR register reads back as CON. */
+    set_anareg(fd, 0x0102, 0x0000, 0x0001); /* PMIC TOP_CKPDN_CON0 bit 0 = 0 (audio clock ON) */
+    set_anareg(fd, 0x0106, 0x0001, 0xffff); /* PMIC TOP_CKPDN_CON0_CLR bit 0 */
+    set_anareg(fd, 0x0108, 0x0000, 0x0100); /* PMIC TOP_CKPDN_CON1 bit 8 = 0 (13M audio clock ON) */
+    set_anareg(fd, 0x010c, 0x0100, 0xffff); /* PMIC TOP_CKPDN_CON1_CLR bit 8 */
+}
+
+static void read_kernel_audio_state(struct kernel_audio_state *st)
+{
+    memset(st, 0, sizeof(*st));
+    FILE *fp = fopen("/proc/audio", "r");
+    if (!fp)
+        fp = fopen("/proc/Audio", "r");
+    if (!fp)
+        return;
+
+    char line[128];
+    while (fgets(line, sizeof(line), fp)) {
+        unsigned int val = 0;
+        if (sscanf(line, "Aud_AFE_Clk_cntr = 0x%x", &val) == 1) {
+            /* AudDrv_Read_Procmem calls AudDrv_Clk_On() before printing, so a
+             * resting counter of 0 prints as 0x1 while an open session prints >= 0x2. */
+            st->valid = true;
+            st->afe_clk_off = (val <= 1U);
+        } else if (sscanf(line, "Aud_ANA_Clk_cntr = 0x%x", &val) == 1) {
+            st->valid = true;
+            st->ana_clk_off = (val == 0U);
+        } else if (sscanf(line, "AFE_ADDA_DL_SRC2_CON0 = 0x%x", &val) == 1) {
+            st->valid = true;
+            st->dl_src2_off = ((val & 1U) == 0U);
+        } else if (sscanf(line, "AFE_IRQ_MCU_CON = 0x%x", &val) == 1) {
+            st->valid = true;
+            st->irq1_off = ((val & 1U) == 0U);
+        }
+    }
+    fclose(fp);
 }
 
 static void audio_clocks(int on)
@@ -333,9 +397,13 @@ static int audio_open_locked(unsigned long sample_rate)
     if (eac_fd >= 0)
         return 0;
 
+    bool want_dma = dma_is_running;
+    dma_is_running = false; /* Keep DL1 DMA off until analog + digital paths are synced */
+
     ensure_eac_node();
     eac_fd = open("/dev/eac", O_RDWR | O_CLOEXEC);
     if (eac_fd < 0) {
+        dma_is_running = want_dma;
         y1_logf("[liby1-audio] ERROR: open(/dev/eac) failed: %s (errno=%d)\n", strerror(errno), errno);
         return -1;
     }
@@ -359,30 +427,25 @@ static int audio_open_locked(unsigned long sample_rate)
     /* 2. Set up AFE Digital Interconnections & mute unused endpoints */
     set_afereg(eac_fd, 0x24, 1 << 21, 1 << 21); /* DL1 Left -> I2S Out Left (CONN1 bit 21) */
     set_afereg(eac_fd, 0x28, 1 << 6,  1 << 6);  /* DL1 Right -> I2S Out Right (CONN2 bit 6) */
-    set_afereg(eac_fd, 0x10c, 0xf74f0000, ~0U); /* AFE_PMIC_NEWIF_CFG1 */
-    set_afereg(eac_fd, 0x124, 1, 1);            /* AFE_PMIC_NEWIF_CFG2: Enable I2S DAC */
+    set_afereg(eac_fd, 0x10c, 0xf74f0000, ~0U); /* AFE_ADDA_DL_SRC2_CON1 (0 dB gain) */
+    set_afereg(eac_fd, 0x124, 1, 1);            /* AFE_ADDA_UL_DL_CON0: Enable ADDA AFE */
     set_afereg(eac_fd, 0x4c4, 0, 0x10);         /* Clear bit 4 of 0x4c4 */
     ioctl(eac_fd, SET_SPEAKER_OFF, 0);
     ioctl(eac_fd, SET_EARPIECE_OFF, 0);
     programmed_sampr = 0;
 
-    /* 3. Power up MT6323 PMIC Audio Clocks & AFE Master Switch BEFORE sample rate & DAC power-up.
-     *    Clear both CON0/CON1 directly and via their CLR regs so clocks are guaranteed ON
-     *    even after a prior y1_audio_close() or kernel mem suspend. */
-    set_anareg(eac_fd, 0x0102, 0x0000, 0x0001); /* PMIC TOP_CKPDN_CON0 bit 0 = 0 (audio clock ON) */
-    set_anareg(eac_fd, 0x0106, 0x0001, 0x0001); /* PMIC TOP_CKPDN_CON0_CLR bit 0 */
-    set_anareg(eac_fd, 0x0108, 0x0000, 0x0100); /* PMIC TOP_CKPDN_CON1 bit 8 = 0 (13M audio clock ON) */
-    set_anareg(eac_fd, 0x010c, 0x0100, 0x0100); /* PMIC TOP_CKPDN_CON1_CLR bit 8 */
-    set_afereg(eac_fd, 0x10, 1, 1);             /* Enable AFE_ON (bit 0) */
+    /* 3. Power up MT6323 PMIC Audio Clocks & AFE Master Switch (keep DL1 DMA OFF) */
+    pmic_enable_audio_clocks_locked(eac_fd);
+    set_afereg(eac_fd, 0x10, 1, (1 << 0) | (1 << 1)); /* AFE_ON = 1, DL1_ON = 0 */
 
-    /* 4. Program hardware sample rate & wake PMIC digital clock domain (0x4014, top_ctl_trigger, 0x4000) */
-    audio_set_sample_rate_locked(current_sampr);
-
-    /* Keep PMIC digital downlink muted while analog DAC & HP amp power up */
+    /* Keep PMIC digital downlink muted and gated off while analog DAC & HP amp power up */
     set_anareg(eac_fd, 0x4006, 0xffff, 0xffff);
     set_anareg(eac_fd, 0x4008, 0xffff, 0xffff);
+    set_anareg(eac_fd, 0x4014, 0, 1);
+    set_anareg(eac_fd, 0x4000, 0, 1);
+    top_ctl_trigger(eac_fd);
 
-    /* 5. Power up Downlink DAC & analog L/R paths with clean unity preamp gain (2 instead of 5) */
+    /* 4. Power up Downlink DAC & analog L/R paths with clean unity preamp gain (2 instead of 5) */
     set_anareg(eac_fd, 0x700, 0x7800, 0x7f80);
     set_anareg(eac_fd, 0x704, 0x00f0, 0x00ff);
     set_anareg(eac_fd, 0x702, 0x0200, 0x0700); /* Clean unity preamp buffer gain Right (2 << 8) */
@@ -391,7 +454,7 @@ static int audio_open_locked(unsigned long sample_rate)
     set_anareg(eac_fd, 0x700, 0x0180, 0x0180);
     set_anareg(eac_fd, 0x704, 0x0003, 0x0003);
 
-    /* 6. Configure MT6323 PMIC Headphone Amplifier with pop suppression and target PGA gain */
+    /* 5. Configure MT6323 PMIC Headphone Amplifier with pop suppression and target PGA gain */
     uint32_t init_con5_gain = ((uint32_t)(saved_hp_idx_l & 0x7) << 12) |
                               ((uint32_t)(saved_hp_idx_r & 0x7) << 8);
     current_hp_idx_l = saved_hp_idx_l;
@@ -403,33 +466,36 @@ static int audio_open_locked(unsigned long sample_rate)
     usleep(12000); /* 12ms depop settling time */
     set_anareg(eac_fd, 0x70c, 0xf5ba, 0xffff);
 
-    /* 7. Prefill DMA ring buffer with brief silence before enabling output */
-    {
-        static const uint8_t zero_buf[1024] = { 0 };
-        (void)write(eac_fd, zero_buf, sizeof(zero_buf));
-    }
-
-    /* 8. Finalize PMIC CDC Clock Synchronization, Master Enable, and Headphone Amp Unmute */
+    /* 6. Unmute headphone amp path and ensure kernel/PMIC clocks are ON before
+     *    programming and synchronizing the AFE <-> PMIC NewIF digital link. */
     ioctl(eac_fd, SET_HEADPHONE_ON, 3);
-    /* Re-assert PMIC audio & 13MHz clocks after SET_HEADPHONE_ON in case kernel
-     * audio power-state left TOP_CKPDN_CON0 bit 0 gated after sleep/close. */
-    set_anareg(eac_fd, 0x0102, 0x0000, 0x0001);
-    set_anareg(eac_fd, 0x0106, 0x0001, 0x0001);
-    set_anareg(eac_fd, 0x0108, 0x0000, 0x0100);
-    set_anareg(eac_fd, 0x010c, 0x0100, 0x0100);
-    set_anareg(eac_fd, 0x4014, 1, 1);
-    top_ctl_trigger(eac_fd);
-    set_anareg(eac_fd, 0x4000, 1, 1);
-    usleep(2000);
-
-    /* Unmute PMIC digital downlink gain (0 dB unity) after analog & clocks settle */
-    set_anareg(eac_fd, 0x4006, 0, 0xffff);
-    set_anareg(eac_fd, 0x4008, 0, 0xffff);
-
-    if (dma_is_running) {
-        set_afereg(eac_fd, 0x10, (1 << 0) | (1 << 1), (1 << 0) | (1 << 1));
+    {
+        struct kernel_audio_state kst;
+        read_kernel_audio_state(&kst);
+        if (kst.valid) {
+            if (kst.afe_clk_off) {
+                y1_log("[liby1-audio] Aud_AFE_Clk_cntr off after open; re-enabling AFE clock\n");
+                ioctl(eac_fd, AUD_DRV_AFE_CLK, 1);
+            }
+            if (kst.ana_clk_off) {
+                y1_log("[liby1-audio] Aud_ANA_Clk_cntr off after open; re-enabling AIF/ANA clock\n");
+                ioctl(eac_fd, AUD_DRV_AIF_CLK, 1);
+            }
+        }
     }
+    pmic_enable_audio_clocks_locked(eac_fd);
 
+    /* 7. Program hardware sample rate, reset & prefill DL1 ring buffer, latch
+     *    PMIC digital clock domain (0x4014 -> top_ctl_trigger -> 0x4000),
+     *    start DL1 DMA if requested, and unmute PMIC digital downlink (0 dB).
+     *    Running this AFTER analog DAC, HP amp, and SET_HEADPHONE_ON ensures
+     *    the MT6572 AFE <-> MT6323 NewIF link locks cleanly after sleep. */
+    dma_is_running = want_dma;
+    programmed_sampr = 0;
+    audio_set_sample_rate_locked(current_sampr);
+
+    audio_needs_resync = false;
+    audio_needs_full_reinit = false;
     y1_log("[liby1-audio] MT6323 PMIC Digital Audio Codec & Headphone Amp fully configured.\n");
     return 0;
 }
@@ -446,6 +512,8 @@ void y1_audio_close(void)
 {
     pthread_mutex_lock(&audio_mtx);
     if (eac_fd < 0) {
+        audio_needs_resync = false;
+        audio_needs_full_reinit = false;
         pthread_mutex_unlock(&audio_mtx);
         return;
     }
@@ -489,20 +557,21 @@ void y1_audio_close(void)
     current_hp_idx_l = -1;
     current_hp_idx_r = -1;
     dma_is_running = false;
+    audio_needs_resync = false;
+    audio_needs_full_reinit = false;
     pthread_mutex_unlock(&audio_mtx);
 }
 
-void y1_audio_reinit_if_open(void)
+static void audio_reinit_locked(void)
 {
-    pthread_mutex_lock(&audio_mtx);
-    if (eac_fd < 0) {
-        pthread_mutex_unlock(&audio_mtx);
+    if (eac_fd < 0)
         return;
-    }
     unsigned long saved_sr = current_sampr ? current_sampr : 44100;
     bool saved_dma = dma_is_running;
 
     /* Tear down stale /dev/eac state left over from kernel mem suspend */
+    set_anareg(eac_fd, 0x4006, 0xffff, 0xffff);
+    set_anareg(eac_fd, 0x4008, 0xffff, 0xffff);
     set_afereg(eac_fd, 0x10, 0, (1 << 0) | (1 << 1));
     ioctl(eac_fd, SET_HEADPHONE_OFF, 0);
     ioctl(eac_fd, FREE_MEMIF_FP, 0);
@@ -518,6 +587,26 @@ void y1_audio_reinit_if_open(void)
 
     y1_log("[liby1-audio] Re-initializing wired audio codec after sleep resume\n");
     audio_open_locked(saved_sr);
+}
+
+void y1_audio_mark_suspended(bool full_mem_suspend)
+{
+    pthread_mutex_lock(&audio_mtx);
+    if (eac_fd >= 0) {
+        if (full_mem_suspend) {
+            audio_needs_full_reinit = true;
+            audio_needs_resync = true;
+        } else if (!dma_is_running) {
+            audio_needs_resync = true;
+        }
+    }
+    pthread_mutex_unlock(&audio_mtx);
+}
+
+void y1_audio_reinit_if_open(void)
+{
+    pthread_mutex_lock(&audio_mtx);
+    audio_reinit_locked();
     pthread_mutex_unlock(&audio_mtx);
 }
 
@@ -526,7 +615,7 @@ static bool audio_set_sample_rate_locked(unsigned long sampr)
     current_sampr = sampr;
     if (eac_fd < 0)
         return true;
-    if (sampr == programmed_sampr)
+    if (sampr == programmed_sampr && !audio_needs_resync)
         return true;
 
     uint32_t dac_con1;
@@ -535,6 +624,10 @@ static bool audio_set_sample_rate_locked(unsigned long sampr)
     calc_rate_params(sampr, &dac_con1, &rate_code, &pmic_newif_rate);
 
     y1_logf("[liby1-audio] program_hw_sampr: %lu Hz\n", sampr);
+
+    /* Ensure PMIC audio clocks and AFE master are active before re-syncing */
+    pmic_enable_audio_clocks_locked(eac_fd);
+    set_afereg(eac_fd, 0x10, 1, 1);
 
     /* 1. Soft-mute PMIC digital downlink and pause AFE DL1 DMA, SRC2, and I2S Out */
     set_anareg(eac_fd, 0x4006, 0xffff, 0xffff);
@@ -562,9 +655,12 @@ static bool audio_set_sample_rate_locked(unsigned long sampr)
         (void)write(eac_fd, zero_buf, sizeof(zero_buf));
     }
 
-    /* 4. Configure AFE digital interconnections: DL1 -> I2S Out */
+    /* 4. Configure AFE digital interconnections: DL1 -> I2S Out & ADDA DL SRC2 */
     set_afereg(eac_fd, 0x24, 1 << 21, 1 << 21);
     set_afereg(eac_fd, 0x28, 1 << 6,  1 << 6);
+    set_afereg(eac_fd, 0x10c, 0xf74f0000, ~0U);
+    set_afereg(eac_fd, 0x124, 1, 1);
+    set_afereg(eac_fd, 0x4c4, 0, 0x10);
 
     bool ok = true;
     if (set_afereg(eac_fd, 0x14, rate_code, 0x0f) < 0) ok = false;
@@ -591,8 +687,10 @@ static bool audio_set_sample_rate_locked(unsigned long sampr)
     set_anareg(eac_fd, 0x4006, 0, 0xffff);
     set_anareg(eac_fd, 0x4008, 0, 0xffff);
 
-    if (ok)
+    if (ok) {
         programmed_sampr = sampr;
+        audio_needs_resync = false;
+    }
     return ok;
 }
 
@@ -658,34 +756,45 @@ void y1_audio_set_hp_analog_gain(int idx_l, int idx_r)
     pthread_mutex_unlock(&audio_mtx);
 }
 
-static bool kernel_ana_clk_is_off(void)
-{
-    FILE *fp = fopen("/proc/audio", "r");
-    if (!fp)
-        return false;
-    char line[128];
-    bool off = false;
-    for (int i = 0; i < 8 && fgets(line, sizeof(line), fp); i++) {
-        unsigned int val = 1;
-        if (sscanf(line, "Aud_ANA_Clk_cntr = 0x%x", &val) == 1) {
-            off = (val == 0);
-            break;
-        }
-    }
-    fclose(fp);
-    return off;
-}
-
 void y1_audio_set_dma_running(bool running)
 {
     pthread_mutex_lock(&audio_mtx);
     bool changed = (dma_is_running != running);
     dma_is_running = running;
-    if (eac_fd >= 0 && running && changed && kernel_ana_clk_is_off()) {
-        /* MT6572 AudDrv_Suspend drops Aud_ANA_Clk_cntr to 0 across mem suspend;
-         * if it is still 0 when DMA starts, re-enable ANA/AIF clock & codec. */
-        y1_log("[liby1-audio] Aud_ANA_Clk_cntr == 0 on DMA start; restoring AIF/ANA clock\n");
-        ioctl(eac_fd, AUD_DRV_AIF_CLK, 1);
+    if (eac_fd >= 0 && running) {
+        struct kernel_audio_state kst;
+        read_kernel_audio_state(&kst);
+        bool clk_off = kst.valid && (kst.afe_clk_off || kst.ana_clk_off);
+        bool afe_off = kst.valid && (kst.dl_src2_off || kst.irq1_off);
+
+        uint32_t reg_val = 0;
+        bool pmic_off = false;
+        if (try_get_anareg(eac_fd, 0x0102, &reg_val) && ((reg_val & 0x0001U) != 0U))
+            pmic_off = true;
+        if (try_get_anareg(eac_fd, 0x0108, &reg_val) && ((reg_val & 0x0100U) != 0U))
+            pmic_off = true;
+        if (try_get_anareg(eac_fd, 0x4000, &reg_val) && ((reg_val & 0x0001U) == 0U))
+            pmic_off = true;
+        if (try_get_anareg(eac_fd, 0x4014, &reg_val) && ((reg_val & 0x0001U) == 0U))
+            pmic_off = true;
+
+        if (audio_needs_full_reinit || clk_off) {
+            y1_logf("[liby1-audio] Restoring codec on DMA start (reinit=%d afe_clk_off=%d ana_clk_off=%d)\n",
+                    audio_needs_full_reinit ? 1 : 0,
+                    kst.afe_clk_off ? 1 : 0, kst.ana_clk_off ? 1 : 0);
+            audio_reinit_locked();
+            pthread_mutex_unlock(&audio_mtx);
+            return;
+        }
+        if (audio_needs_resync || afe_off || pmic_off) {
+            y1_logf("[liby1-audio] Resyncing digital pipeline on DMA start (resync=%d afe_off=%d pmic_off=%d)\n",
+                    audio_needs_resync ? 1 : 0,
+                    afe_off ? 1 : 0, pmic_off ? 1 : 0);
+            programmed_sampr = 0;
+            audio_set_sample_rate_locked(current_sampr ? current_sampr : 44100);
+            pthread_mutex_unlock(&audio_mtx);
+            return;
+        }
     }
     if (eac_fd >= 0 && changed) {
         if (running)
@@ -702,6 +811,16 @@ ssize_t y1_audio_write_pcm(const void *pcm_stereo_s16, size_t bytes)
         return -1;
 
     pthread_mutex_lock(&audio_mtx);
+    if (eac_fd >= 0 && (audio_needs_full_reinit || audio_needs_resync)) {
+        if (audio_needs_full_reinit) {
+            y1_log("[liby1-audio] Re-initializing codec before PCM write after mem suspend\n");
+            audio_reinit_locked();
+        } else {
+            y1_log("[liby1-audio] Resyncing digital pipeline before PCM write after sleep\n");
+            programmed_sampr = 0;
+            audio_set_sample_rate_locked(current_sampr ? current_sampr : 44100);
+        }
+    }
     int fd = eac_fd;
     pthread_mutex_unlock(&audio_mtx);
     if (fd < 0)

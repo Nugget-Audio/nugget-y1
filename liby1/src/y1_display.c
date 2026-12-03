@@ -655,6 +655,7 @@ void y1_display_enter_early_suspend(void)
         pthread_mutex_lock(&bl_mutex);
         last_bl_hw_val = -1;
         pthread_mutex_unlock(&bl_mutex);
+        y1_audio_mark_suspended(false);
         y1_log("[liby1-bl] entered kernel early_suspend ('mem' -> /sys/power/state)\n");
     }
     pthread_mutex_unlock(&disp_pwr_mtx);
@@ -733,6 +734,7 @@ void y1_power_set_idle_sleep(bool allow_suspend)
             pthread_mutex_unlock(&disp_pwr_mtx);
             return;
         }
+        y1_audio_mark_suspended(true);
         y1_sysfs_write("/sys/power/wake_unlock", "rockbox_active\n");
         y1_sysfs_write("/sys/power/wake_unlock", "y1play\n");
         mem_suspend_entered = true;

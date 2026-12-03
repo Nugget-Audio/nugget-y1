@@ -266,6 +266,7 @@ enum y1_audio_rec_source {
 int  y1_audio_open(unsigned long sample_rate);
 void y1_audio_close(void);
 void y1_audio_reinit_if_open(void);
+void y1_audio_mark_suspended(bool full_mem_suspend);
 bool y1_audio_is_open(void);
 int  y1_audio_get_fd(void);
 
