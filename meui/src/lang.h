@@ -17,6 +17,7 @@ static const struct home_entry k_home_items[] = {
     { "Artists",            "가수별",            "user" },
     { "Albums",             "앨범별",            "disc-3" },
     { "Playlists",          "재생목록",          "list-music" },
+    { "Ratings",            "별점",              "heart" },
     { "Photos",             "사진",              "images" },
     { "Videos",             "비디오",            "film" },
     { "Search",             "검색",              "search" },

@@ -13,8 +13,10 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/ioctl.h>
+#include <sys/mount.h>
 #include <time.h>
 #include <linux/rtc.h>
+#include <linux/fs.h>
 
 #include "liby1.h"
 
@@ -457,6 +459,17 @@ bool y1_usb_attach_mass_storage(void)
         write_usb_line("/sys/class/android_usb/android0/f_mass_storage/bicr", "0");
     }
 
+    /* Flush all pending filesystem writes (e.g. Play Counts, OTGPlaylistInfo,
+     * iTunesDB playlist edits) to the SD card before exposing LUN0 to host. */
+    sync();
+    {
+        int bfd = open(target, O_RDONLY | O_CLOEXEC);
+        if (bfd >= 0) {
+            (void)ioctl(bfd, BLKFLSBUF, 0);
+            close(bfd);
+        }
+    }
+
     write_usb_line("/sys/class/android_usb/android0/f_mass_storage/lun0/file", target);
     write_usb_line("/sys/class/android_usb/android0/f_mass_storage/lun/file", target);
     write_usb_line("/sys/class/android_usb/android0/f_mass_storage/lun0/nofua", "1");
@@ -559,6 +572,64 @@ bool y1_usb_sync_clock_from_sdcard(void)
     return false;
 }
 
+static void flush_blockdev_bufs(const char *dev)
+{
+    if (!dev || !dev[0])
+        return;
+    int fd = open(dev, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        (void)ioctl(fd, BLKFLSBUF, 0);
+        close(fd);
+    }
+}
+
+/* After USB Mass Storage detaches or host ejects, the host may have modified
+ * FAT directory entries and clusters (e.g. iTunesDB, Play Counts) directly on
+ * the block device. drop_caches=3 alone does NOT invalidate a mounted VFAT
+ * superblock or negative dentries, so lazy-unmount /mnt/sdcard (keeping any
+ * running executable mmap intact) and mount a fresh VFAT superblock. */
+static void refresh_sdcard_mount_after_usb(void)
+{
+    char dev[128] = "";
+    char fstype[32] = "vfat";
+    FILE *fp = fopen("/proc/mounts", "r");
+    if (fp) {
+        char line[512];
+        while (fgets(line, sizeof(line), fp)) {
+            char m_dev[128], m_dir[128], m_fs[32];
+            if (sscanf(line, "%127s %127s %31s", m_dev, m_dir, m_fs) == 3 &&
+                strcmp(m_dir, "/mnt/sdcard") == 0) {
+                snprintf(dev, sizeof(dev), "%s", m_dev);
+                snprintf(fstype, sizeof(fstype), "%s", m_fs);
+            }
+        }
+        fclose(fp);
+    }
+
+    sync();
+    flush_blockdev_bufs(dev);
+    flush_blockdev_bufs("/dev/block/mmcblk1");
+    flush_blockdev_bufs("/dev/block/mmcblk1p1");
+    write_usb_line("/proc/sys/vm/drop_caches", "3");
+
+    if (dev[0]) {
+        if (umount2("/mnt/sdcard", MNT_DETACH) == 0) {
+            flush_blockdev_bufs(dev);
+            write_usb_line("/proc/sys/vm/drop_caches", "3");
+            unsigned long mflags = MS_NOATIME | MS_NODIRATIME;
+            if (strcmp(fstype, "vfat") == 0) {
+                if (mount(dev, "/mnt/sdcard", fstype, mflags, "utf8,errors=continue") != 0 &&
+                    mount(dev, "/mnt/sdcard", fstype, mflags, "utf8") != 0) {
+                    (void)mount(dev, "/mnt/sdcard", fstype, 0, NULL);
+                }
+            } else {
+                if (mount(dev, "/mnt/sdcard", fstype, mflags, NULL) != 0)
+                    (void)mount(dev, "/mnt/sdcard", fstype, 0, NULL);
+            }
+        }
+    }
+}
+
 void y1_usb_detach_mass_storage(void)
 {
     if (y1_usb_is_serial_active())
@@ -569,7 +640,7 @@ void y1_usb_detach_mass_storage(void)
     write_usb_line("/sys/class/android_usb/android0/f_mass_storage/lun1/file", "");
     write_usb_line("/sys/class/android_usb/android0/f_mass_storage/bicr", "0");
     write_usb_line("/sys/class/android_usb/android0/enable", "0");
-    write_usb_line("/proc/sys/vm/drop_caches", "3");
+    refresh_sdcard_mount_after_usb();
     y1_usb_tune_performance(false);
     storage_attached = false;
     y1_usb_sync_clock_from_sdcard();
@@ -594,6 +665,7 @@ bool y1_usb_check_host_ejected(void)
                                 file, sizeof(file));
 
     if (read_ok && file[0] == '\0') {
+        refresh_sdcard_mount_after_usb();
         y1_usb_tune_performance(false);
         storage_attached = false;
         y1_usb_sync_clock_from_sdcard();
@@ -621,6 +693,17 @@ bool y1_usb_reattach_if_ejected(void)
     const char *target = find_sd_device();
     if (!target)
         return false;
+
+    /* Flush all pending filesystem writes (e.g. Play Counts, OTGPlaylistInfo,
+     * iTunesDB playlist edits) to the SD card before exposing LUN0 to host. */
+    sync();
+    {
+        int bfd = open(target, O_RDONLY | O_CLOEXEC);
+        if (bfd >= 0) {
+            (void)ioctl(bfd, BLKFLSBUF, 0);
+            close(bfd);
+        }
+    }
 
     write_usb_line("/sys/class/android_usb/android0/f_mass_storage/lun0/file", target);
     write_usb_line("/sys/class/android_usb/android0/f_mass_storage/lun/file", target);

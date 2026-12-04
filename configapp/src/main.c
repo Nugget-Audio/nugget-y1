@@ -3122,7 +3122,7 @@ static void handle_button(uint32_t btn)
                  (smooth ? fast_by_velocity : g_scroll_fast_streak >= abc_thresh))) {
                 bool was_active = g_abc_active;
                 g_abc_active = true;
-                g_abc_until_ms = tnow + 1100;
+                g_abc_until_ms = tnow + 500;
                 if (!was_active) {
                     /* On activation: show current letter and ignore leftover activation spin inputs */
                     cfg_abc_bucket(cfg_row_label(pg, g_item_sel), g_abc_label, sizeof(g_abc_label));
@@ -3797,6 +3797,10 @@ int main(int argc, char **argv)
         int wait_ms = (dirty || anim_pending)
             ? ((last_render_dur_ms < 15) ? (16 - (int)last_render_dur_ms) : 1)
             : (y1_usb_is_storage_attached() ? 500 : 2000);
+        if (g_abc_active && g_abc_until_ms > tnow) {
+            int rem = (int)(g_abc_until_ms - tnow);
+            if (rem < wait_ms) wait_ms = rem;
+        }
 
         struct y1_input_event ev;
         if (y1_input_poll(&ev, wait_ms) > 0) {
@@ -3809,6 +3813,10 @@ int main(int argc, char **argv)
         }
 
         tnow = cfg_now_ms();
+        if (g_abc_active && tnow >= g_abc_until_ms) {
+            g_abc_active = false;
+            dirty = true;
+        }
         bool animating = false;
         if (cfg_item_pill_update_all(tnow)) animating = true;
         if (cfg_sw_update_all(tnow)) animating = true;

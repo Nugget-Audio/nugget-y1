@@ -574,7 +574,89 @@ void ipod_db_free(struct ipod_db *db)
     memset(db, 0, sizeof(*db));
 }
 
-static bool load_itunesdb_stream(struct ipod_db *db, FILE *f)
+static void overlay_itunes_sidecars(struct ipod_db *db, const char *db_path,
+                                    const int *pos_to_track, uint32_t num_pos)
+{
+    if (!db || !db_path || !pos_to_track || num_pos == 0)
+        return;
+
+    const char *slash = strrchr(db_path, '/');
+    if (!slash)
+        return;
+    size_t dir_len = (size_t)(slash - db_path);
+    char pc_path[384], otg_path[384];
+    if (dir_len + 32 >= sizeof(pc_path))
+        return;
+    memcpy(pc_path, db_path, dir_len);
+    strcpy(pc_path + dir_len, "/Play Counts");
+    memcpy(otg_path, db_path, dir_len);
+    strcpy(otg_path + dir_len, "/OTGPlaylistInfo");
+
+    FILE *f = fopen(pc_path, "rb");
+    if (f) {
+        uint8_t hdr[16];
+        if (fread(hdr, 1, 16, f) == 16 && memcmp(hdr, "mhdp", 4) == 0) {
+            uint32_t hdr_len = rd32(hdr + 4);
+            uint32_t ent_len = rd32(hdr + 8);
+            uint32_t ent_cnt = rd32(hdr + 12);
+            if (hdr_len >= 16 && ent_len >= 12 && ent_len <= 256 &&
+                fseeko(f, (off_t)hdr_len, SEEK_SET) == 0) {
+                uint8_t ent[256];
+                uint32_t n = ent_cnt < num_pos ? ent_cnt : num_pos;
+                for (uint32_t i = 0; i < n; i++) {
+                    if (fread(ent, 1, ent_len, f) != ent_len)
+                        break;
+                    int ti = pos_to_track[i];
+                    if (ti < 0 || ti >= db->track_count)
+                        continue;
+                    struct ipod_track *tr = &db->tracks[ti];
+                    tr->play_count += rd32(ent + 0);
+                    uint32_t lp = rd32(ent + 4);
+                    if (lp > 0) tr->last_played_mac = lp;
+                    uint32_t bm = rd32(ent + 8);
+                    if (bm > 0) tr->bookmark_ms = bm;
+                    if (ent_len >= 16) {
+                        uint32_t rt = rd32(ent + 12);
+                        if (rt <= 100) tr->rating = (uint8_t)rt;
+                    }
+                    if (ent_len >= 28) {
+                        tr->skip_count += rd32(ent + 20);
+                        uint32_t ls = rd32(ent + 24);
+                        if (ls > 0) tr->last_skipped_mac = ls;
+                    }
+                }
+            }
+        }
+        fclose(f);
+    }
+
+    f = fopen(otg_path, "rb");
+    if (f) {
+        uint8_t hdr[16];
+        if (fread(hdr, 1, 16, f) == 16 && memcmp(hdr, "mhpo", 4) == 0) {
+            uint32_t hdr_len = rd32(hdr + 4);
+            uint32_t ent_len = rd32(hdr + 8);
+            uint32_t ent_cnt = rd32(hdr + 12);
+            if (hdr_len >= 16 && ent_len >= 4 && ent_len <= 64 &&
+                fseeko(f, (off_t)hdr_len, SEEK_SET) == 0) {
+                uint8_t ent[64];
+                for (uint32_t i = 0; i < ent_cnt; i++) {
+                    if (fread(ent, 1, ent_len, f) != ent_len)
+                        break;
+                    uint32_t idx = rd32(ent);
+                    if (idx < num_pos) {
+                        int ti = pos_to_track[idx];
+                        if (ti >= 0 && ti < db->track_count)
+                            db->tracks[ti].is_favorite = true;
+                    }
+                }
+            }
+        }
+        fclose(f);
+    }
+}
+
+static bool load_itunesdb_stream(struct ipod_db *db, FILE *f, const char *db_path)
 {
     if (fseeko(f, 0, SEEK_END) != 0) return false;
     off_t fsz_off = ftello(f);
@@ -613,17 +695,30 @@ static bool load_itunesdb_stream(struct ipod_db *db, FILE *f)
                 uint32_t mhlt_hdr   = rd32(mhlt + 4);
                 uint32_t num_tracks = rd32(mhlt + 8);
                 uint64_t tp = child + mhlt_hdr;
-                if (num_tracks > 0 && num_tracks <= DB_MAX_TRACKS)
+                int *pos_to_track = NULL;
+                if (num_tracks > 0 && num_tracks <= DB_MAX_TRACKS) {
                     ensure_track_cap(db, (int)num_tracks);
+                    pos_to_track = malloc(sizeof(int) * (size_t)num_tracks);
+                    if (pos_to_track) {
+                        for (uint32_t i = 0; i < num_tracks; i++)
+                            pos_to_track[i] = -1;
+                    }
+                }
 
                 for (uint32_t t = 0; t < num_tracks && tp + 48 <= mhsd_end; t++) {
-                    uint8_t mhit_head[48];
+                    uint8_t mhit_head[164];
+                    memset(mhit_head, 0, sizeof(mhit_head));
                     if (fseeko(f, (off_t)tp, SEEK_SET) != 0) break;
                     if (fread(mhit_head, 1, 48, f) != 48 || memcmp(mhit_head, "mhit", 4) != 0) break;
                     uint32_t mhit_hdr = rd32(mhit_head + 4);
                     uint32_t mhit_len = rd32(mhit_head + 8);
                     uint32_t num_mhod = rd32(mhit_head + 12);
                     if (mhit_len < mhit_hdr || tp + mhit_len > mhsd_end) break;
+
+                    uint32_t extra_hdr = (mhit_hdr > sizeof(mhit_head) ? (uint32_t)sizeof(mhit_head) : mhit_hdr);
+                    if (extra_hdr > 48) {
+                        (void)fread(mhit_head + 48, 1, extra_hdr - 48, f);
+                    }
 
                     uint32_t media_type = 0;
                     if (mhit_hdr >= 212) {
@@ -686,21 +781,34 @@ static bool load_itunesdb_stream(struct ipod_db *db, FILE *f)
                             const char *rb_p = (strncmp(fs_p, "/mnt/sdcard", 11) == 0) ? (fs_p + 11) : fs_p;
 
                             struct ipod_track *tr = &db->tracks[db->track_count];
-                            uint32_t y = rd32(mhit_head + 36);
+                            memset(tr, 0, sizeof(*tr));
+                            uint32_t y = (mhit_hdr >= 56) ? rd32(mhit_head + 52) : 0;
                             tr->track_id    = rd32(mhit_head + 16);
+                            tr->rating      = (mhit_head[31] <= 100) ? mhit_head[31] : 0;
                             tr->year        = (y >= 1000 && y <= 2999) ? (uint16_t)y : 0;
                             tr->duration_ms = rd32(mhit_head + 40);
                             tr->track_num   = (uint16_t)rd32(mhit_head + 44);
+                            if (mhit_hdr >= 84)  tr->play_count      = rd32(mhit_head + 80);
+                            if (mhit_hdr >= 92)  tr->last_played_mac = rd32(mhit_head + 88);
+                            if (mhit_hdr >= 112) tr->bookmark_ms     = rd32(mhit_head + 108);
+                            if (mhit_hdr >= 156) tr->skip_count      = rd32(mhit_head + 152);
+                            if (mhit_hdr >= 164) tr->last_skipped_mac = rd32(mhit_head + 160);
                             tr->title       = arena_strdup(db, title);
                             tr->artist      = arena_strdup(db, artist);
                             tr->album       = arena_strdup(db, album);
                             tr->genre       = arena_strdup(db, genre);
                             tr->fs_path     = fs_p;
                             tr->rb_path     = rb_p;
+                            if (pos_to_track && t < num_tracks)
+                                pos_to_track[t] = db->track_count;
                             db->track_count++;
                         }
                     }
                     tp += mhit_len;
+                }
+                if (pos_to_track) {
+                    overlay_itunes_sidecars(db, db_path, pos_to_track, num_tracks);
+                    free(pos_to_track);
                 }
                 if (db->track_count > 1)
                     qsort(db->tracks, (size_t)db->track_count, sizeof(struct ipod_track), cmp_track);
@@ -821,7 +929,7 @@ bool ipod_db_load(struct ipod_db *db, bool use_ipod_db, ipod_db_progress_cb cb, 
     for (int i = 0; db_paths[i]; i++) {
         FILE *f = fopen(db_paths[i], "rb");
         if (!f) continue;
-        bool ok = load_itunesdb_stream(db, f);
+        bool ok = load_itunesdb_stream(db, f, db_paths[i]);
         fclose(f);
         if (ok) break;
     }

@@ -545,24 +545,7 @@ bool y1_ipod_ensure_device_files(void)
     read_sysinfo_ids(serial, sizeof(serial), guid, sizeof(guid));
 
     struct stat st;
-    bool need_sysinfo = (stat(IPOD_SYSINFO_PATH, &st) != 0 || st.st_size < 160);
-    if (!need_sysinfo) {
-        FILE *cfp = fopen(IPOD_SYSINFO_PATH, "r");
-        if (cfp) {
-            char check_buf[512];
-            size_t cr = fread(check_buf, 1, sizeof(check_buf) - 1, cfp);
-            check_buf[cr] = '\0';
-            fclose(cfp);
-            if (strstr(check_buf, "visibleBuildID") == NULL ||
-                strstr(check_buf, "boardHwSwInterfaceRev") == NULL) {
-                need_sysinfo = true;
-            }
-        } else {
-            need_sysinfo = true;
-        }
-    }
-
-    if (need_sysinfo) {
+    if (stat(IPOD_SYSINFO_PATH, &st) != 0 || st.st_size < 160) {
         char sysinfo_txt[1024];
         snprintf(sysinfo_txt, sizeof(sysinfo_txt),
             "BoardHwName: iPod M25\r\n"
@@ -588,16 +571,7 @@ bool y1_ipod_ensure_device_files(void)
         }
     }
 
-    bool need_sysext = (stat(IPOD_SYSEXT_PATH, &st) != 0 || st.st_size < 256);
-    if (!need_sysext) {
-        /* Auto-upgrade existing SysInfoExtended from 480p (307200) to 720p (921600) */
-        size_t esz = 0;
-        uint8_t *ebuf = read_entire_file(IPOD_SYSEXT_PATH, &esz);
-        if (!ebuf || strstr((const char *)ebuf, "921600") == NULL)
-            need_sysext = true;
-        free(ebuf);
-    }
-    if (need_sysext) {
+    if (stat(IPOD_SYSEXT_PATH, &st) != 0 || st.st_size < 256) {
         size_t xlen = 0;
         char *xml = render_xml_template(ipod_xml_template, serial, guid, "64", &xlen);
         if (xml) {
@@ -756,6 +730,8 @@ struct itdb_track {
     uint32_t bitrate;
     uint32_t playcount;
     uint32_t lastplayed_mac;
+    uint32_t skipcount;
+    uint32_t lastskipped_mac;
     uint32_t added_mac;
     uint32_t released_mac;
     uint32_t bookmark_ms;
@@ -1012,6 +988,10 @@ static bool parse_itunesdb(const uint8_t *buf, size_t sz,
         }
         if (hlen >= 144)
             tr->released_mac = rd32le(mhit + 0x8c);
+        if (hlen >= 164) {
+            tr->skipcount = rd32le(mhit + 0x98);
+            tr->lastskipped_mac = rd32le(mhit + 0xa0);
+        }
         if (hlen >= 180)
             tr->played_mark = mhit[0xb2];
         if (hlen >= 212)
@@ -1505,6 +1485,13 @@ static void overlay_playcounts_and_otg_locked(void)
                     g_itdb.tracks[i].bookmark_ms = bm;
                 if (stars <= 100)
                     g_itdb.tracks[i].rating_ipod = (uint8_t)stars;
+                if (ent_len >= 0x1c) {
+                    uint32_t sdelta = rd32le(pe + 20);
+                    uint32_t lskip  = rd32le(pe + 24);
+                    g_itdb.tracks[i].skipcount += sdelta;
+                    if (lskip > MAC_EPOCH_OFFSET && lskip != 0xFFFFFFFFU)
+                        g_itdb.tracks[i].lastskipped_mac = lskip;
+                }
             }
         }
     }
@@ -2103,12 +2090,16 @@ static uint8_t *load_or_init_playcounts_locked(size_t *out_sz,
     wr32le(pc_buf + 8, 0x1cU);
     wr32le(pc_buf + 12, total_slots);
 
-    /* Preserve each track's existing iTunesDB play metadata so untouched tracks are never zeroed */
+    /* Preserve each track's existing iTunesDB play metadata so untouched tracks
+     * are never zeroed when iOpenPod / iTunes reconciles Play Counts.
+     * Per iOpenPod sidecars/codec.py: rating=0xFFFFFFFF means unchanged, while
+     * last_played (+4), bookmark (+8), and last_skipped (+24) replace MHIT even if 0. */
     for (int i = 0; i < g_itdb.track_count; i++) {
         uint8_t *pe = pc_buf + 0x60U + (size_t)i * 0x1cU;
         wr32le(pe + 4, g_itdb.tracks[i].lastplayed_mac);
         wr32le(pe + 8, g_itdb.tracks[i].bookmark_ms);
-        wr32le(pe + 12, (uint32_t)g_itdb.tracks[i].rating_ipod);
+        wr32le(pe + 12, 0xffffffffU);
+        wr32le(pe + 24, g_itdb.tracks[i].lastskipped_mac);
     }
 
     *out_sz = min_sz;
