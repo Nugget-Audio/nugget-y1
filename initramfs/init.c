@@ -1205,6 +1205,9 @@ static void optimize_power_and_battery(void)
      *    causing a kernel panic on sleep. CG_MFG is already clock-gated at 0% load. */
     write_sysfs("/proc/gpufreq/gpufreq_fix_frequency", "299000\n");
 
+    /* Power down unused MT6323 VCAM_IO LDO (0x055e, DIGLDO_CON39 — Y1 has no camera) */
+    write_sysfs("/sys/devices/platform/mt-pmic/pmic_access", "055e 0\n");
+
     /* 4. Linux Kernel Scheduler & VM dirty page flush tuning */
     write_sysfs("/proc/sys/kernel/sched_tunable_scaling", "0\n");
     write_sysfs("/proc/sys/kernel/sched_child_runs_first", "1\n");
