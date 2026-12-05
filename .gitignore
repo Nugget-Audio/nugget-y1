@@ -34,3 +34,8 @@ Thumbs.db
 *.swp
 *.bak
 
+
+# Y2 repack staging & separated dist outputs
+y2_repack/
+dist/y1/
+dist/y2/

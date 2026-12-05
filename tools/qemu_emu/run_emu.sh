@@ -78,6 +78,15 @@ case "$APP" in
             TARGET="$ROOT_DIR/../../!rockbox_fromsource/rockbox-master/rockbox-master/build_y1/rockbox"
         fi
         ;;
+    rockbox-y2|y2)
+        Y2_SD="/tmp/y2_emu_sd"
+        mkdir -p "$Y2_SD"
+        if [ -f "$ROOT_DIR/dist/y2/rockbox_sdcard.zip" ] && [ ! -d "$Y2_SD/.rockbox" ]; then
+            unzip -q -o "$ROOT_DIR/dist/y2/rockbox_sdcard.zip" -d "$Y2_SD"
+        fi
+        export Y1_EMU_SDCARD="$Y2_SD"
+        TARGET="$ROOT_DIR/../../!rockbox_fromsource/rockbox-master/rockbox-master/build_y2_reborn/rockbox"
+        ;;
     *)         TARGET="$APP" ;;
 esac
 

@@ -1154,11 +1154,11 @@ if [[ "${BUILD_DIST:-0}" -eq 1 ]]; then
         echo "[+] Created Y2 SD card archive: $SCRIPT_DIR/dist/y2/rockbox_sdcard.zip"
 
         if [[ "${BUILD_DIST_IUCE:-0}" -eq 1 && -d "$Y2_REPACK_DIR" ]]; then
-            rm -f "$SCRIPT_DIR/dist/y2/rom.zip"
-            (cd "$Y2_REPACK_DIR" && zip -q -r "$SCRIPT_DIR/dist/y2/rom.zip" \
+            rm -f "$SCRIPT_DIR/dist/y2/rom_y2.zip"
+            (cd "$Y2_REPACK_DIR" && zip -q -r "$SCRIPT_DIR/dist/y2/rom_y2.zip" \
                 BOOTIMG.img RECOVERY.img Y2ROOT.img Y2DATA.img \
                 MT6582_Android_scatter.txt MT6582_preserve_data_scatter.txt SHA256SUMS)
-            echo "[+] Created Y2 ROM archive:     $SCRIPT_DIR/dist/y2/rom.zip"
+            echo "[+] Created Y2 ROM archive:     $SCRIPT_DIR/dist/y2/rom_y2.zip"
         fi
     fi
 fi
