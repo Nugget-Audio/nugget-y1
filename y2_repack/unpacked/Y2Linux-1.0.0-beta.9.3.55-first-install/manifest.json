@@ -1,0 +1,350 @@
+{
+  "schema": "org.schulzcode.y2linux.release/v1",
+  "release_version": "1.0.0-beta.9.3.55",
+  "rootfs_version": "2026.08-platform-v1.331",
+  "build_id": "Y2LINUX-1.0.0-BETA-9.3.55",
+  "platform_api_version": 1,
+  "feature_contract_version": 2,
+  "battery_profile_schema": 1,
+  "low_battery_policy_schema": 2,
+  "update_sequence": 21300,
+  "layout_version": 1,
+  "kernel_version": "6.18.56-y2linux-1.0.0-beta.9.3.55",
+  "data_schema_version": 1,
+  "reborn_version": "1.0.0-beta.9.3.55",
+  "build_git_commit": "28f42be6e7a7140ef098e0663019280cd623fef4",
+  "reborn_source_commit": "3f735e55f3ff2c54e360867cc9f815e63f522171",
+  "status": "offline-validated candidate; manual physical acceptance pending",
+  "hardware_compatibility": {
+    "vendor": "Innioasis",
+    "board": "Y2 eastaeon82_wet_kk",
+    "soc": "MT6582",
+    "emmc_user_capacity_bytes": 7784103936,
+    "capacity_semantics": "stock Android exported layout bound",
+    "emmc_physical_user_capacity_bytes": 7818182656,
+    "accepted_linux_user_sector_counts": [
+      15203328
+    ],
+    "stock_scatter_sha256": "e5fe03e9f3219cc9b5ead27892f2ddb722acc16adce3306d27feb87893cd977e",
+    "other_revisions": "unsupported until their layout and hardware are verified"
+  },
+  "payloads": [
+    {
+      "component": "kernel/boot",
+      "target_partition": "BOOTIMG",
+      "region": "EMMC_USER",
+      "absolute_start_bytes": 30932992,
+      "scatter_linear_start_bytes": 51904512,
+      "maximum_size_bytes": 16777216,
+      "partition_relative_offset_bytes": 0,
+      "mandatory": true,
+      "preserves_existing_data": false,
+      "install_policy": "replace",
+      "version": "6.18.56-y2linux-1.0.0-beta.9.3.55",
+      "raw": {
+        "file": "BOOTIMG.img",
+        "size_bytes": 7649280,
+        "sha256": "8ccc6ee67a282f07c4855b690f48a113264a7a7ca7ecfa0e7ace89b44db5a6ae"
+      },
+      "required_in_profiles": [
+        "first-install",
+        "preserve-data"
+      ],
+      "requires": {
+        "layout_version": 1,
+        "data_schema_version": 1,
+        "platform_contract": "y2-platform-v1"
+      },
+      "modules": {
+        "ownership": "BOOTIMG",
+        "release": "6.18.56-y2linux-1.0.0-beta.9.3.55",
+        "runtime_mount": "/lib/modules",
+        "ram_source": "/run/y2/modules"
+      },
+      "spft": {
+        "file": "BOOTIMG.img",
+        "format": "raw-android-mtk-bootimg",
+        "size_bytes": 7649280,
+        "sha256": "8ccc6ee67a282f07c4855b690f48a113264a7a7ca7ecfa0e7ace89b44db5a6ae"
+      }
+    },
+    {
+      "component": "rootfs",
+      "target_partition": "ANDROID",
+      "region": "EMMC_USER",
+      "absolute_start_bytes": 85458944,
+      "scatter_linear_start_bytes": 106430464,
+      "maximum_size_bytes": 859832320,
+      "partition_relative_offset_bytes": 0,
+      "mandatory": true,
+      "preserves_existing_data": false,
+      "install_policy": "replace",
+      "version": "2026.08-platform-v1.331",
+      "raw": {
+        "file": "Y2ROOT.img",
+        "size_bytes": 536870912,
+        "sha256": "8f6f1949b2c58c37113a530586896c3f2a86782f578764a470abf662b4652e06"
+      },
+      "required_in_profiles": [
+        "first-install",
+        "preserve-data"
+      ],
+      "requires": {
+        "layout_version": 1,
+        "data_schema_version": 1,
+        "platform_contract": "y2-platform-v1"
+      },
+      "filesystem": {
+        "type": "ext4",
+        "label": "Y2ROOT",
+        "uuid": "79324c69-6e75-4801-8000-000000000101"
+      },
+      "spft": {
+        "format": "raw-ext4",
+        "file": "Y2ROOT.img",
+        "size_bytes": 536870912,
+        "sha256": "8f6f1949b2c58c37113a530586896c3f2a86782f578764a470abf662b4652e06"
+      }
+    },
+    {
+      "component": "data-template",
+      "target_partition": "USRDATA",
+      "region": "EMMC_USER",
+      "absolute_start_bytes": 1077411840,
+      "scatter_linear_start_bytes": 1098383360,
+      "maximum_size_bytes": 838860800,
+      "partition_relative_offset_bytes": 0,
+      "mandatory": false,
+      "preserves_existing_data": false,
+      "install_policy": "initialize-only; NEVER select during preserving reinstall or OTA",
+      "version": 1,
+      "raw": {
+        "file": "Y2DATA.img",
+        "size_bytes": 838860800,
+        "sha256": "92bca1b600262588c36a76a5145ce81a14058a144dfe0faffc82fd733ecf1daf"
+      },
+      "required_in_profiles": [
+        "first-install"
+      ],
+      "requires": {
+        "layout_version": 1,
+        "data_schema_version": 1
+      },
+      "filesystem": {
+        "type": "ext4",
+        "label": "Y2DATA",
+        "uuid": "79324c69-6e75-4801-8000-000000000102"
+      },
+      "spft": {
+        "format": "raw-ext4",
+        "file": "Y2DATA.img",
+        "size_bytes": 838860800,
+        "sha256": "92bca1b600262588c36a76a5145ce81a14058a144dfe0faffc82fd733ecf1daf"
+      }
+    }
+  ],
+  "normal_update_allowlist": [
+    "BOOTIMG",
+    "ANDROID"
+  ],
+  "data_policy": "USRDATA persists; data template only for explicit first initialization/factory reset",
+  "runtime_kernel_write_allowlist": [
+    "ANDROID",
+    "USRDATA"
+  ],
+  "application": {
+    "name": "Reborn",
+    "version": "1.0.0-beta.9.3.55",
+    "binary": "/usr/bin/reborn",
+    "control_binary": "/usr/bin/rebornctl",
+    "media_library": "/usr/lib/reborn/libreborn_media.so",
+    "state_root": "/data/reborn",
+    "partition": null
+  },
+  "minimum_compatible_components": {
+    "layout_version": 1,
+    "data_schema_version": 1,
+    "rootfs_abi": "armv7-eabihf-glibc",
+    "kernel_contract": "y2-platform-v1",
+    "rootfs_contract": "y2-platform-v1"
+  },
+  "preserved_paths": [
+    "/data",
+    "external microSD"
+  ],
+  "restoration_sources": [
+    {
+      "target_partition": "BOOTIMG",
+      "source": "boot.img",
+      "size_bytes": 5656576,
+      "sha256": "5ef1bdf28481ee0bf5f3528c1ddd91cf3f4d2d5f39e4d0ea049a8137a30f6af6",
+      "kind": "owner-proven FM factory source; not personalized Android backup"
+    },
+    {
+      "target_partition": "ANDROID",
+      "source": "system.img",
+      "size_bytes": 518590232,
+      "sha256": "5a7a92f3a95374f31abe8b3ddbd68c5c2ce5677547db3d1cbc21653d24c76989",
+      "kind": "owner-proven FM factory source; not personalized Android backup",
+      "expanded_bytes": 859832320,
+      "dont_care_policy": "stock holes are unspecified; no whole expanded readback hash asserted"
+    },
+    {
+      "target_partition": "USRDATA",
+      "source": "userdata.img",
+      "size_bytes": 15290768,
+      "sha256": "552e325ecf2faffeb9351022147bbfda3b7cebe25df491b2d732e85c5c68f27c",
+      "kind": "owner-proven FM factory source; not personalized Android backup",
+      "expanded_bytes": 837812224,
+      "dont_care_policy": "stock holes are unspecified; no whole expanded readback hash asserted"
+    }
+  ],
+  "debug_access": {
+    "scope": "public package: no SSH key; personalize Y2DATA with tools/production/first_owner.py",
+    "public": true,
+    "authorized_public_key_sha256": null,
+    "private_key_packaged": false,
+    "host_keys": "generated on device and persisted on Y2DATA"
+  },
+  "future_security": {
+    "signature": null,
+    "signing_key_id": null,
+    "update_channel": null,
+    "rollback_index": null
+  },
+  "profiles": {
+    "MT6582_Android_scatter.txt": {
+      "sha256": "64e217527006e1ca23cba191bc0a4979c5d789b32050be44e86b1f7477710819",
+      "selected_partitions": [
+        "BOOTIMG",
+        "RECOVERY",
+        "ANDROID",
+        "USRDATA"
+      ]
+    },
+    "MT6582_preserve_data_scatter.txt": {
+      "sha256": "efb04b860e6a1e907e25d407bdb3f98d29b1da7651b0dbe55a2dd679ddd1e9e3",
+      "selected_partitions": [
+        "BOOTIMG",
+        "ANDROID"
+      ]
+    }
+  },
+  "radio_firmware": "not included; the owner copies system.img from the Innioasis Y2 package to the Firmware drive once",
+  "recovery_image": {
+    "file": "RECOVERY.img",
+    "sha256": "e45b45a41acdc654f33f49778448c6e0a838667f6923a50a1b5fd79419aed08f",
+    "size_bytes": 7649280,
+    "target_partition": "RECOVERY"
+  },
+  "storage_addressing": {
+    "schema": "org.schulzcode.y2linux.stock-emmc-window/v1",
+    "logical_sector_bytes": 512,
+    "native_user_sectors": 15269888,
+    "logical_disk_sectors": 15203328,
+    "logical_to_native_user_offset_sectors": 23552,
+    "excluded_native_tail_sectors": 43008,
+    "required_ext_csd": {
+      "boot_size_mult": 32,
+      "rpmb_size_mult": 4,
+      "gp_size_mult": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    "ext_csd_modified": false,
+    "translated_commands": [
+      17,
+      18,
+      24,
+      25
+    ],
+    "write_guard_address_space": "stock logical disk; before translation",
+    "payload_absolute_start_bytes_semantics": "stock logical disk / scatter physical_start_addr; not native EMMC_USER",
+    "legacy_da": {
+      "region": "EMMC_PART_UNKNOWN(0x00)",
+      "address_type": "NUTL_ADDR_LOGICAL",
+      "non_user_prefix_bytes": 8912896,
+      "logical_disk_origin_bytes": 20971520
+    },
+    "targets": {
+      "BOOTIMG": {
+        "logical_start_sector": 60416,
+        "length_sectors": 32768,
+        "native_user_start_bytes": 42991616,
+        "legacy_da_start_bytes": 51904512
+      },
+      "ANDROID": {
+        "logical_start_sector": 166912,
+        "length_sectors": 1679360,
+        "native_user_start_bytes": 97517568,
+        "legacy_da_start_bytes": 106430464
+      },
+      "USRDATA": {
+        "logical_start_sector": 2104320,
+        "length_sectors": 1638400,
+        "native_user_start_bytes": 1089470464,
+        "legacy_da_start_bytes": 1098383360
+      }
+    }
+  },
+  "hardware_configuration": {
+    "schema": "org.y2linux.hardware-configuration/v1",
+    "feature_contract_version": 2,
+    "owner_overrides_preserved": true,
+    "files": {
+      "capabilities.json": {
+        "path": "/etc/y2linux/capabilities.json",
+        "schema": "org.y2linux.capabilities/v1",
+        "sha256": "d55d7e0cee295dd98ffcca44fa62c9c779548ff86fc5f5c2cbe5dafa15384166",
+        "size_bytes": 21273
+      },
+      "battery-profile.json": {
+        "path": "/etc/y2linux/battery-profile.json",
+        "schema": 1,
+        "sha256": "e978f9b4fbb80196450ae7a0d33ab98746a9df2d62fa8ae7ed5d744817e1fd55",
+        "size_bytes": 3393
+      },
+      "power-policy.json": {
+        "path": "/etc/y2linux/power-policy.json",
+        "schema": 2,
+        "sha256": "3f123eaf91b113f6976a1b343069d29c3a9cbffb0c3da05c96e8dd7a8e055a83",
+        "size_bytes": 342
+      },
+      "audio-enabled.json": {
+        "path": "/etc/y2linux/audio-enabled.json",
+        "schema": "org.y2linux.audio-enablement/v1",
+        "sha256": "7867ac2ccb641954c55bc3acb6be9b27e48e53b84cf003c3a75ee0317804eca6",
+        "size_bytes": 457
+      },
+      "rtc-policy.json": {
+        "path": "/etc/y2linux/rtc-policy.json",
+        "schema": 1,
+        "sha256": "aabd3ab076a60ea2d735ae4fdc7b1924813c45e5b00d6e0ecb606177c086c97d",
+        "size_bytes": 147
+      },
+      "bluetooth-codecs.json": {
+        "path": "/etc/y2linux/bluetooth-codecs.json",
+        "schema": 1,
+        "sha256": "9146c1da9413a7f2ac7be2b2e33cec01913adc5480cddccb71e78debe226b489",
+        "size_bytes": 5317
+      },
+      "update-compat.json": {
+        "path": "/etc/y2linux/update-compat.json",
+        "schema": 2,
+        "sha256": "01c7731ba164e57b351d142b6650766b960d71f48b32cd1e43c1c703855a4838",
+        "size_bytes": 303
+      }
+    }
+  }
+}

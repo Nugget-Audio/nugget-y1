@@ -80,6 +80,10 @@ while [[ $# -gt 0 ]]; do
             BUILD_ROCKBOX=1
             shift
             ;;
+        --y1y2)
+            BUILD_Y1Y2=1
+            shift
+            ;;
         --version)
             DIST_VERSION="${2:-}"
             shift 2
@@ -1108,4 +1112,53 @@ echo "=========================================================="
 if [[ "${BUILD_DIST:-0}" -eq 1 ]]; then
     echo
     bash "$SCRIPT_DIR/tools/make_dist.sh"
+    if [[ "${BUILD_Y1Y2:-0}" -eq 1 ]]; then
+        echo
+        echo "=========================================================="
+        echo " Packaging Y1 + Y2 separated distributions in dist/"
+        echo "=========================================================="
+        rm -rf "$SCRIPT_DIR/dist/y1" "$SCRIPT_DIR/dist/y2"
+        mkdir -p "$SCRIPT_DIR/dist/y1" "$SCRIPT_DIR/dist/y2"
+
+        # Move Y1 artifacts into dist/y1/
+        for item in "$SCRIPT_DIR"/dist/*; do
+            base="$(basename "$item")"
+            [[ "$base" == "y1" || "$base" == "y2" ]] && continue
+            mv "$item" "$SCRIPT_DIR/dist/y1/$base"
+        done
+        [[ -f "$SCRIPT_DIR/rockbox_sdcard.zip" ]] && cp -f "$SCRIPT_DIR/rockbox_sdcard.zip" "$SCRIPT_DIR/dist/y1/rockbox_sdcard.zip"
+
+        # Build & package Y2 (innioasisy2-reborn, full .rockbox assets, no games) into dist/y2/
+        Y2_RB_ROOT="/mnt/c/Users/dakirb/Documents/rom/!rockbox_fromsource/rockbox-master/rockbox-master"
+        Y2_RB_BUILD="$Y2_RB_ROOT/build_y2_reborn"
+        Y2_REPACK_DIR="$SCRIPT_DIR/y2_repack/unpacked/Y2Linux-1.0.0-beta.9.3.55-first-install"
+
+        if [[ -d "$Y2_RB_BUILD" ]]; then
+            make -C "$Y2_RB_BUILD" -j8 "$Y2_RB_BUILD/rockbox"
+        fi
+
+        Y2_STAGE="$(mktemp -d)"
+        if [[ -f "$BUILD_DIR/rockbox.zip" ]]; then
+            unzip -q -o "$BUILD_DIR/rockbox.zip" -d "$Y2_STAGE"
+            rm -rf "$Y2_STAGE/.rockbox/rocks/games"
+        fi
+        mkdir -p "$Y2_STAGE/.rockbox/codecs" "$Y2_STAGE/.rockbox/langs"
+        cp -f "$Y2_RB_BUILD/rockbox" "$Y2_STAGE/.rockbox/rockbox"
+        chmod +x "$Y2_STAGE/.rockbox/rockbox"
+        rm -f "$Y2_STAGE/.rockbox/codecs"/*.codec
+        cp -f "$Y2_RB_BUILD"/lib/rbcodec/codecs/*.codec "$Y2_STAGE/.rockbox/codecs/" 2>/dev/null || true
+        cp -f "$Y2_RB_BUILD"/apps/lang/*.lng "$Y2_STAGE/.rockbox/langs/" 2>/dev/null || true
+        rm -f "$SCRIPT_DIR/dist/y2/rockbox_sdcard.zip"
+        (cd "$Y2_STAGE" && zip -q -r "$SCRIPT_DIR/dist/y2/rockbox_sdcard.zip" .rockbox)
+        rm -rf "$Y2_STAGE"
+        echo "[+] Created Y2 SD card archive: $SCRIPT_DIR/dist/y2/rockbox_sdcard.zip"
+
+        if [[ "${BUILD_DIST_IUCE:-0}" -eq 1 && -d "$Y2_REPACK_DIR" ]]; then
+            rm -f "$SCRIPT_DIR/dist/y2/rom.zip"
+            (cd "$Y2_REPACK_DIR" && zip -q -r "$SCRIPT_DIR/dist/y2/rom.zip" \
+                BOOTIMG.img RECOVERY.img Y2ROOT.img Y2DATA.img \
+                MT6582_Android_scatter.txt MT6582_preserve_data_scatter.txt SHA256SUMS)
+            echo "[+] Created Y2 ROM archive:     $SCRIPT_DIR/dist/y2/rom.zip"
+        fi
+    fi
 fi

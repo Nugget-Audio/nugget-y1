@@ -1,0 +1,166 @@
+{
+  "policy": "DEV-01",
+  "inputs": {
+    "z": 4688584,
+    "dtb": 15798,
+    "initramfs": 2935236,
+    "image": 11066272,
+    "kernel_bss": 630136,
+    "kernel_span": 11696408,
+    "restart": 276,
+    "wont_overwrite": 520,
+    "edata": 4688584,
+    "reloc_code_end": 2364,
+    "stack_top": 4692704,
+    "compressed_bss_start": 4688584,
+    "compressed_bss_end": 4688608,
+    "regular_file_bytes": 6820619
+  },
+  "ram": [
+    [
+      2147483648,
+      3187671040
+    ]
+  ],
+  "reserved": [
+    [
+      2147483648,
+      2147500032
+    ],
+    [
+      2172649472,
+      2214592512
+    ],
+    [
+      3186622464,
+      3221225472
+    ]
+  ],
+  "zimage": [
+    2147516416,
+    2152205000
+  ],
+  "appended_dtb": [
+    2152205000,
+    2152220800
+  ],
+  "image": [
+    2147516416,
+    2158582688
+  ],
+  "resident_kernel": [
+    2147516416,
+    2159212824
+  ],
+  "relocated_copy": [
+    2158584832,
+    2163288960
+  ],
+  "relocated_dtb": [
+    2163273160,
+    2163288960
+  ],
+  "compressed_bss": [
+    2163288960,
+    2163288992
+  ],
+  "stack_top": 2163293080,
+  "malloc": [
+    2163293080,
+    2163358616
+  ],
+  "initramfs": [
+    2214592512,
+    2217527748
+  ],
+  "lk_staging": [
+    2147515904,
+    2155163136
+  ],
+  "staged_initramfs": [
+    2152222720,
+    2155157956
+  ],
+  "bootimg_read_end": 7649280,
+  "relocation_delta": 11068160,
+  "relocation_code_allowance": 2304,
+  "adjusted_image_size": 11066272,
+  "workspace_end": 2163358616,
+  "allocator_before_kernel_bytes": 997179392,
+  "dt": {
+    "node_count": 116,
+    "bootargs": "rdinit=/init earlycon console=ttyS0,921600n8 console=tty0 loglevel=3 panic=0 log_buf_len=1M user_debug=31",
+    "memory": [
+      [
+        2147483648,
+        3187671040
+      ]
+    ],
+    "storage": "internal eMMC: guarded root/data; removable SD optional",
+    "evidence": "offline dependencies only"
+  },
+  "sleep_syscall": {
+    "number": 162,
+    "target": "sys_nanosleep_time32",
+    "entry": "0xc0099f7c",
+    "sys_ni_syscall": "0xc0044720",
+    "compat_32bit_time": true,
+    "status": "PASS linked implementation, not ENOSYS"
+  },
+  "kernel_symbols": {
+    "_text": 3221258240,
+    "_edata": 3232324512,
+    "__bss_start": 3232324512,
+    "__bss_stop": 3232954648,
+    "_end": 3232954648
+  },
+  "artifacts": {
+    "Image": {
+      "bytes": 11066272,
+      "sha256": "9adbd76568f26774ddf51677cf96c0d6724eacdbef5e40896fd2400f87891842"
+    },
+    "zImage": {
+      "bytes": 4688584,
+      "sha256": "fec0d21d66e51a015539b71a644da8686969522f32fdbeaf86c645cf7721037e"
+    },
+    "y2.dtb": {
+      "bytes": 15798,
+      "sha256": "877747a158383f2403ddc1757a74fed666531e7ba48c7bd217502bc96f21147c"
+    },
+    "zImage-dtb": {
+      "bytes": 4704384,
+      "sha256": "9a3c1e2b02d59e6dbaabfd0140a31641f9b3b1c5a9477ae6effac4eab1971def"
+    },
+    "initramfs.cpio.gz": {
+      "bytes": 2935236,
+      "sha256": "227260005d3d8978558d7a248ca72d0ed2af408936eb0c8950c047d187449be1"
+    },
+    "display.ko": {
+      "bytes": 169616,
+      "sha256": "69243b33f8fac4f4377361cdbc75c88bbfd3629022b7d738ace10f6ac0d2db21"
+    }
+  },
+  "status": "PASS offline integrated GPU candidate; physical Lima/Mesa qualification pending",
+  "bootimg": {
+    "bytes": 7649280,
+    "sha256": "8ccc6ee67a282f07c4855b690f48a113264a7a7ca7ecfa0e7ace89b44db5a6ae",
+    "android_id_sha1": "d81345160f26c8f3c2467e7a94ab502bf343ab29",
+    "partition_bytes": 16777216,
+    "kernel_wrapper_offset": 2048,
+    "ramdisk_wrapper_offset": 4708352,
+    "lk_complete_read_end": 7649280,
+    "zero_filled_read_tail_bytes": 5180,
+    "authentication": "unsigned image; offline checks do not establish this candidate hardware acceptance"
+  },
+  "recovery": {
+    "bytes": 7649280,
+    "sha256": "e45b45a41acdc654f33f49778448c6e0a838667f6923a50a1b5fd79419aed08f",
+    "android_id_sha1": "85cd96cc6d1c27941b1d9544441cba54e9fabad1",
+    "partition_bytes": 16777216,
+    "kernel_wrapper_offset": 2048,
+    "ramdisk_wrapper_offset": 4708352,
+    "lk_complete_read_end": 7649280,
+    "zero_filled_read_tail_bytes": 5180,
+    "authentication": "unsigned image; offline checks do not establish this candidate hardware acceptance"
+  }
+}

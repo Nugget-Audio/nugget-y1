@@ -671,10 +671,9 @@ void y1_wheel_pads_flush_pending(void)
 
 int y1_wheel_pads_abc_step_divider(void)
 {
-    /* Cancel acceleration bursts while keeping letter rate proportional to wheel_speed
-     * (speed 1..5 -> 8, 12, 16, 24, 32 steps/rev -> 4, 6, 8, 12, 16 letters/rev). */
+    /* Cancel acceleration bursts while keeping 16 letters/rev at default wheel_speed = 3. */
     int mult = g_pads_coasting ? 1 : clamp_int_range(g_pads_last_mult, 1, 6);
-    return 2 * mult;
+    return mult;
 }
 
 static int pads_try_emit_event(struct y1_input_event *out_ev, bool nonblock_drain)

@@ -3326,7 +3326,9 @@ static void handle_non_select_button(uint32_t btn, int ev_value)
     /* Photo Full View controls: clickwheel = zoom, Menu = back, Prev/Next = photo, Play = 1m slideshow */
     if (g_screen == SCR_VIDEO_PLAY && !g_ctx_open && !g_pl_pick_open && !g_vol_warn_open) {
         if (ev_value < 1) return;
-        if (btn == Y1_BTN_MENU) {
+        if (btn == Y1_BTN_SELECT || btn == Y1_BTN_MENU)
+        g_abc_active = false;
+    if (btn == Y1_BTN_MENU) {
             video_player_close();
             pop_screen();
         } else if (btn == Y1_BTN_PLAY) {
@@ -3355,7 +3357,9 @@ static void handle_non_select_button(uint32_t btn, int ev_value)
     if (g_screen == SCR_PHOTO_VIEW && !g_ctx_open && !g_pl_pick_open && !g_vol_warn_open) {
         if (ev_value < 1) return;
         int pcnt = photos_count();
-        if (btn == Y1_BTN_MENU) {
+        if (btn == Y1_BTN_SELECT || btn == Y1_BTN_MENU)
+        g_abc_active = false;
+    if (btn == Y1_BTN_MENU) {
             g_photo_slideshow = false;
             pop_screen();
         } else if (btn == Y1_BTN_SCROLL_FWD) {
@@ -3388,7 +3392,9 @@ static void handle_non_select_button(uint32_t btn, int ev_value)
         if (ev_value < 1) return;
         int row = g_search_sel / 10;
         int col = g_search_sel % 10;
-        if (btn == Y1_BTN_MENU) {
+        if (btn == Y1_BTN_SELECT || btn == Y1_BTN_MENU)
+        g_abc_active = false;
+    if (btn == Y1_BTN_MENU) {
             pop_screen();
         } else if (btn == Y1_BTN_PLAY) {
             execute_search_query();
@@ -3459,7 +3465,9 @@ static void handle_non_select_button(uint32_t btn, int ev_value)
     }
 
     if (g_slider_open) {
-        if (btn == Y1_BTN_MENU) {
+        if (btn == Y1_BTN_SELECT || btn == Y1_BTN_MENU)
+        g_abc_active = false;
+    if (btn == Y1_BTN_MENU) {
             g_brightness = g_slider_orig;
             y1_backlight_set_percent(g_brightness);
             g_slider_open = false;
@@ -3517,6 +3525,8 @@ static void handle_non_select_button(uint32_t btn, int ev_value)
         return;
     }
 
+    if (btn == Y1_BTN_SELECT || btn == Y1_BTN_MENU)
+        g_abc_active = false;
     if (btn == Y1_BTN_MENU) {
         pop_screen();
         return;
@@ -4075,10 +4085,14 @@ int main(void)
         if (g_screen_off)
             continue;
 
-        /* Clear expired ABC badge */
-        if (g_abc_active && tnow >= g_abc_until_ms) {
-            g_abc_active = false;
-            dirty = true;
+        /* Keep ABC badge visible while finger is on pad; clear 0.5s after release */
+        if (g_abc_active) {
+            if (y1_wheel_pads_is_enabled() && y1_wheel_pads_read_mask() > 0) {
+                g_abc_until_ms = tnow + 500;
+            } else if (tnow >= g_abc_until_ms) {
+                g_abc_active = false;
+                dirty = true;
+            }
         }
 
         /* 3. Press-and-hold (>= 450ms) on Select in Song Lists & Queue */

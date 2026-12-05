@@ -3806,6 +3806,8 @@ int main(int argc, char **argv)
         if (y1_input_poll(&ev, wait_ms) > 0) {
             do {
                 if ((ev.value == 1 || ev.value == 2) && ev.button != Y1_BTN_NONE) {
+                    if (ev.button == Y1_BTN_SELECT || ev.button == Y1_BTN_MENU)
+                        g_abc_active = false;
                     handle_button(ev.button);
                     dirty = true;
                 }
@@ -3813,9 +3815,13 @@ int main(int argc, char **argv)
         }
 
         tnow = cfg_now_ms();
-        if (g_abc_active && tnow >= g_abc_until_ms) {
-            g_abc_active = false;
-            dirty = true;
+        if (g_abc_active) {
+            if (y1_wheel_pads_is_enabled() && y1_wheel_pads_read_mask() > 0) {
+                g_abc_until_ms = tnow + 500;
+            } else if (tnow >= g_abc_until_ms) {
+                g_abc_active = false;
+                dirty = true;
+            }
         }
         bool animating = false;
         if (cfg_item_pill_update_all(tnow)) animating = true;

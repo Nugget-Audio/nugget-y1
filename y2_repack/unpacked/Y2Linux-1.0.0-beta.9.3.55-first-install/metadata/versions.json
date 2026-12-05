@@ -1,0 +1,16 @@
+{
+  "release_version": "1.0.0-beta.9.3.55",
+  "rootfs_version": "2026.08-platform-v1.331",
+  "build_id": "Y2LINUX-1.0.0-BETA-9.3.55",
+  "platform_api_version": 1,
+  "feature_contract_version": 2,
+  "battery_profile_schema": 1,
+  "low_battery_policy_schema": 2,
+  "update_sequence": 21300,
+  "layout_version": 1,
+  "kernel_version": "6.18.56-y2linux-1.0.0-beta.9.3.55",
+  "data_schema_version": 1,
+  "reborn_version": "1.0.0-beta.9.3.55",
+  "build_git_commit": "28f42be6e7a7140ef098e0663019280cd623fef4",
+  "reborn_source_commit": "3f735e55f3ff2c54e360867cc9f815e63f522171"
+}

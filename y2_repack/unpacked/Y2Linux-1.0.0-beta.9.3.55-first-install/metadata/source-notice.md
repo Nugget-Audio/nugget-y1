@@ -1,0 +1,3 @@
+# Source and copyright
+
+Public Y2Linux release package. Corresponding source: https://github.com/SchulzCode/Y2Linux and https://github.com/SchulzCode/Y2Reborn at the baseline tag of this release (manifest build_git_commit and reborn_source_commit), and the Buildroot legal-info archive (licence texts, manifests and the sources of this project's own packages) with the third-party source archive (package sources and patches), attached to or linked from the same GitHub release. The kernel is Linux at the pinned tools/build/inputs.lock.json archive with the overlays in kernel/patches/. No MediaTek radio firmware, device calibration, SSH key or private key is included. Bluetooth codecs: SBC, AAC (fdk-aac-free) and LDAC.

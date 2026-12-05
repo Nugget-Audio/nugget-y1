@@ -709,6 +709,8 @@ void y1_display_exit_early_suspend(void)
         }
     }
     y1_fb_flip();
+    if (was_suspended)
+        y1_backlight_set_raw(0);
     y1_input_set_touch_scanning(true);
     if (g_pads_restore_on_wake) {
         y1_wheel_pads_set_enabled(true);
