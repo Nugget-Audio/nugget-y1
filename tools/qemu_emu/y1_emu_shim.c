@@ -14,6 +14,7 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
+#include <sys/vfs.h>
 #include <unistd.h>
 
 #define EMU_W 480
@@ -45,15 +46,15 @@ static int g_eac_sampr = 44100;
 
 static void init_syms(void)
 {
-    if (!real_open)    real_open    = dlsym(RTLD_NEXT, "open");
+    if (!real_open)    { real_open  = dlsym(RTLD_NEXT, "open64"); if (!real_open) real_open = dlsym(RTLD_NEXT, "open"); }
     if (!real_write)   real_write   = dlsym(RTLD_NEXT, "write");
     if (!real_close)   real_close   = dlsym(RTLD_NEXT, "close");
-    if (!real_fopen)   real_fopen   = dlsym(RTLD_NEXT, "fopen");
+    if (!real_fopen)   { real_fopen = dlsym(RTLD_NEXT, "fopen64"); if (!real_fopen) real_fopen = dlsym(RTLD_NEXT, "fopen"); }
     if (!real_opendir) real_opendir = dlsym(RTLD_NEXT, "opendir");
     if (!real_ioctl)   real_ioctl   = dlsym(RTLD_NEXT, "ioctl");
     if (!real_access)  real_access  = dlsym(RTLD_NEXT, "access");
-    if (!real_stat)    real_stat    = dlsym(RTLD_NEXT, "stat");
-    if (!real_lstat)   real_lstat   = dlsym(RTLD_NEXT, "lstat");
+    if (!real_stat)    { real_stat  = dlsym(RTLD_NEXT, "__stat64_time64"); if (!real_stat) real_stat = dlsym(RTLD_NEXT, "stat"); }
+    if (!real_lstat)   { real_lstat = dlsym(RTLD_NEXT, "__lstat64_time64"); if (!real_lstat) real_lstat = dlsym(RTLD_NEXT, "lstat"); }
     if (!real_mkdir)   real_mkdir   = dlsym(RTLD_NEXT, "mkdir");
     if (!real_unlink)  real_unlink  = dlsym(RTLD_NEXT, "unlink");
     if (!real_rename)  real_rename  = dlsym(RTLD_NEXT, "rename");
@@ -171,7 +172,7 @@ static const char *map_path(const char *path, char *buf, size_t len,
             return buf;
         }
         static const char *sd_links[] = {
-            "/.rockbox", "/.system", "/.meui", "/Music", "/Photos",
+            "/.rockbox", "/.system", "/.meui", "/iPod_Control", "/Music", "/Photos",
             "/Playlists", "/Videos", "/Screenshots", "/Recordings", NULL
         };
         for (int i = 0; sd_links[i]; i++) {
@@ -200,6 +201,11 @@ int open(const char *pathname, int flags, ...)
     char mapped[512];
     bool is_fb = false, is_ev0 = false, is_eac = false;
     const char *p = map_path(pathname, mapped, sizeof(mapped), &is_fb, &is_ev0, &is_eac);
+    if (is_ev0) {
+        /* Open input_fifo O_RDWR|O_NONBLOCK so the FIFO always has a writer
+         * and never hits POLLHUP/EOF after viewer.py sends a key event. */
+        flags = (flags & ~O_ACCMODE) | O_RDWR | O_NONBLOCK;
+    }
     int fd = (flags & O_CREAT) ? real_open(p, flags, mode) : real_open(p, flags);
     if (fd >= 0 && is_fb) {
         g_fb_fd = fd;
@@ -210,6 +216,11 @@ int open(const char *pathname, int flags, ...)
         g_eac_fd = fd;
     }
     return fd;
+}
+
+int __open_2(const char *pathname, int flags)
+{
+    return open(pathname, flags);
 }
 
 ssize_t write(int fd, const void *buf, size_t count)
@@ -280,6 +291,46 @@ int lstat(const char *pathname, struct stat *statbuf)
     return real_lstat(p, statbuf);
 }
 
+int __xstat(int ver, const char *pathname, struct stat *statbuf)
+{
+    static int (*real_xstat)(int, const char *, struct stat *) = NULL;
+    if (!real_xstat) real_xstat = dlsym(RTLD_NEXT, "__xstat");
+    char mapped[512];
+    bool is_fb = false, is_ev0 = false, is_eac = false;
+    const char *p = map_path(pathname, mapped, sizeof(mapped), &is_fb, &is_ev0, &is_eac);
+    return real_xstat ? real_xstat(ver, p, statbuf) : -1;
+}
+
+int __xstat64(int ver, const char *pathname, struct stat64 *statbuf)
+{
+    static int (*real_xstat64)(int, const char *, struct stat64 *) = NULL;
+    if (!real_xstat64) real_xstat64 = dlsym(RTLD_NEXT, "__xstat64");
+    char mapped[512];
+    bool is_fb = false, is_ev0 = false, is_eac = false;
+    const char *p = map_path(pathname, mapped, sizeof(mapped), &is_fb, &is_ev0, &is_eac);
+    return real_xstat64 ? real_xstat64(ver, p, statbuf) : -1;
+}
+
+int __lxstat(int ver, const char *pathname, struct stat *statbuf)
+{
+    static int (*real_lxstat)(int, const char *, struct stat *) = NULL;
+    if (!real_lxstat) real_lxstat = dlsym(RTLD_NEXT, "__lxstat");
+    char mapped[512];
+    bool is_fb = false, is_ev0 = false, is_eac = false;
+    const char *p = map_path(pathname, mapped, sizeof(mapped), &is_fb, &is_ev0, &is_eac);
+    return real_lxstat ? real_lxstat(ver, p, statbuf) : -1;
+}
+
+int __lxstat64(int ver, const char *pathname, struct stat64 *statbuf)
+{
+    static int (*real_lxstat64)(int, const char *, struct stat64 *) = NULL;
+    if (!real_lxstat64) real_lxstat64 = dlsym(RTLD_NEXT, "__lxstat64");
+    char mapped[512];
+    bool is_fb = false, is_ev0 = false, is_eac = false;
+    const char *p = map_path(pathname, mapped, sizeof(mapped), &is_fb, &is_ev0, &is_eac);
+    return real_lxstat64 ? real_lxstat64(ver, p, statbuf) : -1;
+}
+
 FILE *fopen(const char *pathname, const char *mode)
 {
     init_syms();
@@ -314,6 +365,71 @@ int unlink(const char *pathname)
     bool is_fb = false, is_ev0 = false, is_eac = false;
     const char *p = map_path(pathname, mapped, sizeof(mapped), &is_fb, &is_ev0, &is_eac);
     return real_unlink(p);
+}
+
+int remove(const char *pathname)
+{
+    static int (*real_remove)(const char *) = NULL;
+    if (!real_remove) real_remove = dlsym(RTLD_NEXT, "remove");
+    char mapped[512];
+    bool is_fb = false, is_ev0 = false, is_eac = false;
+    const char *p = map_path(pathname, mapped, sizeof(mapped), &is_fb, &is_ev0, &is_eac);
+    return real_remove ? real_remove(p) : -1;
+}
+
+ssize_t readlink(const char *pathname, char *buf, size_t bufsiz)
+{
+    static ssize_t (*real_readlink)(const char *, char *, size_t) = NULL;
+    if (!real_readlink) real_readlink = dlsym(RTLD_NEXT, "readlink");
+    char mapped[512];
+    bool is_fb = false, is_ev0 = false, is_eac = false;
+    const char *p = map_path(pathname, mapped, sizeof(mapped), &is_fb, &is_ev0, &is_eac);
+    return real_readlink ? real_readlink(p, buf, bufsiz) : -1;
+}
+
+char *realpath(const char *path, char *resolved_path)
+{
+    static char *(*real_realpath)(const char *, char *) = NULL;
+    if (!real_realpath) real_realpath = dlsym(RTLD_NEXT, "realpath");
+    char mapped[512];
+    bool is_fb = false, is_ev0 = false, is_eac = false;
+    const char *p = map_path(path, mapped, sizeof(mapped), &is_fb, &is_ev0, &is_eac);
+    return real_realpath ? real_realpath(p, resolved_path) : NULL;
+}
+
+int rmdir(const char *pathname)
+{
+    static int (*real_rmdir)(const char *) = NULL;
+    if (!real_rmdir) real_rmdir = dlsym(RTLD_NEXT, "rmdir");
+    char mapped[512];
+    bool is_fb = false, is_ev0 = false, is_eac = false;
+    const char *p = map_path(pathname, mapped, sizeof(mapped), &is_fb, &is_ev0, &is_eac);
+    return real_rmdir ? real_rmdir(p) : -1;
+}
+
+int statfs(const char *pathname, struct statfs *buf)
+{
+    static int (*real_statfs)(const char *, struct statfs *) = NULL;
+    if (!real_statfs) {
+        real_statfs = dlsym(RTLD_NEXT, "statfs64");
+        if (!real_statfs) real_statfs = dlsym(RTLD_NEXT, "statfs");
+    }
+    char mapped[512];
+    bool is_fb = false, is_ev0 = false, is_eac = false;
+    const char *p = map_path(pathname, mapped, sizeof(mapped), &is_fb, &is_ev0, &is_eac);
+    return real_statfs ? real_statfs(p, buf) : -1;
+}
+
+void *dlopen(const char *filename, int flags)
+{
+    static void *(*real_dlopen)(const char *, int) = NULL;
+    if (!real_dlopen) real_dlopen = dlsym(RTLD_NEXT, "dlopen");
+    if (!filename)
+        return real_dlopen ? real_dlopen(filename, flags) : NULL;
+    char mapped[512];
+    bool is_fb = false, is_ev0 = false, is_eac = false;
+    const char *p = map_path(filename, mapped, sizeof(mapped), &is_fb, &is_ev0, &is_eac);
+    return real_dlopen ? real_dlopen(p, flags) : NULL;
 }
 
 int rename(const char *oldpath, const char *newpath)

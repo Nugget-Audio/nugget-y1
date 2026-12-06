@@ -38,6 +38,7 @@ HTML = b"""<!DOCTYPE html>
 <style>
   body { background:#000; color:#fff; font-family:system-ui,sans-serif; display:flex; flex-direction:column; align-items:center; margin:16px; }
   canvas { width:480px; height:360px; background:#000; display:block; }
+  .wheel button { user-select:none; -webkit-user-select:none; touch-action:none; }
 </style>
 </head>
 <body>
@@ -45,14 +46,14 @@ HTML = b"""<!DOCTYPE html>
     <canvas id="scr" width="480" height="360"></canvas>
   </div>
   <div class="wheel">
-    <button onclick="tap(103)">Wheel -</button>
-    <button onclick="tap(158)">MENU</button>
-    <button onclick="tap(108)">Wheel +</button>
-    <button onclick="tap(105)">Prev</button>
-    <button onclick="tap(232)">Select</button>
-    <button onclick="tap(106)">Skip</button>
+    <button data-code="103">Wheel -</button>
+    <button data-code="158">MENU</button>
+    <button data-code="108">Wheel +</button>
+    <button data-code="105">Prev</button>
+    <button data-code="232">Select</button>
+    <button data-code="106">Skip</button>
     <div></div>
-    <button onclick="tap(164)">Play/pause</button>
+    <button data-code="164">Play/pause</button>
     <button id="audBtn" onclick="toggleAudio()">Audio: OFF</button>
   </div>
   <div class="hw">
@@ -146,30 +147,77 @@ async function pumpAudio() {
   setTimeout(pumpAudio, 40);
 }
 
+const heldCodes = new Set();
 function tap(code) { fetch('/key?code=' + code).catch(()=>{}); }
-document.addEventListener('keydown', (e) => {
-  const map = { ArrowUp:103, ArrowDown:108, Enter:232, Escape:158, Backspace:158, ' ':164, ArrowLeft:105, ArrowRight:106 };
-  if (map[e.key] !== undefined) { e.preventDefault(); tap(map[e.key]); }
+function keyDown(code) {
+  if (heldCodes.has(code)) return;
+  heldCodes.add(code);
+  fetch(`/key?code=${code}&val=1`).catch(()=>{});
+}
+function keyUp(code) {
+  if (!heldCodes.has(code)) return;
+  heldCodes.delete(code);
+  fetch(`/key?code=${code}&val=0`).catch(()=>{});
+}
+function releaseAll() {
+  for (const code of Array.from(heldCodes)) keyUp(code);
+}
+document.querySelectorAll('.wheel button[data-code]').forEach((btn) => {
+  const code = Number(btn.dataset.code);
+  btn.addEventListener('pointerdown', (e) => { e.preventDefault(); keyDown(code); });
+  btn.addEventListener('pointerup', () => keyUp(code));
+  btn.addEventListener('pointerleave', () => keyUp(code));
+  btn.addEventListener('pointercancel', () => keyUp(code));
+  btn.addEventListener('contextmenu', (e) => e.preventDefault());
 });
+const keyMap = { ArrowUp:103, ArrowDown:108, Enter:232, Escape:158, Backspace:158, ' ':164, ArrowLeft:105, ArrowRight:106 };
+document.addEventListener('keydown', (e) => {
+  if (keyMap[e.key] !== undefined) {
+    e.preventDefault();
+    if (!e.repeat) keyDown(keyMap[e.key]);
+  }
+});
+document.addEventListener('keyup', (e) => {
+  if (keyMap[e.key] !== undefined) {
+    e.preventDefault();
+    keyUp(keyMap[e.key]);
+  }
+});
+window.addEventListener('blur', releaseAll);
 cvs.addEventListener('wheel', (e) => { e.preventDefault(); tap(e.deltaY > 0 ? 108 : 103); }, {passive:false});
 </script>
 </body>
 </html>
 """
 
-def send_key(code):
+_fifo_fd = None
+_fifo_lock = threading.Lock()
+
+def send_key(code, val=None):
+    global _fifo_fd
     now = time.time()
     sec = int(now)
     usec = int((now - sec) * 1_000_000)
-    ev_down = struct.pack("<IIHHi", sec, usec, 1, code, 1)
-    ev_syn  = struct.pack("<IIHHi", sec, usec, 0, 0, 0)
-    ev_up   = struct.pack("<IIHHi", sec, usec, 1, code, 0)
-    try:
-        fd = os.open(FIFO_PATH, os.O_WRONLY | os.O_NONBLOCK)
-        os.write(fd, ev_down + ev_syn + ev_up + ev_syn)
-        os.close(fd)
-    except OSError:
-        pass
+    ev_syn = struct.pack("<IIHHi", sec, usec, 0, 0, 0)
+    if val is None:
+        ev_down = struct.pack("<IIHHi", sec, usec, 1, code, 1)
+        ev_up   = struct.pack("<IIHHi", sec, usec, 1, code, 0)
+        payload = ev_down + ev_syn + ev_up + ev_syn
+    else:
+        ev = struct.pack("<IIHHi", sec, usec, 1, code, 1 if val else 0)
+        payload = ev + ev_syn
+    with _fifo_lock:
+        try:
+            if _fifo_fd is None:
+                _fifo_fd = os.open(FIFO_PATH, os.O_RDWR | os.O_NONBLOCK)
+            os.write(_fifo_fd, payload)
+        except OSError:
+            if _fifo_fd is not None:
+                try:
+                    os.close(_fifo_fd)
+                except OSError:
+                    pass
+                _fifo_fd = None
 
 def write_emu_file(name, val):
     try:
@@ -226,8 +274,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if "hp"  in qs: write_emu_file("h2w_state", qs["hp"])
             self.send_response(204)
             self.end_headers()
-        elif self.path.startswith("/key?code="):
-            send_key(int(self.path.split("=")[1]))
+        elif self.path.startswith("/key?"):
+            qs = dict(p.split("=", 1) for p in self.path.split("?", 1)[1].split("&") if "=" in p)
+            if "code" in qs:
+                val = int(qs["val"]) if "val" in qs else None
+                send_key(int(qs["code"]), val)
             self.send_response(204)
             self.end_headers()
         else:
