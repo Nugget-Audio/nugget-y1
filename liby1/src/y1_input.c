@@ -290,9 +290,19 @@ static int pads_read_sample(uint8_t out_analog[8], bool *out_has_analog)
     return -1;
 }
 
+static bool g_pads_cur_touched = false;
+
 int y1_wheel_pads_read_mask(void)
 {
-    return pads_read_sample(NULL, NULL);
+    int m = pads_read_sample(NULL, NULL);
+    if (m >= 0)
+        g_pads_cur_touched = (m > 0);
+    return m;
+}
+
+bool y1_wheel_pads_is_touched(void)
+{
+    return g_pads_cur_touched;
 }
 
 static int pads_mask_to_angle256(int mask);
@@ -385,13 +395,15 @@ int y1_wheel_pads_poll_delta(int *out_steps, int steps_per_rev)
     if (g_pads_raw_angle4096 < 0 && !g_pads_coasting && g_pads_coast_vel_fp == 0 &&
         (now_idle - g_pads_last_touch_ms) > 150ULL) {
         static uint64_t last_idle_scan_ms = 0;
-        if (last_idle_scan_ms != 0 && (now_idle - last_idle_scan_ms) < 20ULL)
+        if (last_idle_scan_ms != 0 && (now_idle - last_idle_scan_ms) < 35ULL)
             return 0;
         last_idle_scan_ms = now_idle;
     }
     uint8_t analog[8] = {0};
     bool has_analog = false;
     int mask = pads_read_sample(analog, &has_analog);
+    if (mask >= 0)
+        g_pads_cur_touched = (mask > 0);
     uint64_t now = wheel_now_ms();
     if (mask > 0) {
         g_pads_last_mask = mask;

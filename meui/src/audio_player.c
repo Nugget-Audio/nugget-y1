@@ -705,7 +705,7 @@ static void *audio_output_worker(void *arg)
             dma_active = true;
         }
 
-        if (!rx_mode && y1_bt_a2dp_is_streaming()) {
+        if (!rx_mode && (y1_bt_is_connected() || y1_bt_a2dp_is_streaming())) {
             if (y1_audio_is_open()) {
                 y1_audio_set_dma_running(false);
                 y1_audio_close();
@@ -715,7 +715,12 @@ static void *audio_output_worker(void *arg)
                 pthread_cond_broadcast(&g_out_cond);
                 pthread_mutex_unlock(&g_out_mtx);
             }
-            pace_bt_a2dp_write(chunk, got, sr);
+            if (y1_bt_a2dp_is_streaming()) {
+                pace_bt_a2dp_write(chunk, got, sr);
+            } else {
+                g_bt_pace_ns = 0;
+                usleep(10000);
+            }
         } else {
             g_bt_pace_ns = 0;
             if (!y1_audio_is_open()) {

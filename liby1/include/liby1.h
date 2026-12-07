@@ -223,6 +223,7 @@ bool y1_wheel_pads_available(void);
 void y1_wheel_pads_set_enabled(bool enable);
 bool y1_wheel_pads_is_enabled(void);
 int  y1_wheel_pads_read_mask(void);
+bool y1_wheel_pads_is_touched(void);
 int  y1_wheel_pads_poll_delta(int *out_steps, int steps_per_rev);
 int  y1_wheel_pads_get_angle_q4(void);  /* 0..4095 (0..360 deg), -1 if untouched */
 int  y1_wheel_pads_get_angle_deg(void); /* 0..359 deg, -1 if untouched */

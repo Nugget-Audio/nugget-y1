@@ -299,7 +299,7 @@ static uint8_t aac_remote_caps[6];
 static uint8_t aac_cfg_caps[6];
 static unsigned long aac_sample_rate_hz = 44100;
 static uint8_t aac_channels   = 2;
-static uint32_t aac_bitrate   = 256000;
+static uint32_t aac_bitrate   = 320000;
 static bool    avdtp_endpoint_configured = false;
 static uint32_t avdtp_cap_query_ms = 0;
 
@@ -614,7 +614,7 @@ static void reset_bt_session(void)
     memset(aac_cfg_caps, 0, sizeof(aac_cfg_caps));
     aac_sample_rate_hz = 44100;
     aac_channels = 2;
-    aac_bitrate = 256000;
+    aac_bitrate = 320000;
     avdtp_endpoint_configured = false;
     avdtp_cap_query_ms = 0;
     a2dp_streaming = false;
@@ -692,13 +692,14 @@ static void reinit_a2dp_aac(void)
         return;
     }
     uint32_t eff_br = aac_bitrate;
-    /* Cap AAC bitrate with ~10% headroom so LATM frames never exceed remote L2CAP Media MTU */
+    /* Cap AAC bitrate with ~5% headroom so LATM frames never exceed remote L2CAP Media MTU */
     if (remote_med_mtu >= 128 && aac_sample_rate_hz > 0) {
         uint32_t max_au = (uint32_t)(remote_med_mtu - 24);
-        uint32_t mtu_br = (uint32_t)(((uint64_t)max_au * 8ULL * (uint64_t)aac_sample_rate_hz * 90ULL) / (1024ULL * 100ULL));
+        uint32_t mtu_br = (uint32_t)(((uint64_t)max_au * 8ULL * (uint64_t)aac_sample_rate_hz * 95ULL) / (1024ULL * 100ULL));
         if (mtu_br >= 64000 && eff_br > mtu_br)
             eff_br = mtu_br;
     }
+    UINT aac_bw = (eff_br >= 192000) ? 20000 : ((eff_br >= 128000) ? 18000 : 0);
     CHANNEL_MODE ch_mode = (aac_channels == 1) ? MODE_1 : MODE_2;
     if (aacEncoder_SetParam(a2dp_aac_handle, AACENC_AOT, AOT_AAC_LC) != AACENC_OK ||
         aacEncoder_SetParam(a2dp_aac_handle, AACENC_SAMPLERATE, (UINT)aac_sample_rate_hz) != AACENC_OK ||
@@ -706,9 +707,10 @@ static void reinit_a2dp_aac(void)
         aacEncoder_SetParam(a2dp_aac_handle, AACENC_CHANNELORDER, 1) != AACENC_OK ||
         aacEncoder_SetParam(a2dp_aac_handle, AACENC_BITRATE, (UINT)eff_br) != AACENC_OK ||
         aacEncoder_SetParam(a2dp_aac_handle, AACENC_PEAK_BITRATE, (UINT)eff_br) != AACENC_OK ||
+        (aac_bw > 0 && aacEncoder_SetParam(a2dp_aac_handle, AACENC_BANDWIDTH, aac_bw) != AACENC_OK) ||
         aacEncoder_SetParam(a2dp_aac_handle, AACENC_TRANSMUX, TT_MP4_LATM_MCP1) != AACENC_OK ||
         aacEncoder_SetParam(a2dp_aac_handle, AACENC_HEADER_PERIOD, 1) != AACENC_OK ||
-        aacEncoder_SetParam(a2dp_aac_handle, AACENC_AFTERBURNER, 0) != AACENC_OK ||
+        aacEncoder_SetParam(a2dp_aac_handle, AACENC_AFTERBURNER, 1) != AACENC_OK ||
         aacEncEncode(a2dp_aac_handle, NULL, NULL, NULL, NULL) != AACENC_OK) {
         bt_log("fdk-aac SetParam/Init failed\n");
         aacEncClose(&a2dp_aac_handle);
@@ -1139,7 +1141,7 @@ static bool avdtp_send_aac_configuration(uint8_t seid, const uint8_t cap[6])
     uint32_t remote_br = ((uint32_t)(cap[3] & 0x7F) << 16) |
                          ((uint32_t)cap[4] << 8) |
                          (uint32_t)cap[5];
-    uint32_t target_br = 256000;
+    uint32_t target_br = 320000;
     if (remote_br > 0 && remote_br < target_br)
         target_br = remote_br;
     if (target_br < 64000)
