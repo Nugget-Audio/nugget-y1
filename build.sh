@@ -406,7 +406,7 @@ if [[ "$BUILD_ROOTFS" -eq 1 ]]; then
     mkdir -p "$ROOTFS_DIR/etc" "$ROOTFS_DIR/bin"
 
     # Convert splash and status images.
-    for img in boot sdcard connect errconnect error; do
+    for img in boot sdcard connect errconnect error start; do
         SRC_IMG=""
 
         if [[ "$img" == "boot" && -f "$SPLASH_DIR/bootorg.png" ]]; then
@@ -435,26 +435,8 @@ if [[ "$BUILD_ROOTFS" -eq 1 ]]; then
         fi
     done
 
-    # Generate bootloader menu screen assets (Pick1..7 for SD .system, USB/Terminal for rootfs)
-    if [[ -d "$SCRIPT_DIR/bootl_image_assets" ]]; then
-        BOOTL_STAMP="$SCRIPT_DIR/bootl_raw/.stamp"
-        NEED_BOOTL=0
-        if [[ ! -f "$BOOTL_STAMP" || ! -s "$ROOTFS_DIR/etc/terminal.raw" ]]; then
-            NEED_BOOTL=1
-        elif [[ -n "$(find "$SCRIPT_DIR/bootl_image_assets" -type f -newer "$BOOTL_STAMP" -print -quit 2>/dev/null)" ]]; then
-            NEED_BOOTL=1
-        fi
-        if [[ "$NEED_BOOTL" -eq 1 ]]; then
-            echo "[*] Generating bootloader menu screen assets..."
-            rm -f "$ROOTFS_DIR/etc/bootl_pick"*.raw "$ROOTFS_DIR/etc/terminal.raw" "$SCRIPT_DIR/bootl_raw/bootl_pick"*.raw
-            mkdir -p "$SCRIPT_DIR/bootl_raw"
-            python3 "$SCRIPT_DIR/tools/generate_bootl_assets.py" \
-                "$SCRIPT_DIR/bootl_image_assets" \
-                "$ROOTFS_DIR/etc" \
-                "$SCRIPT_DIR/bootl_raw"
-            touch "$BOOTL_STAMP"
-        fi
-    fi
+    # Clean up any legacy generated bootloader menu raw assets (unused)
+    rm -f "$ROOTFS_DIR/etc/bootl_pick"*.raw "$ROOTFS_DIR/etc/bootl_usb.raw" "$ROOTFS_DIR/etc/bootl_terminal.raw" "$ROOTFS_DIR/etc/terminal.raw"
 
     echo "[*] Compiling native utilities with parallel jobs..."
 
@@ -880,7 +862,7 @@ if [[ "$PACKAGE_SDCARD" -eq 1 ]]; then
         fi
     fi
 
-    # Stage raw splash and bootloader menu screens into /.system/
+    # Stage raw splash screens into /.system/
     shopt -s nullglob
     RAW_ASSETS=("$ROOTFS_DIR"/etc/*.raw)
     if ((${#RAW_ASSETS[@]})); then
@@ -905,11 +887,6 @@ if [[ "$PACKAGE_SDCARD" -eq 1 ]]; then
         if ((${#BT_ASSETS[@]})); then
             cp -a "${BT_ASSETS[@]}" "$SD_STAGE/.system/bt/"
         fi
-    fi
-
-    # Stage bootloader menu screen assets into /.system/
-    if [[ -d "$SCRIPT_DIR/bootl_raw" ]]; then
-        cp -a "$SCRIPT_DIR/bootl_raw"/*.raw "$SD_STAGE/.system/" 2>/dev/null || true
     fi
 
     # Build and stage standalone Pick 9 System Settings app into /.system/configapp/

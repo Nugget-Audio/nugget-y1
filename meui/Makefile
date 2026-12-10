@@ -5,7 +5,7 @@ STRIP         := $(CROSS_COMPILE)strip
 LIBY1_DIR  := ../liby1
 STAGE_DIR  ?= ../dist/rockbox_sdcard
 FFMPEG_DIR := third_party/ffmpeg_arm_static
-CFLAGS     := -O2 -Wall -Wextra -I$(LIBY1_DIR)/include -I../video/include -Ithird_party -I$(FFMPEG_DIR)/include
+CFLAGS     := -O2 -Wall -Wextra -D_FILE_OFFSET_BITS=64 -D_TIME_BITS=64 -I$(LIBY1_DIR)/include -I../video/include -Ithird_party -I$(FFMPEG_DIR)/include
 LDFLAGS    := $(LIBY1_DIR)/build/liby1.a $(LIBY1_DIR)/third_party/fdk-aac/lib/libfdk-aac.a $(FFMPEG_DIR)/lib/libavformat.a $(FFMPEG_DIR)/lib/libavcodec.a $(FFMPEG_DIR)/lib/libswresample.a $(FFMPEG_DIR)/lib/libavutil.a -lpthread -lm -ldl
 
 TARGET    := build/meui

@@ -59,17 +59,51 @@ static int  current_freq_hz = 87500000;
 static bool tuner_powered = false;
 static bool is_muted = false;
 
+static void fm_ensure_driver_loaded(void)
+{
+    static const char *wmt_paths[] = {
+        "/lib/modules/mtk_stp_wmt.ko",
+        "/mnt/sdcard/.system/bt/mtk_stp_wmt.ko",
+        NULL
+    };
+    static const char *fm_paths[] = {
+        "/lib/modules/mtk_fm_drv.ko",
+        "/mnt/sdcard/.system/bt/mtk_fm_drv.ko",
+        NULL
+    };
+    char cmd[256];
+    for (int i = 0; wmt_paths[i]; i++) {
+        if (access(wmt_paths[i], R_OK) == 0) {
+            snprintf(cmd, sizeof(cmd), "insmod %s 2>/dev/null", wmt_paths[i]);
+            (void)!system(cmd);
+            break;
+        }
+    }
+    for (int i = 0; fm_paths[i]; i++) {
+        if (access(fm_paths[i], R_OK) == 0) {
+            snprintf(cmd, sizeof(cmd), "insmod %s 2>/dev/null", fm_paths[i]);
+            if (system(cmd) == 0)
+                y1_logf("[liby1-fm] Loaded %s\n", fm_paths[i]);
+            break;
+        }
+    }
+}
+
 static void fm_open_dev(void)
 {
     if (fm_fd >= 0)
         return;
 
     const char *devs[] = { "/dev/fm", "/dev/radio0", "/dev/stpfm", NULL };
-    for (int i = 0; devs[i]; i++) {
-        fm_fd = open(devs[i], O_RDWR | O_CLOEXEC);
-        if (fm_fd >= 0) {
-            y1_logf("[liby1-fm] Opened FM radio device: %s (fd=%d)\n", devs[i], fm_fd);
-            break;
+    for (int attempt = 0; attempt < 2 && fm_fd < 0; attempt++) {
+        if (attempt == 1)
+            fm_ensure_driver_loaded();
+        for (int i = 0; devs[i]; i++) {
+            fm_fd = open(devs[i], O_RDWR | O_CLOEXEC);
+            if (fm_fd >= 0) {
+                y1_logf("[liby1-fm] Opened FM radio device: %s (fd=%d)\n", devs[i], fm_fd);
+                break;
+            }
         }
     }
 }
@@ -132,6 +166,22 @@ int y1_fm_power(bool on)
             fm_close_dev();
         }
         y1_log("[liby1-fm] FM Tuner powered OFF\n");
+    }
+    return 0;
+}
+
+bool y1_fm_is_powered(void)
+{
+    return tuner_powered;
+}
+
+int y1_fm_set_volume(int vol_0_15)
+{
+    if (vol_0_15 < 0) vol_0_15 = 0;
+    if (vol_0_15 > 15) vol_0_15 = 15;
+    if (fm_fd >= 0 && tuner_powered) {
+        uint32_t v = (uint32_t)vol_0_15;
+        return ioctl(fm_fd, FM_IOCTL_SETVOL, &v);
     }
     return 0;
 }

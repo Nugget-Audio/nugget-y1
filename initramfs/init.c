@@ -443,7 +443,7 @@ static void capture_fb_screenshot(void)
                  tm->tm_year + 1900, tm->tm_mon + 1, tm->tm_mday,
                  tm->tm_hour, tm->tm_min, tm->tm_sec);
     } else {
-        snprintf(path, sizeof(path), "/mnt/sdcard/Screenshots/screenshot_%lu.bmp", (unsigned long)now);
+        snprintf(path, sizeof(path), "/mnt/sdcard/Screenshots/screenshot_%llu.bmp", (unsigned long long)now);
     }
 
     int row_stride = (w * 3 + 3) & ~3;
@@ -964,10 +964,41 @@ static int has_sdcard_rockbox(void)
     return 1;
 }
 
+static void ensure_ftu_url_file(void)
+{
+    if (!is_mounted("/mnt/sdcard") || has_sdcard_rockbox())
+        return;
+
+    static const char *url_path =
+        "/mnt/sdcard/!! Please click here for instructions \xe2\x80\xa2 "
+        "\xec\x97\xac\xea\xb8\xb0\xeb\xa5\xbc \xed\x81\xb4\xeb\xa6\xad\xed\x95\x98\xec\x97\xac "
+        "\xec\x95\x88\xeb\x82\xb4\xec\x82\xac\xed\x95\xad\xec\x9d\x84 "
+        "\xed\x99\x95\xec\x9d\xb8\xed\x95\x98\xec\x84\xb8\xec\x9a\x94 !!.url";
+    static const char *url_content =
+        "[InternetShortcut]\r\n"
+        "URL=https://norocoral.github.io/y1/inupdater/ftu\r\n";
+
+    if (access(url_path, F_OK) == 0)
+        return;
+
+    int fd = open(url_path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd >= 0) {
+        size_t len = strlen(url_content);
+        ssize_t w = write(fd, url_content, len);
+        (void)w;
+        fsync(fd);
+        close(fd);
+        sync();
+        log_line("Created FTU instructions .url shortcut on /mnt/sdcard.\n");
+    } else {
+        log_line("WARNING: Failed to create FTU instructions .url shortcut on /mnt/sdcard.\n");
+    }
+}
+
 /* Link all user folders and files from /mnt/sdcard into / so plugins and apps see / as SD root */
+static int sdcard_linked = 0;
 static void link_sdcard_to_root(void)
 {
-    static int sdcard_linked = 0;
     if (sdcard_linked)
         return;
 
@@ -4137,6 +4168,9 @@ int main(int argc, char *argv[])
         }
     }
     init_bluetooth_subsystem();
+    if (!has_sdcard_rockbox() && is_mounted("/mnt/sdcard")) {
+        ensure_ftu_url_file();
+    }
     if (is_usb_power_online() || !has_sdcard_rockbox()) {
         setup_usb_gadget(active_sd_dev[0] ? active_sd_dev : NULL,
                          active_ext_dev[0] ? active_ext_dev : NULL,
@@ -4151,11 +4185,13 @@ int main(int argc, char *argv[])
     /* 8. Setup /.rockbox directory: strictly require .rockbox on MicroSD */
     int rockbox_found = 0;
     int waited_for_rockbox = 0;
+    int saw_ftu_usb = 0;
+    int ftu_wait_unplug = 0;
     const char *last_screen = card_found ? "boot" : "sdcard";
 
     while (1) {
         while (!rockbox_found) {
-            if (has_sdcard_rockbox()) {
+            if (!waited_for_rockbox && has_sdcard_rockbox()) {
                 char rb_link[256];
                 ssize_t rblen = readlink("/.rockbox", rb_link, sizeof(rb_link) - 1);
                 if (rblen <= 0 || strncmp(rb_link, "/mnt/sdcard/.rockbox", rblen) != 0) {
@@ -4164,24 +4200,115 @@ int main(int argc, char *argv[])
                         log_line("Linked /.rockbox -> /mnt/sdcard/.rockbox\n");
                     }
                 }
-                if (waited_for_rockbox) {
-                    log_line("Rockbox installation detected. Rebooting device...\n");
-                    sync();
-                    reboot(RB_AUTOBOOT);
-                    log_line("ERROR: Device reboot failed; remaining in recovery wait.\n");
-                    while (1) sleep(1);
-                }
                 rockbox_found = 1;
                 break;
             }
 
             waited_for_rockbox = 1;
-            /* Require .rockbox on the mounted primary MicroSD before launching. */
-            if (strcmp(last_screen, "sdcard") != 0) {
-                log_line("WARNING: Primary MicroSD or its /.rockbox directory is missing!\n");
-                log_line("Displaying sdcard.raw. Insert card or copy .rockbox.\n");
-                display_screen("sdcard");
-                last_screen = "sdcard";
+
+            /* If user transferred files over USB Mass Storage and then ejected
+             * or disconnected USB, remount /mnt/sdcard and boot into ConfigApp
+             * if it exists; otherwise do nothing and stay on the start screen. */
+            {
+                int usb_to_pc = 0;
+                int ufd = open("/sys/class/android_usb/android0/state", O_RDONLY);
+                if (ufd >= 0) {
+                    char usb_state[32] = {0};
+                    ssize_t rb = read(ufd, usb_state, sizeof(usb_state) - 1);
+                    close(ufd);
+                    if (rb > 0) {
+                        usb_state[rb] = '\0';
+                        if (strstr(usb_state, "CONFIGURED") || strstr(usb_state, "CONNECTED"))
+                            usb_to_pc = 1;
+                    }
+                }
+
+                int lun_ejected = 0;
+                if (usb_to_pc && saw_ftu_usb) {
+                    const char *lun_paths[] = {
+                        "/sys/class/android_usb/android0/f_mass_storage/lun0/file",
+                        "/sys/class/android_usb/android0/f_mass_storage/lun/file"
+                    };
+                    for (int li = 0; li < 2; li++) {
+                        int lfd = open(lun_paths[li], O_RDONLY);
+                        if (lfd >= 0) {
+                            char lbuf[128] = {0};
+                            ssize_t lb = read(lfd, lbuf, sizeof(lbuf) - 1);
+                            close(lfd);
+                            if (lb <= 0) {
+                                lun_ejected = 1;
+                            } else {
+                                int non_ws = 0;
+                                for (ssize_t k = 0; k < lb; k++) {
+                                    if (lbuf[k] != ' ' && lbuf[k] != '\t' &&
+                                        lbuf[k] != '\r' && lbuf[k] != '\n') {
+                                        non_ws = 1;
+                                        break;
+                                    }
+                                }
+                                if (!non_ws)
+                                    lun_ejected = 1;
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                if (ftu_wait_unplug) {
+                    if (!usb_to_pc) {
+                        ftu_wait_unplug = 0;
+                        setup_usb_gadget(active_sd_dev[0] ? active_sd_dev : NULL,
+                                         active_ext_dev[0] ? active_ext_dev : NULL,
+                                         0);
+                    }
+                } else if (usb_to_pc && !lun_ejected) {
+                    saw_ftu_usb = 1;
+                } else if (saw_ftu_usb && (!usb_to_pc || lun_ejected)) {
+                    saw_ftu_usb = 0;
+                    if (is_mounted("/mnt/sdcard") && active_sd_dev[0]) {
+                        write_sysfs("/sys/class/android_usb/android0/enable", "0\n");
+                        sync();
+                        umount2("/mnt/sdcard", MNT_DETACH);
+                        write_sysfs("/proc/sys/vm/drop_caches", "3\n");
+                        try_mount_storage(active_sd_dev, "/mnt/sdcard");
+                        sdcard_linked = 0;
+                        if (access("/mnt/sdcard/.system/configapp/configapp", F_OK) == 0) {
+                            chmod("/mnt/sdcard/.system/configapp/configapp", 0755);
+                            if (access("/mnt/sdcard/.rockbox", F_OK) == 0) {
+                                unlink("/.rockbox");
+                                (void)!symlink("/mnt/sdcard/.rockbox", "/.rockbox");
+                            }
+                            snprintf(custom_app_override, sizeof(custom_app_override),
+                                     "/mnt/sdcard/.system/configapp/configapp");
+                            log_line("FTU transfer complete (ejected/disconnected); booting into ConfigApp.\n");
+                            rockbox_found = 1;
+                            break;
+                        }
+                        if (usb_to_pc) {
+                            /* Host ejected drive while cable stayed plugged in, and ConfigApp does not exist.
+                             * Do nothing; re-arm USB gadget once cable is unplugged. */
+                            ftu_wait_unplug = 1;
+                        } else {
+                            setup_usb_gadget(active_sd_dev[0] ? active_sd_dev : NULL,
+                                             active_ext_dev[0] ? active_ext_dev : NULL,
+                                             0);
+                        }
+                    }
+                }
+            }
+
+            /* Show start.raw when SD card is mounted but files have not been copied yet;
+             * show sdcard.raw when no usable MicroSD card is detected. */
+            const char *missing_screen = (card_found && is_mounted("/mnt/sdcard")) ? "start" : "sdcard";
+            if (strcmp(last_screen, missing_screen) != 0) {
+                if (strcmp(missing_screen, "start") == 0) {
+                    log_line("First-time setup: SD card mounted without Rockbox files; displaying start.raw (USB enabled, non-iPod).\n");
+                } else {
+                    log_line("WARNING: Primary MicroSD card not mounted!\n");
+                    log_line("Displaying sdcard.raw. Insert card or copy .rockbox.\n");
+                }
+                display_screen(missing_screen);
+                last_screen = missing_screen;
             }
             if (is_error_status_screen(last_screen) && error_screen_center_pressed())
                 power_off_from_error_screen();

@@ -500,16 +500,96 @@ bool y1_usb_attach_mass_storage(void)
     return true;
 }
 
-bool y1_rtc_set_time(time_t t)
+#define Y1_RTC_SAVE_PATH       "/mnt/sdcard/.rockbox/rtc.dat"
+#define Y1_RTC_MIN_VALID_EPOCH 1672531200LL /* 2023-01-01 00:00:00 UTC */
+#define Y1_RTC_INT32_MAX       2147483647LL /* 2038-01-19 03:14:07 UTC */
+
+static bool    g_rtc_synced = false;
+static bool    g_rtc_use_mono = false;
+static int64_t g_rtc_base_epoch64 = 0;
+static int64_t g_rtc_base_mono_sec = 0;
+
+static int64_t y1_rtc_mono_sec(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+        return (int64_t)ts.tv_sec;
+    return 0;
+}
+
+static void y1_rtc_save_file(int64_t t)
+{
+    if (t < Y1_RTC_MIN_VALID_EPOCH)
+        return;
+    int fd = open(Y1_RTC_SAVE_PATH, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+    if (fd >= 0) {
+        (void)!write(fd, &t, sizeof(t));
+        fsync(fd);
+        close(fd);
+    }
+}
+
+static int64_t y1_rtc_load_file(void)
+{
+    int fd = open(Y1_RTC_SAVE_PATH, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return 0;
+    int64_t val = 0;
+    ssize_t r = read(fd, &val, sizeof(val));
+    close(fd);
+    if (r == (ssize_t)sizeof(val) && val >= Y1_RTC_MIN_VALID_EPOCH)
+        return val;
+    return 0;
+}
+
+static int64_t y1_rtc_read_hw(void)
+{
+    int rfd = open("/dev/rtc0", O_RDONLY | O_CLOEXEC);
+    if (rfd < 0)
+        rfd = open("/dev/rtc", O_RDONLY | O_CLOEXEC);
+    if (rfd < 0)
+        return 0;
+    struct rtc_time rtm;
+    memset(&rtm, 0, sizeof(rtm));
+    int rc = ioctl(rfd, RTC_RD_TIME, &rtm);
+    close(rfd);
+    if (rc < 0)
+        return 0;
+    struct tm tmv;
+    memset(&tmv, 0, sizeof(tmv));
+    tmv.tm_sec   = rtm.tm_sec;
+    tmv.tm_min   = rtm.tm_min;
+    tmv.tm_hour  = rtm.tm_hour;
+    tmv.tm_mday  = rtm.tm_mday;
+    tmv.tm_mon   = rtm.tm_mon;
+    tmv.tm_year  = rtm.tm_year;
+    tmv.tm_isdst = 0;
+    time_t t = timegm(&tmv);
+    if (t == (time_t)-1 || (int64_t)t < Y1_RTC_MIN_VALID_EPOCH)
+        return 0;
+    return (int64_t)t;
+}
+
+bool y1_rtc_set_time(int64_t t)
 {
     if (t <= 0)
         return false;
 
-    struct timeval tv = { .tv_sec = t, .tv_usec = 0 };
-    bool ok = (settimeofday(&tv, NULL) == 0);
+    bool ok = false;
+    bool sys_ok = false;
 
+    /* On 32-bit Linux 3.4.5, settimeofday fails with EOVERFLOW past 2038-01-19.
+     * Try it when in range (or on 64-bit kernels / QEMU), and fall back to a
+     * 64-bit CLOCK_MONOTONIC anchor + /dev/rtc0 + 64-bit rtc.dat otherwise. */
+    struct timeval tv = { .tv_sec = (time_t)t, .tv_usec = 0 };
+    if (settimeofday(&tv, NULL) == 0) {
+        ok = true;
+        sys_ok = true;
+    }
+
+    time_t t64 = (time_t)t;
     struct tm tm_utc;
-    if (gmtime_r(&t, &tm_utc)) {
+    if (gmtime_r(&t64, &tm_utc)) {
         int rfd = open("/dev/rtc0", O_WRONLY | O_CLOEXEC);
         if (rfd < 0)
             rfd = open("/dev/rtc", O_WRONLY | O_CLOEXEC);
@@ -529,13 +609,55 @@ bool y1_rtc_set_time(time_t t)
             close(rfd);
         }
     }
-    return ok;
+
+    y1_rtc_save_file(t);
+    g_rtc_base_epoch64  = t;
+    g_rtc_base_mono_sec = y1_rtc_mono_sec();
+    g_rtc_use_mono      = (!sys_ok || t > Y1_RTC_INT32_MAX);
+    g_rtc_synced        = true;
+    return ok || g_rtc_use_mono;
+}
+
+int64_t y1_rtc_get_time(void)
+{
+    if (!g_rtc_synced) {
+        g_rtc_synced = true;
+        int64_t sys_t  = (int64_t)time(NULL);
+        int64_t hw_t   = y1_rtc_read_hw();
+        int64_t file_t = y1_rtc_load_file();
+
+        int64_t best_t = sys_t;
+        if (hw_t > best_t)
+            best_t = hw_t;
+        if (file_t > best_t)
+            best_t = file_t;
+
+        if (best_t >= Y1_RTC_MIN_VALID_EPOCH && best_t != sys_t) {
+            struct timeval tv = { .tv_sec = (time_t)best_t, .tv_usec = 0 };
+            if (settimeofday(&tv, NULL) == 0 && best_t <= Y1_RTC_INT32_MAX) {
+                g_rtc_use_mono = false;
+            } else {
+                g_rtc_base_epoch64  = best_t;
+                g_rtc_base_mono_sec = y1_rtc_mono_sec();
+                g_rtc_use_mono      = true;
+            }
+        }
+    }
+
+    if (g_rtc_use_mono) {
+        int64_t delta = y1_rtc_mono_sec() - g_rtc_base_mono_sec;
+        if (delta < 0)
+            delta = 0;
+        return g_rtc_base_epoch64 + delta;
+    }
+
+    return (int64_t)time(NULL);
 }
 
 bool y1_usb_sync_clock_from_sdcard(void)
 {
-    time_t now = time(NULL);
-    time_t best_mtime = 0;
+    int64_t now = y1_rtc_get_time();
+    int64_t best_mtime = 0;
 
     static const char * const probe_paths[] = {
         "/mnt/sdcard",
@@ -547,8 +669,8 @@ bool y1_usb_sync_clock_from_sdcard(void)
 
     for (size_t i = 0; i < sizeof(probe_paths) / sizeof(probe_paths[0]); i++) {
         struct stat st;
-        if (stat(probe_paths[i], &st) == 0 && st.st_mtime > best_mtime)
-            best_mtime = st.st_mtime;
+        if (stat(probe_paths[i], &st) == 0 && (int64_t)st.st_mtime > best_mtime)
+            best_mtime = (int64_t)st.st_mtime;
     }
 
     DIR *d = opendir("/mnt/sdcard");
@@ -560,13 +682,13 @@ bool y1_usb_sync_clock_from_sdcard(void)
                 continue;
             snprintf(full, sizeof(full), "/mnt/sdcard/%s", ent->d_name);
             struct stat st;
-            if (stat(full, &st) == 0 && st.st_mtime > best_mtime)
-                best_mtime = st.st_mtime;
+            if (stat(full, &st) == 0 && (int64_t)st.st_mtime > best_mtime)
+                best_mtime = (int64_t)st.st_mtime;
         }
         closedir(d);
     }
 
-    if (best_mtime >= 1700000000L && best_mtime > now)
+    if (best_mtime >= 1700000000LL && best_mtime > now)
         return y1_rtc_set_time(best_mtime);
 
     return false;

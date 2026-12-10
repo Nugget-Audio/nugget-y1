@@ -999,6 +999,15 @@ void y1_input_set_touch_scanning(bool enabled)
     }
 }
 
+static uint64_t g_jack_insert_ms = 0;
+
+static uint64_t jack_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
 int y1_jack_get_raw_state(void)
 {
     if (g_h2w_fd < 0) {
@@ -1013,7 +1022,17 @@ int y1_jack_get_raw_state(void)
             int state = 0;
             if (sscanf(buf, "%d", &state) == 1) {
                 if (state != g_h2w_raw_state) {
+                    int prev = g_h2w_raw_state;
                     g_h2w_raw_state = state;
+                    if (state > 0 && prev <= 0) {
+                        uint64_t now = jack_now_ms();
+                        /* If already plugged in at first probe (prev < 0), mark settled;
+                         * if newly inserted (prev == 0), start 1s settle timer. */
+                        g_jack_insert_ms = (prev < 0 && now >= 2000ULL) ? (now - 2000ULL) : now;
+                    } else if (state == 0) {
+                        g_jack_insert_ms = 0;
+                        y1_audio_on_jack_unplug();
+                    }
                     if (state == 1) {
                         /* 4-pole headset inserted: configure 11.7ms press/release debounce */
                         y1_pmic_tune_accdet_debounce();
@@ -1025,6 +1044,10 @@ int y1_jack_get_raw_state(void)
             close(g_h2w_fd);
             g_h2w_fd = -1;
         }
+    }
+    if (g_h2w_raw_state > 0 && g_jack_insert_ms != 0 &&
+        (jack_now_ms() - g_jack_insert_ms) >= 1000ULL) {
+        y1_audio_on_jack_settled();
     }
     return g_h2w_raw_state;
 }
@@ -1041,5 +1064,14 @@ bool y1_jack_has_mic(void)
 {
     int st = y1_jack_get_raw_state();
     return st == 1;
+}
+
+bool y1_jack_is_settled(uint32_t settle_ms)
+{
+    int st = y1_jack_get_raw_state();
+    if (st <= 0 || g_jack_insert_ms == 0)
+        return false;
+    uint64_t now = jack_now_ms();
+    return (now >= g_jack_insert_ms) && ((now - g_jack_insert_ms) >= (uint64_t)settle_ms);
 }
 

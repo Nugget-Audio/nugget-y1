@@ -396,6 +396,12 @@ static void apply_hw_volume(int vol_pct)
     if (vol_pct > 100) vol_pct = 100;
     int gain = volume_pct_to_hp_idx(vol_pct);
     y1_audio_set_hp_analog_gain(gain, gain);
+    y1_audio_set_fm_volume_cb(volume_pct_to_cb(vol_pct));
+    if (y1_fm_is_powered()) {
+        int fm_vol = (vol_pct == 0) ? 0 : ((vol_pct * 15 + 50) / 100);
+        if (fm_vol > 15) fm_vol = 15;
+        y1_fm_set_volume(fm_vol);
+    }
 }
 
 static int peek_next_pos_locked(void)
@@ -670,12 +676,12 @@ static void *audio_output_worker(void *arg)
         if (!playing || got == 0) {
             if (!playing) {
                 g_bt_pace_ns = 0;
-                if (y1_audio_is_open()) {
+                if (y1_audio_is_open() && !y1_fm_is_powered() && !y1_audio_get_transparency() && !y1_audio_rec_is_active()) {
                     y1_audio_set_dma_running(false);
                     y1_audio_close();
                     wired_sr = 0;
                 }
-                if (dma_active) {
+                if (dma_active && !y1_fm_is_powered() && !y1_audio_get_transparency() && !y1_audio_rec_is_active()) {
                     y1_audio_wake_lock(false);
                     y1_audio_set_deep_idle(true);
                     dma_active = false;

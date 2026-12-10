@@ -72,11 +72,24 @@ case "$APP" in
     configapp) TARGET="$ROOT_DIR/configapp/build/configapp" ;;
     meui)      TARGET="$ROOT_DIR/meui/build/meui" ;;
     rockbox)
-        if [ -x "$Y1_EMU_SDCARD/.rockbox/rockbox" ]; then
-            TARGET="$Y1_EMU_SDCARD/.rockbox/rockbox"
-        else
-            TARGET="$ROOT_DIR/../../!rockbox_fromsource/rockbox-master/rockbox-master/build_y1/rockbox"
-        fi
+        TARGET=""
+        for cand in \
+            "$Y1_EMU_SDCARD/.rockbox/rockbox" \
+            "$ROOT_DIR/dist/rockbox_sdcard/.rockbox/rockbox" \
+            "$HOME/.cache/y1_build/build_y1/rockbox" \
+            "$ROOT_DIR/../../!rockbox_fromsource/rockbox-master/rockbox-master/build_y1/rockbox"; do
+            if [ -f "$cand" ]; then
+                if [ -x "$cand" ]; then
+                    TARGET="$cand"
+                else
+                    cp "$cand" "$Y1_EMU_DIR/rockbox"
+                    chmod +x "$Y1_EMU_DIR/rockbox"
+                    TARGET="$Y1_EMU_DIR/rockbox"
+                fi
+                break
+            fi
+        done
+        [ -n "$TARGET" ] || TARGET="$ROOT_DIR/dist/rockbox_sdcard/.rockbox/rockbox"
         ;;
     rockbox-y2|y2)
         Y2_SD="/tmp/y2_emu_sd"

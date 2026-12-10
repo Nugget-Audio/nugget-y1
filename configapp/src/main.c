@@ -214,7 +214,7 @@ static void load_settings_conf(void)
  * ========================================================================= */
 static void load_datetime_from_sys(void)
 {
-    time_t now = time(NULL);
+    time_t now = (time_t)y1_rtc_get_time();
     struct tm *tm = localtime(&now);
     if (tm) {
         dt_year = tm->tm_year + 1900;
@@ -255,10 +255,11 @@ static void apply_datetime_to_rtc(void)
     t.tm_hour = hour24;
     t.tm_min = dt_minute;
     t.tm_sec = 0;
+    t.tm_isdst = -1;
 
     time_t epoch = mktime(&t);
     if (epoch != (time_t)-1)
-        y1_rtc_set_time(epoch);
+        y1_rtc_set_time((int64_t)epoch);
     show_toast(TR_ID(STR_DATE_TIME_SAVED_TO_RTC), 1400);
 }
 
@@ -1452,7 +1453,7 @@ static void dbg_append_file_tail(const char *label, const char *path, size_t max
 static void refresh_debug_info(void)
 {
     g_dbg_count = 0;
-    time_t now = time(NULL);
+    time_t now = (time_t)y1_rtc_get_time();
     struct tm tm_now;
     char date_iso[32] = "unknown";
     if (localtime_r(&now, &tm_now))
@@ -1681,7 +1682,7 @@ static void refresh_debug_info(void)
 static void act_save_debug_info(void)
 {
     refresh_debug_info();
-    time_t now = time(NULL);
+    time_t now = (time_t)y1_rtc_get_time();
     struct tm tm_now;
     char tag[32] = "00000000_000000";
     if (localtime_r(&now, &tm_now))
@@ -1729,7 +1730,7 @@ static struct cfg_item cpu_items[] = {
     { "cpu_mode",         STR_CPU_GOVERNOR_EN,     STR_CPU_GOVERNOR_KO,      STR_FREQUENCY_SCALING_POLICY_EN, STR_FREQUENCY_SCALING_POLICY_KO,   "cpu",     CFG_TYPE_CHOICE,   0, 5, 1, NULL, cpu_mode_choices, cpu_mode_choices_ko, 6, get_cpu_mode,     set_cpu_mode,     NULL, NULL },    { "dual_core",        STR_DUAL_CORE_EN,        STR_DUAL_CORE_KO,       STR_ENABLE_SECOND_CORTEX_A7_EN,  STR_ENABLE_SECOND_CORTEX_A7_KO, "cpu",     CFG_TYPE_TRISTATE, 0, 2, 1, NULL, NULL,             NULL,                0, get_dual_core,    set_dual_core,    NULL, NULL },    { "screen_off_clamp", STR_SCREEN_OFF_CLAMP_EN, STR_SCREEN_OFF_CLAMP_KO,  STR_CLAMP_TO_390MHZ_OFF_SCREEN_EN,STR_CLAMP_TO_390MHZ_OFF_SCREEN_KO,"sliders",CFG_TYPE_TRISTATE, 0, 2, 1, NULL, NULL,             NULL,                0, get_screen_clamp, set_screen_clamp, NULL, NULL },    { NULL,               STR_LIVE_CLOCK_EN,       STR_LIVE_CLOCK_KO,       STR_CURRENT_CPU_FREQUENCY_EN,    STR_CURRENT_CPU_FREQUENCY_KO,      "activity",CFG_TYPE_INFO,   0, 0, 0, NULL, NULL,             NULL,                0, NULL,             NULL,             info_cpu, NULL },};
 
 static struct cfg_item datetime_items[] = {
-    { NULL, STR_PREVIEW_EN,      STR_PREVIEW_KO, STR_PENDING_DATE_TIME_EN,   STR_PENDING_DATE_TIME_KO, "clock", CFG_TYPE_INFO,   0,    0,    0, NULL, NULL,         NULL,            0, NULL,           NULL,           info_dt_preview, NULL },    { NULL, STR_YEAR_EN,         STR_YEAR_KO,      STR_CALENDAR_YEAR_EN,         STR_CALENDAR_YEAR_KO,           "clock", CFG_TYPE_INT,    2020, 2040, 1, NULL, NULL,         NULL,            0, get_dt_year,    set_dt_year,    NULL, NULL },    { NULL, STR_MONTH_EN,        STR_MONTH_KO,        STR_MONTH_1_12_EN,        STR_MONTH_1_12_KO,         "clock", CFG_TYPE_INT,    1,    12,   1, NULL, NULL,         NULL,            0, get_dt_month,   set_dt_month,   NULL, NULL },    { NULL, STR_DAY_EN,          STR_DAY_KO,        STR_DAY_OF_MONTH_EN,          STR_DAY_OF_MONTH_KO,             "clock", CFG_TYPE_INT,    1,    31,   1, NULL, NULL,         NULL,            0, get_dt_day,     set_dt_day,     NULL, NULL },    { NULL, STR_AM_PM_EN,      STR_AM_PM_KO,STR_S_12_HOUR_PERIOD_EN,       STR_S_12_HOUR_PERIOD_KO,    "clock", CFG_TYPE_CHOICE, 0,    1,    1, NULL, ampm_choices, ampm_choices_ko, 2, get_dt_ampm,    set_dt_ampm,    NULL, NULL },    { NULL, STR_HOUR_EN,         STR_HOUR_KO,        STR_HOUR_1_12_EN,         STR_HOUR_1_12_KO,         "clock", CFG_TYPE_INT,    1,    12,   1, NULL, NULL,         NULL,            0, get_dt_hour12,  set_dt_hour12,  NULL, NULL },    { NULL, STR_MINUTE_EN,       STR_MINUTE_KO,        STR_MINUTE_0_59_EN,       STR_MINUTE_0_59_KO,         "clock", CFG_TYPE_INT,    0,    59,   1, NULL, NULL,         NULL,            0, get_dt_minute,  set_dt_minute,  NULL, NULL },    { NULL, STR_APPLY_TO_RTC_EN, STR_APPLY_TO_RTC_KO,STR_SAVE_TO_HARDWARE_CLOCK_EN,STR_SAVE_TO_HARDWARE_CLOCK_KO,"check", CFG_TYPE_ACTION, 0,    0,    0, NULL, NULL,         NULL,            0, NULL,           NULL,           NULL, apply_datetime_to_rtc },};
+    { NULL, STR_PREVIEW_EN,      STR_PREVIEW_KO, STR_PENDING_DATE_TIME_EN,   STR_PENDING_DATE_TIME_KO, "clock", CFG_TYPE_INFO,   0,    0,    0, NULL, NULL,         NULL,            0, NULL,           NULL,           info_dt_preview, NULL },    { NULL, STR_YEAR_EN,         STR_YEAR_KO,      STR_CALENDAR_YEAR_EN,         STR_CALENDAR_YEAR_KO,           "clock", CFG_TYPE_INT,    2020, 2099, 1, NULL, NULL,         NULL,            0, get_dt_year,    set_dt_year,    NULL, NULL },    { NULL, STR_MONTH_EN,        STR_MONTH_KO,        STR_MONTH_1_12_EN,        STR_MONTH_1_12_KO,         "clock", CFG_TYPE_INT,    1,    12,   1, NULL, NULL,         NULL,            0, get_dt_month,   set_dt_month,   NULL, NULL },    { NULL, STR_DAY_EN,          STR_DAY_KO,        STR_DAY_OF_MONTH_EN,          STR_DAY_OF_MONTH_KO,             "clock", CFG_TYPE_INT,    1,    31,   1, NULL, NULL,         NULL,            0, get_dt_day,     set_dt_day,     NULL, NULL },    { NULL, STR_AM_PM_EN,      STR_AM_PM_KO,STR_S_12_HOUR_PERIOD_EN,       STR_S_12_HOUR_PERIOD_KO,    "clock", CFG_TYPE_CHOICE, 0,    1,    1, NULL, ampm_choices, ampm_choices_ko, 2, get_dt_ampm,    set_dt_ampm,    NULL, NULL },    { NULL, STR_HOUR_EN,         STR_HOUR_KO,        STR_HOUR_1_12_EN,         STR_HOUR_1_12_KO,         "clock", CFG_TYPE_INT,    1,    12,   1, NULL, NULL,         NULL,            0, get_dt_hour12,  set_dt_hour12,  NULL, NULL },    { NULL, STR_MINUTE_EN,       STR_MINUTE_KO,        STR_MINUTE_0_59_EN,       STR_MINUTE_0_59_KO,         "clock", CFG_TYPE_INT,    0,    59,   1, NULL, NULL,         NULL,            0, get_dt_minute,  set_dt_minute,  NULL, NULL },    { NULL, STR_APPLY_TO_RTC_EN, STR_APPLY_TO_RTC_KO,STR_SAVE_TO_HARDWARE_CLOCK_EN,STR_SAVE_TO_HARDWARE_CLOCK_KO,"check", CFG_TYPE_ACTION, 0,    0,    0, NULL, NULL,         NULL,            0, NULL,           NULL,           NULL, apply_datetime_to_rtc },};
 
 static struct cfg_item bt_items[] = {
     { NULL,       STR_BLUETOOTH_RADIO_EN, STR_BLUETOOTH_RADIO_KO,  STR_POWER_MT6572_CONNSYS_RADIO_EN, STR_POWER_MT6572_CONNSYS_RADIO_KO,   "bluetooth",  CFG_TYPE_TOGGLE, 0, 1, 1, NULL, NULL,             NULL,             0, get_bt_enabled,  set_bt_enabled,  NULL, NULL },    { NULL,       STR_STATUS_EN,          STR_STATUS_KO,      STR_CURRENT_CONNECTION_STATE_EN,   STR_CURRENT_CONNECTION_STATE_KO,      "info",       CFG_TYPE_INFO,   0, 0, 0, NULL, NULL,             NULL,             0, NULL,            NULL,            info_bt_status, NULL },    { NULL,       STR_RECEIVER_MODE_EN,   STR_RECEIVER_MODE_KO,    STR_ACT_AS_BT_AUDIO_SINK_EN,       STR_ACT_AS_BT_AUDIO_SINK_KO,"radio",      CFG_TYPE_TOGGLE, 0, 1, 1, NULL, NULL,             NULL,             0, get_bt_receiver, set_bt_receiver, NULL, NULL },    { "bt_codec", STR_A2DP_CODEC_EN,      STR_A2DP_CODEC_KO,      STR_PREFERRED_AUDIO_CODEC_EN,      STR_PREFERRED_AUDIO_CODEC_KO,        "sliders",    CFG_TYPE_CHOICE, 0, 2, 1, NULL, bt_codec_choices, bt_codec_choices, 3, get_bt_codec,    set_bt_codec,    NULL, NULL },    { NULL,       STR_SCAN_DEVICES_EN,    STR_SCAN_DEVICES_KO,      STR_DISCOVER_NEARBY_AUDIO_SINKS_EN,STR_DISCOVER_NEARBY_AUDIO_SINKS_KO, "refresh-cw", CFG_TYPE_ACTION, 0, 0, 0, NULL, NULL,             NULL,             0, NULL,            NULL,            NULL, act_bt_scan },    { NULL,       STR_DISCONNECT_EN,      STR_DISCONNECT_KO,      STR_CLOSE_ACTIVE_BT_LINK_EN,       STR_CLOSE_ACTIVE_BT_LINK_KO,     "power",      CFG_TYPE_ACTION, 0, 0, 0, NULL, NULL,             NULL,             0, NULL,            NULL,            NULL, act_bt_disconnect },};
@@ -1967,7 +1968,7 @@ static const char *cfg_row_label(const struct cfg_page *pg, int idx)
 
 static void format_12h_clock(char *buf, size_t len)
 {
-    time_t now = time(NULL);
+    time_t now = (time_t)y1_rtc_get_time();
     struct tm *tm = localtime(&now);
     if (!tm) {
         snprintf(buf, len, "--:--");
@@ -3481,7 +3482,7 @@ static int cli_take_screenshot(const char *out_path)
         fflush(stdout);
     } else if (strcmp(out_path, "--zmodem") == 0 || strcmp(out_path, "-z") == 0) {
         char zname[64];
-        time_t now = time(NULL);
+        time_t now = (time_t)y1_rtc_get_time();
         struct tm *tm = localtime(&now);
         if (tm) {
             snprintf(zname, sizeof(zname), "shot_%04d%02d%02d_%02d%02d%02d.bmp",

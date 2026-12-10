@@ -19,6 +19,7 @@
 #include <dirent.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
+#include <pthread.h>
 
 #define SHARED_CONF_PATH "/mnt/sdcard/.system/configapp/settings.conf"
 #define MEUI_CONF_PATH   "/mnt/sdcard/.meui/meui.conf"
@@ -48,7 +49,9 @@ enum screen_id {
     SCR_BT_MENU,
     SCR_BT_PAIRED,
     SCR_BT_NEW,
-    SCR_BT_FORGET
+    SCR_BT_FORGET,
+    SCR_FM_RADIO,
+    SCR_VOICE_REC
 };
 
 static int  g_lang = 0;
@@ -70,6 +73,170 @@ static bool     g_usb_was_online = false;
 static bool     g_usb_active = false;
 static bool     g_usb_charge_only = false;
 static bool     g_jack_was_inserted = false;
+
+/* FM Radio state (via liby1) */
+static int  g_fm_freq_hz = 89100000;
+static bool g_fm_muted   = false;
+static int  g_fm_rssi    = 0;
+static bool g_fm_stereo  = false;
+
+static void fm_enter(void)
+{
+    if (y1_bt_is_receiver_mode())
+        y1_bt_set_receiver_mode(false);
+    player_pause();
+    player_wait_audio_closed(200);
+    g_fm_muted = false;
+    y1_fm_power(true);
+    y1_fm_set_mute(false);
+    y1_fm_tune(g_fm_freq_hz);
+    struct player_status pst;
+    player_get_status(&pst);
+    player_set_volume(pst.volume_pct);
+    g_fm_rssi = y1_fm_get_rssi();
+    g_fm_stereo = y1_fm_is_stereo();
+}
+
+static void fm_exit(void)
+{
+    if (y1_fm_is_powered()) {
+        y1_fm_power(false);
+    }
+    g_fm_muted = false;
+}
+
+/* Voice Recorder state & worker (48 kHz 16-bit stereo WAV via liby1) */
+static pthread_t        g_vrec_thread;
+static volatile bool    g_vrec_active   = false;
+static volatile bool    g_vrec_paused   = false;
+static volatile bool    g_vrec_stop_req = false;
+static volatile float   g_vrec_level    = 0.0f;
+static volatile uint32_t g_vrec_bytes   = 0;
+static int              g_vrec_gain_db  = 18;
+static char             g_vrec_path[256] = "";
+static char             g_vrec_last_name[96] = "";
+static bool             g_vrec_using_headset = false;
+
+static void write_wav_header(FILE *fp, uint32_t data_bytes, uint32_t sample_rate)
+{
+    uint32_t riff_size = 36 + data_bytes;
+    uint32_t byte_rate = sample_rate * 4;
+    uint16_t channels = 2, block_align = 4, bits = 16, fmt_pcm = 1;
+    uint32_t fmt_size = 16;
+    fseek(fp, 0, SEEK_SET);
+    fwrite("RIFF", 1, 4, fp);
+    fwrite(&riff_size, 4, 1, fp);
+    fwrite("WAVEfmt ", 1, 8, fp);
+    fwrite(&fmt_size, 4, 1, fp);
+    fwrite(&fmt_pcm, 2, 1, fp);
+    fwrite(&channels, 2, 1, fp);
+    fwrite(&sample_rate, 4, 1, fp);
+    fwrite(&byte_rate, 4, 1, fp);
+    fwrite(&block_align, 2, 1, fp);
+    fwrite(&bits, 2, 1, fp);
+    fwrite("data", 1, 4, fp);
+    fwrite(&data_bytes, 4, 1, fp);
+}
+
+static void *vrec_worker_fn(void *arg)
+{
+    (void)arg;
+    FILE *fp = fopen(g_vrec_path, "wb");
+    if (!fp) {
+        y1_audio_rec_stop();
+        g_vrec_active = false;
+        return NULL;
+    }
+    write_wav_header(fp, 0, 48000);
+
+    int16_t buf[2048];
+    uint32_t total_bytes = 0;
+    while (!g_vrec_stop_req) {
+        ssize_t n = y1_audio_rec_read(buf, sizeof(buf));
+        if (n <= 0) {
+            usleep(2000);
+            continue;
+        }
+        int peak = 0;
+        int samples = (int)(n / 2);
+        for (int i = 0; i < samples; i += 2) {
+            int av = buf[i] < 0 ? -buf[i] : buf[i];
+            if (av > peak) peak = av;
+        }
+        float lvl = (float)peak / 16384.0f;
+        if (lvl > 1.0f) lvl = 1.0f;
+        g_vrec_level = g_vrec_level * 0.55f + lvl * 0.45f;
+
+        if (!g_vrec_paused) {
+            fwrite(buf, 1, (size_t)n, fp);
+            total_bytes += (uint32_t)n;
+            g_vrec_bytes = total_bytes;
+        }
+    }
+
+    write_wav_header(fp, total_bytes, 48000);
+    fflush(fp);
+    fsync(fileno(fp));
+    fclose(fp);
+    y1_audio_rec_stop();
+    g_vrec_level = 0.0f;
+    g_vrec_active = false;
+    return NULL;
+}
+
+static void vrec_start(void)
+{
+    if (g_vrec_active) return;
+    if (y1_bt_is_receiver_mode())
+        y1_bt_set_receiver_mode(false);
+    fm_exit();
+    player_pause();
+    player_wait_audio_closed(200);
+
+    mkdir("/mnt/sdcard/Recordings", 0777);
+    time_t now = (time_t)y1_rtc_get_time();
+    struct tm tm_now;
+    localtime_r(&now, &tm_now);
+    snprintf(g_vrec_last_name, sizeof(g_vrec_last_name),
+             "REC_%04d%02d%02d_%02d%02d%02d.wav",
+             tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday,
+             tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec);
+    snprintf(g_vrec_path, sizeof(g_vrec_path),
+             "/mnt/sdcard/Recordings/%s", g_vrec_last_name);
+
+    g_vrec_using_headset = y1_jack_has_mic();
+    enum y1_audio_rec_source src = g_vrec_using_headset
+        ? Y1_REC_SOURCE_HEADPHONE_MIC
+        : Y1_REC_SOURCE_INTERNAL_MIC;
+
+    if (!y1_audio_rec_start(src, 48000)) {
+        g_vrec_last_name[0] = '\0';
+        return;
+    }
+    y1_audio_set_recording_pga_db(g_vrec_gain_db);
+    g_vrec_bytes = 0;
+    g_vrec_level = 0.0f;
+    g_vrec_paused = false;
+    g_vrec_stop_req = false;
+    g_vrec_active = true;
+    if (pthread_create(&g_vrec_thread, NULL, vrec_worker_fn, NULL) != 0) {
+        y1_audio_rec_stop();
+        g_vrec_active = false;
+    }
+}
+
+static void show_toast(const char *msg, int dur_ms);
+
+static void vrec_stop(bool show_msg)
+{
+    if (!g_vrec_active) return;
+    g_vrec_stop_req = true;
+    pthread_join(g_vrec_thread, NULL);
+    g_vrec_paused = false;
+    g_vrec_level = 0.0f;
+    if (show_msg && g_vrec_last_name[0])
+        show_toast(TR_ID(STR_REC_SAVED), 1400);
+}
 
 /* MFB multi-click state */
 static int      g_mfb_clicks = 0;
@@ -1190,7 +1357,7 @@ static void exit_usb_mode(bool to_charge_only)
 
 static void format_clock(char *buf, size_t len)
 {
-    time_t now = time(NULL);
+    time_t now = (time_t)y1_rtc_get_time();
     struct tm *tm = localtime(&now);
     if (!tm) { snprintf(buf, len, "--:--"); return; }
     int h12 = tm->tm_hour % 12;
@@ -2907,6 +3074,129 @@ static void render_video_play(const struct player_status *st)
     }
 }
 
+static void render_fm_radio(const struct player_status *st, int ox)
+{
+    gfx_set_text_shadow(false);
+    draw_header(TR_ID(STR_FM_RADIO), "radio", st);
+
+    int cx = 18 + ox, cy = 66, cw = UI_W - 36, ch = UI_H - 80;
+    gfx_fill_round_rect(cx, cy, cw, ch, 28, COL_SURFACE);
+    gfx_stroke_round_rect(cx, cy, cw, ch, 28, 2, COL_BORDER_HI);
+
+    /* Large frequency readout */
+    char freq_str[32];
+    snprintf(freq_str, sizeof(freq_str), "%d.%d MHz",
+             g_fm_freq_hz / 1000000, (g_fm_freq_hz / 100000) % 10);
+    int fw = gfx_text_width(freq_str, 46.0f, UI_FONT_SEMIBOLD);
+    gfx_draw_text(cx + (cw - fw) / 2, cy + 28, freq_str, 46.0f, UI_FONT_SEMIBOLD, COL_TEXT);
+
+    /* Status line: Stereo/Mono, RSSI, Volume / Muted */
+    char status_str[96];
+    if (g_fm_muted) {
+        snprintf(status_str, sizeof(status_str), "%s  •  Vol %d%%",
+                 TR_ID(STR_FM_MUTED), st ? st->volume_pct : 50);
+    } else {
+        snprintf(status_str, sizeof(status_str), "%s  •  RSSI %d%%  •  Vol %d%%",
+                 g_fm_stereo ? TR_ID(STR_FM_STEREO) : TR_ID(STR_FM_MONO),
+                 g_fm_rssi, st ? st->volume_pct : 50);
+    }
+    int sw = gfx_text_width(status_str, 18.0f, UI_FONT_SEMIBOLD);
+    gfx_draw_text(cx + (cw - sw) / 2, cy + 94, status_str, 18.0f, UI_FONT_SEMIBOLD,
+                  g_fm_muted ? COL_TEXT_DIM : COL_ACCENT);
+
+    /* Analog-style FM tuning scale (87.5 .. 108.0 MHz) */
+    int bx = cx + 28, by = cy + 144, bw = cw - 56, bh = 10;
+    gfx_fill_round_rect(bx, by, bw, bh, 5, COL_SURFACE_HI);
+    float norm = (float)(g_fm_freq_hz - 87500000) / (float)(108000000 - 87500000);
+    if (norm < 0.0f) norm = 0.0f;
+    if (norm > 1.0f) norm = 1.0f;
+    int fill_w = (int)roundf(norm * (float)bw);
+    if (fill_w > 4)
+        gfx_fill_round_rect(bx, by, fill_w, bh, 5, COL_ACCENT);
+    int kx = bx + fill_w - 7;
+    if (kx < bx) kx = bx;
+    if (kx > bx + bw - 14) kx = bx + bw - 14;
+    gfx_fill_round_rect(kx, by - 5, 14, 20, 7, COL_TEXT);
+
+    gfx_draw_text(bx, by + 20, "87.5", 14.0f, UI_FONT_REGULAR, COL_TEXT_DIM);
+    int w108 = gfx_text_width("108.0", 14.0f, UI_FONT_REGULAR);
+    gfx_draw_text(bx + bw - w108, by + 20, "108.0", 14.0f, UI_FONT_REGULAR, COL_TEXT_DIM);
+
+    /* Control hint pill */
+    const char *hint = TR_ID(STR_FM_HINT);
+    int hw = gfx_text_width(hint, 16.5f, UI_FONT_REGULAR);
+    int pw = hw + 28;
+    if (pw > cw - 24) pw = cw - 24;
+    int px = cx + (cw - pw) / 2;
+    int py = cy + ch - 48;
+    gfx_fill_round_rect(px, py, pw, 34, 17, COL_SURFACE_HI);
+    gfx_draw_text_ellipsize(px + 14, py + 7, pw - 28, hint, 16.5f, UI_FONT_REGULAR, COL_TEXT_DIM);
+}
+
+static void render_voice_rec(const struct player_status *st, int ox)
+{
+    gfx_set_text_shadow(false);
+    draw_header(TR_ID(STR_VOICE_RECORDER), "mic", st);
+
+    int cx = 18 + ox, cy = 66, cw = UI_W - 36, ch = UI_H - 80;
+    gfx_fill_round_rect(cx, cy, cw, ch, 28, COL_SURFACE);
+    gfx_stroke_round_rect(cx, cy, cw, ch, 28, 2, COL_BORDER_HI);
+
+    /* Elapsed recording timer (48 kHz * 4 bytes/frame = 192000 bytes/sec) */
+    uint32_t sec = g_vrec_bytes / 192000U;
+    char tstr[32];
+    snprintf(tstr, sizeof(tstr), "%02u:%02u", sec / 60U, sec % 60U);
+    int tw = gfx_text_width(tstr, 46.0f, UI_FONT_SEMIBOLD);
+    int tx = cx + (cw - tw) / 2;
+    if (g_vrec_active && !g_vrec_paused) {
+        gfx_fill_round_rect(tx - 25, cy + 45, 14, 14, 7, COL_DANGER);
+    }
+    gfx_draw_text(tx, cy + 24, tstr, 46.0f, UI_FONT_SEMIBOLD, COL_TEXT);
+
+    /* Status + Mic source + Gain */
+    bool hs_mic = g_vrec_active ? g_vrec_using_headset : y1_jack_has_mic();
+    const char *state_txt = !g_vrec_active ? TR_ID(STR_REC_READY)
+                            : (g_vrec_paused ? TR_ID(STR_REC_PAUSED) : TR_ID(STR_REC_RECORDING));
+    char status_str[96];
+    snprintf(status_str, sizeof(status_str), "%s  •  %s  •  +%d dB",
+             state_txt,
+             hs_mic ? TR_ID(STR_REC_HEADSET_MIC) : TR_ID(STR_REC_BUILTIN_MIC),
+             g_vrec_gain_db);
+    int sw = gfx_text_width(status_str, 17.5f, UI_FONT_SEMIBOLD);
+    gfx_draw_text(cx + (cw - sw) / 2, cy + 88, status_str, 17.5f, UI_FONT_SEMIBOLD,
+                  (g_vrec_active && !g_vrec_paused) ? COL_DANGER : COL_ACCENT);
+
+    /* Live VU audio level meter */
+    int bx = cx + 28, by = cy + 132, bw = cw - 56, bh = 14;
+    gfx_fill_round_rect(bx, by, bw, bh, 7, COL_SURFACE_HI);
+    float lvl = g_vrec_active ? g_vrec_level : 0.0f;
+    if (lvl < 0.0f) lvl = 0.0f;
+    if (lvl > 1.0f) lvl = 1.0f;
+    int fill_w = (int)roundf(lvl * (float)bw);
+    if (fill_w > 6) {
+        uint32_t mcol = (lvl > 0.85f) ? COL_DANGER : ((lvl > 0.55f) ? COL_ACCENT : COL_SUCCESS);
+        gfx_fill_round_rect(bx, by, fill_w, bh, 7, mcol);
+    }
+
+    /* Last saved filename (or /Recordings path) */
+    if (g_vrec_last_name[0]) {
+        int nw = gfx_text_width(g_vrec_last_name, 14.5f, UI_FONT_REGULAR);
+        int nx = cx + (cw - nw) / 2;
+        if (nx < cx + 20) nx = cx + 20;
+        gfx_draw_text_ellipsize(nx, cy + 162, cw - 40, g_vrec_last_name, 14.5f, UI_FONT_REGULAR, COL_TEXT_DIM);
+    }
+
+    /* Control hint pill */
+    const char *hint = TR_ID(STR_REC_HINT);
+    int hw = gfx_text_width(hint, 16.0f, UI_FONT_REGULAR);
+    int pw = hw + 28;
+    if (pw > cw - 24) pw = cw - 24;
+    int px = cx + (cw - pw) / 2;
+    int py = cy + ch - 48;
+    gfx_fill_round_rect(px, py, pw, 34, 17, COL_SURFACE_HI);
+    gfx_draw_text_ellipsize(px + 14, py + 7, pw - 28, hint, 16.0f, UI_FONT_REGULAR, COL_TEXT_DIM);
+}
+
 static void render_current_frame(const struct player_status *st)
 {
     if (g_screen == SCR_VIDEO_PLAY && !g_usb_active) {
@@ -2930,6 +3220,8 @@ static void render_current_frame(const struct player_status *st)
         else if (g_screen == SCR_COVERFLOW) render_coverflow(st, ox);
         else if (g_screen == SCR_PHOTOS) render_photos_grid(st, ox);
         else if (g_screen == SCR_NOW_PLAYING) render_now_playing(st, ox);
+        else if (g_screen == SCR_FM_RADIO) render_fm_radio(st, ox);
+        else if (g_screen == SCR_VOICE_REC) render_voice_rec(st, ox);
         else if (g_screen == SCR_SEARCH) render_search_screen(st, ox);
         else render_list_screen(st, ox);
 
@@ -3136,7 +3428,38 @@ static void handle_short_select(const struct player_status *st)
             y1_bt_set_receiver_mode(true);
             push_screen(SCR_NOW_PLAYING);
         }
-        else if (g_home_sel == 12) push_screen(SCR_SETTINGS);
+        else if (g_home_sel == 12) {
+            fm_enter();
+            push_screen(SCR_FM_RADIO);
+        }
+        else if (g_home_sel == 13) {
+            fm_exit();
+            player_pause();
+            push_screen(SCR_VOICE_REC);
+        }
+        else if (g_home_sel == 14) push_screen(SCR_SETTINGS);
+        return;
+    }
+
+    if (g_screen == SCR_VOICE_REC) {
+        if (g_vrec_active)
+            vrec_stop(true);
+        else
+            vrec_start();
+        return;
+    }
+
+    if (g_screen == SCR_FM_RADIO) {
+        int found = y1_fm_seek(g_fm_freq_hz, true);
+        if (found >= 87500000 && found <= 108000000) {
+            g_fm_freq_hz = found;
+        } else {
+            g_fm_freq_hz += 100000;
+            if (g_fm_freq_hz > 108000000) g_fm_freq_hz = 87500000;
+            y1_fm_tune(g_fm_freq_hz);
+        }
+        g_fm_rssi = y1_fm_get_rssi();
+        g_fm_stereo = y1_fm_is_stereo();
         return;
     }
 
@@ -3410,6 +3733,57 @@ static void handle_non_select_button(uint32_t btn, int ev_value)
         } else if (btn == Y1_BTN_LEFT) {
             col = (col + 9) % 10;
             g_search_sel = row * 10 + col;
+        }
+        return;
+    }
+
+    /* Voice Recorder screen intercepts Play (pause/resume), Wheel (mic gain), Select (start/stop), Menu (save & exit) */
+    if (g_screen == SCR_VOICE_REC) {
+        if (ev_value < 1) return;
+        if (btn == Y1_BTN_MENU) {
+            vrec_stop(true);
+            pop_screen();
+        } else if (btn == Y1_BTN_PLAY) {
+            if (g_vrec_active)
+                g_vrec_paused = !g_vrec_paused;
+        } else if (btn == Y1_BTN_SCROLL_FWD) {
+            if (g_vrec_gain_db < 30) g_vrec_gain_db += 6;
+            if (g_vrec_active) y1_audio_set_recording_pga_db(g_vrec_gain_db);
+        } else if (btn == Y1_BTN_SCROLL_BACK) {
+            if (g_vrec_gain_db > 0) g_vrec_gain_db -= 6;
+            if (g_vrec_active) y1_audio_set_recording_pga_db(g_vrec_gain_db);
+        } else if (btn == Y1_BTN_SELECT) {
+            struct player_status pst;
+            player_get_status(&pst);
+            handle_short_select(&pst);
+        }
+        return;
+    }
+
+    /* FM Radio screen intercepts Play (mute), Left/Right (tune), Wheel (volume), Menu (exit) */
+    if (g_screen == SCR_FM_RADIO) {
+        if (ev_value < 1) return;
+        if (btn == Y1_BTN_MENU) {
+            fm_exit();
+            pop_screen();
+        } else if (btn == Y1_BTN_PLAY) {
+            g_fm_muted = !g_fm_muted;
+            y1_fm_set_mute(g_fm_muted);
+        } else if (btn == Y1_BTN_LEFT || btn == Y1_BTN_RIGHT) {
+            g_fm_freq_hz += (btn == Y1_BTN_RIGHT) ? 100000 : -100000;
+            if (g_fm_freq_hz > 108000000) g_fm_freq_hz = 87500000;
+            if (g_fm_freq_hz < 87500000)  g_fm_freq_hz = 108000000;
+            y1_fm_tune(g_fm_freq_hz);
+            g_fm_rssi = y1_fm_get_rssi();
+            g_fm_stereo = y1_fm_is_stereo();
+        } else if (btn == Y1_BTN_SCROLL_FWD) {
+            request_volume_delta(g_vol_step);
+        } else if (btn == Y1_BTN_SCROLL_BACK) {
+            request_volume_delta(-g_vol_step);
+        } else if (btn == Y1_BTN_SELECT) {
+            struct player_status pst;
+            player_get_status(&pst);
+            handle_short_select(&pst);
         }
         return;
     }
@@ -4075,6 +4449,10 @@ int main(void)
         }
 
         /* 2. Screen Timeout check */
+        if (g_screen == SCR_VOICE_REC && g_vrec_active) {
+            g_last_activity_ms = tnow;
+            dirty = true;
+        }
         if (!g_screen_off && !g_usb_active && g_screen_timeout_sec > 0 &&
             tnow >= g_last_activity_ms &&
             (tnow - g_last_activity_ms >= (uint64_t)g_screen_timeout_sec * 1000ULL)) {
@@ -4225,7 +4603,7 @@ int main(void)
                 dirty = true;
             }
         }
-        time_t wt = time(NULL);
+        time_t wt = (time_t)y1_rtc_get_time();
         struct tm *wtm = localtime(&wt);
         if (wtm && wtm->tm_min != last_min) {
             last_min = wtm->tm_min;
@@ -4253,6 +4631,8 @@ int main(void)
     }
 
     save_resume_state();
+    vrec_stop(false);
+    fm_exit();
     if (g_usb_active) y1_usb_detach_mass_storage();
     album_art_shutdown();
     photos_shutdown();

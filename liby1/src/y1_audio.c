@@ -29,10 +29,10 @@
 #define SET_EARPIECE_OFF         0x400443a7
 #define AUDDRV_ALLOCATE_DL1_BUF  0xc0044310
 #define AUDDRV_FREE_DL1_BUF      0xc0044311
-#define AUDDRV_ALLOCATE_VUL_BUF  0xc0044314
-#define AUDDRV_FREE_VUL_BUF      0xc0044315
-#define AUDDRV_ALLOCATE_AWB_BUF  0xc004431a
-#define AUDDRV_FREE_AWB_BUF      0xc004431b
+#define AUDDRV_ALLOCATE_AWB_BUF  0xc0044314
+#define AUDDRV_FREE_AWB_BUF      0xc0044315
+#define AUDDRV_ALLOCATE_VUL_BUF  0xc0044316
+#define AUDDRV_FREE_VUL_BUF      0xc0044317
 #define FREE_MEMIF_BUF           0xc004431f
 #define SET_MEMIF_FP             0xc0044320
 #define FREE_MEMIF_FP            0xc0044321
@@ -44,8 +44,8 @@
 #define AUD_DRV_FM_I2S_OFF       0xc0044360
 #define AUD_DRV_FM_I2S_ON        0xc0044362
 
-#define MEM_TYPE_VUL             5
-#define MEM_TYPE_AWB             6
+#define MEM_TYPE_VUL             2
+#define MEM_TYPE_AWB             5
 
 #define MT6323_AUDTOP_CON5       0x070a
 
@@ -869,44 +869,74 @@ void y1_audio_wake_lock(bool hold)
     pthread_mutex_unlock(&wl_mtx);
 }
 
+static unsigned long rec_sample_rate = 48000;
+
+static void pmic_configure_ul_locked(int fd, unsigned long sampr)
+{
+    uint32_t ul_newif = (sampr == 48000) ? 3U : 1U;
+    uint32_t ul_rate_bit = (sampr == 48000) ? 0x0010U : 0x0000U;
+
+    pmic_enable_audio_clocks_locked(fd);
+    set_anareg(fd, 0x4028, 0x302fU | (ul_newif << 10), 0xffffU); /* AFE_PMIC_NEWIF_CFG2 */
+    set_anareg(fd, 0x4002, ul_rate_bit, 0x0010U);                /* ABB_AFE_CON1 bit 4 (UL rate) */
+    top_ctl_trigger(fd);
+    set_anareg(fd, 0x4000, 0x0003U, 0x0003U);                    /* ABB_AFE_CON0: AFE_ON | UL_ON */
+}
+
 void y1_audio_enable_recording_path(enum y1_audio_rec_source source)
 {
     if (eac_fd < 0)
         return;
 
-    set_anareg(eac_fd, 0x106, 1, 0xffff);
+    pmic_enable_audio_clocks_locked(eac_fd);
 
     if (source == Y1_REC_SOURCE_LINE_FM) {
-        set_anareg(eac_fd, 0x700, 0x0000, 0x0006); /* Mic biases off */
-        set_anareg(eac_fd, 0x704, 0x0010, 0x0030); /* Line-in ADC mux */
-        set_anareg(eac_fd, 0x710, 0x0008, 0x0008);
-        set_anareg(eac_fd, 0x4014, 1, 1);
-        top_ctl_trigger(eac_fd);
+        /* Digital FM I2S enters AFE directly via I00/I01; no analog mic preamp needed */
         return;
     }
 
+    /* Exact MT6323 analog uplink power-up sequence (from stock AudioMachineDevice::AnalogOpen) */
+    set_anareg(eac_fd, 0x0700, 0x7800U, 0x7f80U); /* AUDTOP_CON0: enable preamp/ADC analog blocks */
+    set_anareg(eac_fd, 0x0704, 0x00f0U, 0x00ffU); /* AUDTOP_CON2: enable ADC modulators */
+    set_anareg(eac_fd, 0x0702, 0x0200U, 0x0700U); /* AUDTOP_CON1: PREAMPR default gain (+18 dB) */
+    set_anareg(eac_fd, 0x0700, 0x0020U, 0x0070U); /* AUDTOP_CON0: PREAMPL default gain (+18 dB) */
+    set_anareg(eac_fd, 0x0710, 0x0008U, 0x0008U); /* AUDTOP_CON8: MICBIAS ON (bit 3) */
+    set_anareg(eac_fd, 0x0700, 0x0180U, 0x0180U); /* AUDTOP_CON0: enable PREAMPL/R */
+    set_anareg(eac_fd, 0x0704, 0x0003U, 0x0003U); /* AUDTOP_CON2: ADCL/ADCR ON */
+
+    /* Select input mux (from stock AudioMachineDevice::AnalogSetMux) */
+    set_anareg(eac_fd, 0x0706, 0x0000U, 0x0300U); /* AUDTOP_CON3: normal mic mux */
     if (source == Y1_REC_SOURCE_HEADPHONE_MIC) {
-        /* Headphone TRRS Mic: ACC_MIC input, MICBIAS1 enable */
-        set_anareg(eac_fd, 0x700, 0x0004, 0x0006);
-        set_anareg(eac_fd, 0x704, 0x0005, 0x000f);
+        /* Switch MT6323 ACCDET from PWM polling (0x0007) to clean continuous DC
+         * MICBIAS1 (0x0070 = CMP_EN|VTH_EN|MBIAS_EN, PWM bits 0..2 cleared) so
+         * Apple EarPods and other CTIA headsets get noise-free DC bias while MFB stays active. */
+        set_anareg(eac_fd, 0x077e, 0x0070U, 0x0077U);
+        /* Headphone TRRS Mic: MUX_IN_MIC2 (AIN1) */
+        set_anareg(eac_fd, 0x0700, 0x0001U, 0x000fU); /* PREAMPL -> AIN1 */
+        set_anareg(eac_fd, 0x0702, 0x0010U, 0x00f0U); /* PREAMPR -> AIN1 */
     } else {
-        /* Built-in Main Mic: MIC_P1 input, MICBIAS0 enable */
-        set_anareg(eac_fd, 0x700, 0x0002, 0x0006);
-        set_anareg(eac_fd, 0x704, 0x0000, 0x000f);
+        /* Built-in Main Mic: MUX_IN_MIC1 (AIN0) */
+        set_anareg(eac_fd, 0x0700, 0x0000U, 0x000fU); /* PREAMPL -> AIN0 */
+        set_anareg(eac_fd, 0x0702, 0x0000U, 0x00f0U); /* PREAMPR -> AIN0 */
     }
-    set_anareg(eac_fd, 0x700, 0x0100, 0x0100);
-    set_anareg(eac_fd, 0x702, 0x1000, 0x1000);
-    set_anareg(eac_fd, 0x710, 0x0008, 0x0008);
-    set_anareg(eac_fd, 0x4014, 1, 1);
-    top_ctl_trigger(eac_fd);
+
+    pmic_configure_ul_locked(eac_fd, rec_sample_rate);
 }
 
 void y1_audio_disable_recording_path(void)
 {
     if (eac_fd < 0)
         return;
-    set_anareg(eac_fd, 0x700, 0x0000, 0x0106);
-    set_anareg(eac_fd, 0x702, 0x0000, 0x1000);
+    /* Only disable uplink ADC/Preamp/MICBIAS bits; preserve shared AUDTOP_CON0
+     * (0x7800) & AUDTOP_CON2 (0x00f0) analog VREF/bias needed by the DL DAC
+     * and headphone amplifier so playback audio is never disrupted. */
+    set_anareg(eac_fd, 0x4000, 0x0000U, 0x0002U); /* ABB_AFE_CON0: UL_ON OFF */
+    set_anareg(eac_fd, 0x0704, 0x0000U, 0x0003U); /* AUDTOP_CON2: ADCL/ADCR OFF */
+    set_anareg(eac_fd, 0x0700, 0x0000U, 0x0180U); /* AUDTOP_CON0: PREAMPL/R OFF */
+    set_anareg(eac_fd, 0x0710, 0x0000U, 0x0008U); /* AUDTOP_CON8: MICBIAS OFF */
+    /* Restore low-power ACCDET PWM polling if a 4-pole headset is still inserted */
+    if (y1_jack_has_mic())
+        set_anareg(eac_fd, 0x077e, 0x0007U, 0x0077U);
     top_ctl_trigger(eac_fd);
 }
 
@@ -914,23 +944,33 @@ void y1_audio_set_recording_pga_db(int gain_db)
 {
     if (eac_fd < 0)
         return;
-    uint32_t pga = (uint32_t)((gain_db / 6) & 0x7);
-    set_anareg(eac_fd, 0x702, pga << 8, 0x0700);
-    set_anareg(eac_fd, 0x700, pga << 4, 0x0070);
+    /* Hardware-verified on MT6323 silicon: 0 = 0 dB .. 5 = +30 dB (6 dB/step; 6 saturates, 7 mutes).
+     * PREAMPL gain is AUDTOP_CON0 bits [6:4] (0x0070); PREAMPR gain is AUDTOP_CON1 bits [10:8] (0x0700). */
+    int step = gain_db / 6;
+    if (step < 0) step = 0;
+    if (step > 5) step = 5;
+    uint32_t hw_code = (uint32_t)step;
+    set_anareg(eac_fd, 0x0700, hw_code << 4, 0x0070U);
+    set_anareg(eac_fd, 0x0702, hw_code << 8, 0x0700U);
 }
 
 static bool rec_active = false;
 static int  rec_mem_type = -1;
 static int  rec_fd = -1;
+static int32_t rec_hpf_prev_x = 0;
+static int32_t rec_hpf_prev_y = 0;
+static int32_t rec_lpf_prev_y = 0;
 
-static uint32_t calc_ul_rate_code(unsigned long sampr)
+static uint32_t calc_ul_src_mode(unsigned long sampr)
 {
+    /* Exact MT6572 AFE_ADDA_UL_SRC_CON0 bits [20:17] (L+R UL voice mode):
+     * 8k -> 0x00000, 16k -> 0xa0000, 32k -> 0x140000, 48k -> 0x1e0000 */
     switch (sampr) {
-        case 8000:  return 0;
-        case 16000: return 1;
-        case 32000: return 2;
-        case 48000: return 3;
-        default:    return 3; /* 48 kHz */
+        case 8000:  return 0x000000U;
+        case 16000: return 0x0a0000U;
+        case 32000: return 0x140000U;
+        case 48000: return 0x1e0000U;
+        default:    return 0x1e0000U;
     }
 }
 
@@ -967,27 +1007,35 @@ bool y1_audio_rec_start(enum y1_audio_rec_source source, unsigned long sample_ra
 
     audio_clocks(1);
     set_afereg(eac_fd, 0x10, 1, 1); /* AFE_ON */
+    rec_sample_rate = sample_rate;
+    rec_hpf_prev_x = 0;
+    rec_hpf_prev_y = 0;
+    rec_lpf_prev_y = 0;
 
     if (source == Y1_REC_SOURCE_LINE_FM) {
+        uint32_t awb_mode = calc_irq_rate_code(sample_rate);
         rec_mem_type = MEM_TYPE_AWB;
         ioctl(rec_fd, AUDDRV_ALLOCATE_AWB_BUF, 0x8000);
-        set_afereg(eac_fd, 0x38, 1 << 6, 1 << 6);   /* AFE_CONN5: I2S_IN_L -> AWB_L */
-        set_afereg(eac_fd, 0x3c, 1 << 7, 1 << 7);   /* AFE_CONN6: I2S_IN_R -> AWB_R */
-        set_afereg(eac_fd, 0x14, 1 << 6, 1 << 6);   /* AFE_DAC_CON0: AWB_ON */
+        set_afereg(eac_fd, 0x28, (1U << 16) | (1U << 22), (1U << 16) | (1U << 22)); /* AFE_CONN2: I00->O05, I01->O06 */
+        set_afereg(eac_fd, 0x14, (awb_mode << 12), (0xfU << 12)); /* AFE_DAC_CON1: AWB_MODE */
+        set_afereg(eac_fd, 0x10, 1U << 6, 1U << 6);   /* AFE_DAC_CON0: AWB_ON */
         y1_audio_enable_recording_path(source);
     } else {
-        uint32_t ul_code = calc_ul_rate_code(sample_rate);
+        uint32_t ul_src_mode = calc_ul_src_mode(sample_rate);
+        uint32_t newif_cfg1 = (sample_rate == 48000) ? 0x0c00U : 0x0400U;
+        uint32_t vul_mode = calc_irq_rate_code(sample_rate);
         rec_mem_type = MEM_TYPE_VUL;
         ioctl(rec_fd, AUDDRV_ALLOCATE_VUL_BUF, 0x8000);
 
         /* Enable AFE Uplink ADC & route ADDA UL L/R -> VUL (I03->O09, I04->O10 via 0x02c) */
-        set_afereg(eac_fd, 0x120, 0, 1);            /* AFE_ADDA_TOP_CON0: internal ADC */
-        set_afereg(eac_fd, 0x138, 0x03f87201U, ~0U);/* AFE_ADDA_NEWIF_CFG0 */
-        set_afereg(eac_fd, 0x13c, 0x400U, 0xc00U);  /* AFE_ADDA_NEWIF_CFG1 */
-        set_afereg(eac_fd, 0x114, (ul_code << 17) | 1U, 0x1e0001U); /* AFE_ADDA_UL_SRC_CON0: UL_SRC_ON */
-        set_afereg(eac_fd, 0x124, 1, 1);            /* AFE_ADDA_UL_DL_CON0: ADDA_AFE_ON */
-        set_afereg(eac_fd, 0x02c, (1U << 0) | (1U << 3), (1U << 0) | (1U << 3)); /* ADDA_UL L/R -> VUL L/R */
-        set_afereg(eac_fd, 0x14, (ul_code << 16) | (1 << 3), (0x3 << 16) | (1 << 3)); /* VUL_MODE + VUL_ON */
+        set_afereg(eac_fd, 0x120, 0, 1);                     /* AFE_ADDA_TOP_CON0: internal ADC */
+        set_afereg(eac_fd, 0x114, ul_src_mode | 1U, 0x1e0001U); /* AFE_ADDA_UL_SRC_CON0: rate + ON */
+        set_afereg(eac_fd, 0x138, 0x03f87201U, ~0U);         /* AFE_ADDA_NEWIF_CFG0 */
+        set_afereg(eac_fd, 0x13c, newif_cfg1, 0x0c00U);      /* AFE_ADDA_NEWIF_CFG1 (0xc00 for 48k) */
+        set_afereg(eac_fd, 0x124, 1, 1);                     /* AFE_ADDA_UL_DL_CON0: ADDA_AFE_ON */
+        set_afereg(eac_fd, 0x02c, (1U << 0) | (1U << 3), (1U << 0) | (1U << 3)); /* ADDA_UL L (I03)->O09, R (I04)->O10 */
+        set_afereg(eac_fd, 0x14, (vul_mode << 16), (0xfU << 16)); /* AFE_DAC_CON1: VUL_MODE (0xA=48k) */
+        set_afereg(eac_fd, 0x10, (1U << 3), (1U << 3));           /* AFE_DAC_CON0: VUL_ON */
         y1_audio_enable_recording_path(source);
     }
 
@@ -1013,7 +1061,32 @@ ssize_t y1_audio_rec_read(void *pcm_stereo_s16, size_t bytes)
     int pr = poll(&pfd, 1, 50);
     if (pr <= 0)
         return -1;
-    return read(rec_fd, pcm_stereo_s16, bytes);
+    ssize_t n = read(rec_fd, pcm_stereo_s16, bytes);
+    if (n > 0 && rec_mem_type == MEM_TYPE_VUL) {
+        int16_t *s = (int16_t *)pcm_stereo_s16;
+        size_t frames = (size_t)n / 4;
+        /* 1st-order DC-blocking high-pass filter (~60 Hz @ 48 kHz) to strip DC offset
+         * & wind rumble, followed by a gentle 1-pole low-pass (~9 kHz) to tame static/hiss. */
+        int32_t px = rec_hpf_prev_x;
+        int32_t py = rec_hpf_prev_y;
+        int32_t lp = rec_lpf_prev_y;
+        for (size_t i = 0; i < frames; i++) {
+            int32_t x = s[i * 2];
+            int32_t y = x - px + ((py * 32450) >> 15);
+            px = x;
+            py = y;
+            lp = lp + (((y - lp) * 3) >> 2);
+            int32_t out = lp;
+            if (out > 32767) out = 32767;
+            else if (out < -32768) out = -32768;
+            s[i * 2]     = (int16_t)out;
+            s[i * 2 + 1] = (int16_t)out;
+        }
+        rec_hpf_prev_x = px;
+        rec_hpf_prev_y = py;
+        rec_lpf_prev_y = lp;
+    }
+    return n;
 }
 
 void y1_audio_rec_stop(void)
@@ -1024,9 +1097,10 @@ void y1_audio_rec_stop(void)
     if (eac_fd >= 0) {
         set_afereg(eac_fd, 0x3a0, 0, 1 << 1); /* Disable IRQ2 */
         if (rec_mem_type == MEM_TYPE_AWB) {
-            set_afereg(eac_fd, 0x14, 0, 1 << 6);
+            set_afereg(eac_fd, 0x10, 0, 1U << 6); /* AFE_DAC_CON0: AWB_ON off */
+            set_afereg(eac_fd, 0x28, 0, (1U << 16) | (1U << 22));
         } else if (rec_mem_type == MEM_TYPE_VUL) {
-            set_afereg(eac_fd, 0x14, 0, 1 << 3);
+            set_afereg(eac_fd, 0x10, 0, 1U << 3); /* AFE_DAC_CON0: VUL_ON off */
             set_afereg(eac_fd, 0x02c, 0, (1U << 0) | (1U << 3));
             set_afereg(eac_fd, 0x114, 0, 1);
         }
@@ -1048,10 +1122,49 @@ void y1_audio_rec_stop(void)
     y1_log("[liby1-audio] Recording stopped\n");
 }
 
+bool y1_audio_rec_is_active(void)
+{
+    return rec_active;
+}
+
+static bool fm_route_active = false;
+static uint32_t fm_gain2_target = 0x00080000U;
+
+static uint32_t fm_vol_cb_to_gain2(int vol_cb)
+{
+    /* Convert centibels (-740 = mute .. 0 = 0 dB) to MT6572 AFE_GAIN2_CON1 (0 .. 0x80000). */
+    static const uint32_t neg_db_q19[20] = {
+        524288, 467270, 416455, 371167, 330804, 294830, 262768, 234193, 208725, 186027,
+        165797, 147767, 131698, 117376, 104612,  93236,  83097,  74060,  66006,  58829
+    };
+    if (vol_cb <= -740)
+        return 0U;
+    if (vol_cb >= 0)
+        return 0x00080000U;
+    int neg_db = (-vol_cb) / 10;
+    if (neg_db > 74)
+        return 0U;
+    uint32_t g = neg_db_q19[neg_db % 20];
+    for (int d = neg_db / 20; d > 0; d--)
+        g /= 10;
+    return g;
+}
+
+void y1_audio_set_fm_volume_cb(int vol_cb)
+{
+    pthread_mutex_lock(&audio_mtx);
+    fm_gain2_target = fm_vol_cb_to_gain2(vol_cb);
+    if (eac_fd >= 0 && fm_route_active) {
+        set_afereg(eac_fd, 0x42c, fm_gain2_target, ~0U);
+    }
+    pthread_mutex_unlock(&audio_mtx);
+}
+
 void y1_audio_set_fm_route(bool enable)
 {
     pthread_mutex_lock(&audio_mtx);
     if (!enable && eac_fd < 0) {
+        fm_route_active = false;
         pthread_mutex_unlock(&audio_mtx);
         return;
     }
@@ -1063,34 +1176,233 @@ void y1_audio_set_fm_route(bool enable)
     const uint32_t conn_mask = (1U << 16) | (1U << 8) | (1U << 23) | (1U << 10);
 
     if (enable) {
+        if (!fm_route_active) {
+            audio_clocks(1);
+            fm_route_active = true;
+        }
         ioctl(eac_fd, AUD_DRV_FM_I2S_ON, 0);
 
-        /* Configure 2nd I2S In (MT6627 FM slave, 32-bit I2S) */
+        unsigned long out_rate = (current_sampr == 48000) ? 48000 : 44100;
+        uint32_t rate_code = (out_rate == 48000) ? 10U : 9U;
+        if (programmed_sampr != out_rate)
+            audio_set_sample_rate_locked(out_rate);
+
+        /* Ensure PMIC audio clocks & DL DAC path are active */
+        pmic_enable_audio_clocks_locked(eac_fd);
+        set_anareg(eac_fd, 0x4000, 0x0001U, 0x0001U);
+        set_anareg(eac_fd, 0x4014, 0x0001U, 0x0001U);
+        top_ctl_trigger(eac_fd);
+
+        /* Route FM 2nd I2S In -> HW Digital Gain 2 (O15/O16) -> DAC Out (I12/I13 -> O03/O04)
+         * Use sample_per_step=1 for fast (<5 ms), click-free hardware FM volume control. */
+        set_afereg(eac_fd, 0x24, 0, 1U << 16);
+        set_afereg(eac_fd, 0x28, 0, 1U << 1);
+        set_afereg(eac_fd, 0x438, conn_mask, conn_mask);
+        set_afereg(eac_fd, 0x428, (1U << 8) | (rate_code << 4), 0xfff0U);
+        set_afereg(eac_fd, 0x430, 0x0007c5e5U, ~0U); /* AFE_GAIN2_CON2 down step */
+        set_afereg(eac_fd, 0x434, 0x00083bcdU, ~0U); /* AFE_GAIN2_CON3 up step */
+        set_afereg(eac_fd, 0x42c, fm_gain2_target, ~0U);
+        set_afereg(eac_fd, 0x43c, fm_gain2_target, ~0U);
+        set_afereg(eac_fd, 0x428, 1, 1);             /* Enable HW Digital Gain 2 */
+
+        /* Configure 2nd I2S In (MT6627 FM 32 kHz slave, I2S format) */
         set_afereg(eac_fd, 0x18, 0x8000000cU, ~1U);
         set_afereg(eac_fd, 0x4c4, 0, 0x100U);
 
-        /* Route I00/I01 -> HW Digital Gain 2 (O15/O16) -> I2S Out (I12/I13 -> O03/O04) */
-        set_afereg(eac_fd, 0x438, conn_mask, conn_mask);
-        set_afereg(eac_fd, 0x428, (200U << 8) | (9U << 4), 0xfff0U);
-        set_afereg(eac_fd, 0x42c, 0x00080000U, ~0U); /* 0 dB FM digital gain */
-        set_afereg(eac_fd, 0x43c, 0, ~0U);
-        set_afereg(eac_fd, 0x428, 1, 1);             /* Enable HW Digital Gain 2 */
+        /* Configure & enable I2S ASRC (32 kHz FM slave -> 44.1/48 kHz AFE domain)
+         * Exact values from stock AudioDigitalControl::SetI2SASRCConfig + SetI2SASRCEnable */
+        set_afereg(eac_fd, 0x30, 0, 0x40000000U);                  /* AFE_CONN4 bit 30 = 0 (use ASRC) */
+        set_afereg(eac_fd, 0x14, (rate_code << 8), (0xfU << 8));   /* AFE_DAC_CON1: I2S_MODE */
+        set_afereg(eac_fd, 0x550, 0, 0x10000U);                    /* AFE_ASRC_CON13 bit 16 = 0 */
+        if (out_rate == 44100) {
+            set_afereg(eac_fd, 0x554, 0x00dc8000U, ~0U);           /* AFE_ASRC_CON14 */
+            set_afereg(eac_fd, 0x558, 0x00a00000U, ~0U);           /* AFE_ASRC_CON15 */
+            set_afereg(eac_fd, 0x560, 0x00001fbdU, ~0U);           /* AFE_ASRC_CON17 */
+        } else {
+            set_afereg(eac_fd, 0x554, 0x00600000U, ~0U);           /* AFE_ASRC_CON14 */
+            set_afereg(eac_fd, 0x558, 0x00400000U, ~0U);           /* AFE_ASRC_CON15 */
+            set_afereg(eac_fd, 0x560, 0x00000cb2U, ~0U);           /* AFE_ASRC_CON17 */
+        }
+        set_afereg(eac_fd, 0x55c, 0x00075987U, ~0U);               /* AFE_ASRC_CON16 */
+        set_afereg(eac_fd, 0x56c, 0x00001b00U, ~0U);               /* AFE_ASRC_CON20 */
 
-        /* Enable I2S DAC out, 2nd I2S In, and AFE master switch */
+        /* Enable I2S DAC out, 2nd I2S In, I2S ASRC, and AFE master switch */
         set_afereg(eac_fd, 0x108, 1, 1);
         set_afereg(eac_fd, 0x34, 1, 1);
         set_afereg(eac_fd, 0x124, 1, 1);
         set_afereg(eac_fd, 0x4c4, 0, 0x10U);
         set_afereg(eac_fd, 0x18, 1, 1);
+        set_afereg(eac_fd, 0x500, 0x41U, 0x41U);                   /* AFE_ASRC_CON0: ASM_ON | I2S_ASRC_ON */
         set_afereg(eac_fd, 0x10, 1, 1);
-        y1_log("[liby1-audio] FM I2S audio route enabled\n");
+        y1_logf("[liby1-audio] FM I2S + ASRC + GAIN2 audio route enabled (%lu Hz, gain=0x%x)\n",
+                out_rate, fm_gain2_target);
     } else {
+        set_afereg(eac_fd, 0x500, 0, 0x41U);
+        set_afereg(eac_fd, 0x30, 0x40000000U, 0x40000000U);
+        set_afereg(eac_fd, 0x24, 0, 1U << 16);
+        set_afereg(eac_fd, 0x28, 0, 1U << 1);
         set_afereg(eac_fd, 0x438, 0, conn_mask);
         set_afereg(eac_fd, 0x428, 0, 1);
         set_afereg(eac_fd, 0x18, 0, 1);
         ioctl(eac_fd, AUD_DRV_FM_I2S_OFF, 0);
+        if (fm_route_active) {
+            fm_route_active = false;
+            audio_clocks(0);
+        }
         y1_log("[liby1-audio] FM I2S audio route disabled\n");
     }
+    pthread_mutex_unlock(&audio_mtx);
+}
+
+static bool transparency_active = false;
+static bool transparency_restore_pending = false;
+static int  transparency_level_pct = 50;
+
+static void transparency_apply_gain_locked(int level_pct)
+{
+    if (level_pct < 0) level_pct = 0;
+    if (level_pct > 100) level_pct = 100;
+    transparency_level_pct = level_pct;
+    if (eac_fd < 0)
+        return;
+    if (level_pct == 0) {
+        /* 0% mutes the hardware hear-through interconnect cleanly */
+        set_afereg(eac_fd, 0x024, 0, (1U << 19));
+        set_afereg(eac_fd, 0x028, 0, (1U << 3));
+        return;
+    }
+    if (transparency_active) {
+        set_afereg(eac_fd, 0x024, (1U << 19), (1U << 19));
+        set_afereg(eac_fd, 0x028, (1U << 3),  (1U << 3));
+    }
+    /* Map 1..100% -> MT6323 Mic PGA code 1..5 (+6..+30 dB, verified on live MT6323 silicon:
+     * 0 = 0 dB, 5 = +30 dB max clean gain). */
+    int step = 1 + ((level_pct * 4 + 50) / 100);
+    if (step < 1) step = 1;
+    if (step > 5) step = 5;
+    uint32_t hw_code = (uint32_t)step;
+    set_anareg(eac_fd, 0x0700, hw_code << 4, 0x0070U); /* PREAMPL gain bits [6:4] */
+    set_anareg(eac_fd, 0x0702, hw_code << 8, 0x0700U); /* PREAMPR gain bits [10:8] */
+}
+
+bool y1_audio_set_transparency(bool enable, int level_pct)
+{
+    if (enable) {
+        /* Require headphones to be fully plugged in for at least 1 second to prevent
+         * loud jack-insertion pops/static when inserted halfway.
+         * Checked before locking audio_mtx because y1_jack_is_settled() may update ACCDET. */
+        if (!y1_jack_is_settled(1000)) {
+            y1_log("[liby1-audio] Transparency blocked: headphones not settled for 1s\n");
+            return false;
+        }
+    }
+
+    pthread_mutex_lock(&audio_mtx);
+    if (level_pct < 0) level_pct = 0;
+    if (level_pct > 100) level_pct = 100;
+    transparency_level_pct = level_pct;
+
+    if (enable) {
+        transparency_restore_pending = false;
+        /* Transparency Mode only supports wired earphones (not Bluetooth TX). */
+        if ((y1_bt_is_connected() && !y1_bt_is_receiver_mode()) ||
+            y1_bt_a2dp_is_streaming()) {
+            y1_log("[liby1-audio] Transparency blocked: Bluetooth connected\n");
+            pthread_mutex_unlock(&audio_mtx);
+            return false;
+        }
+        if (eac_fd < 0 && audio_open_locked(48000) < 0) {
+            pthread_mutex_unlock(&audio_mtx);
+            return false;
+        }
+        if (!transparency_active) {
+            audio_clocks(1);
+            rec_sample_rate = 48000;
+            /* Ensure AFE DL DAC pipeline & PMIC DL are clocked and enabled even when music is paused */
+            if (programmed_sampr != 48000)
+                audio_set_sample_rate_locked(48000);
+            set_anareg(eac_fd, 0x4000, 0x0001U, 0x0001U);
+            set_anareg(eac_fd, 0x4014, 0x0001U, 0x0001U);
+            set_afereg(eac_fd, 0x108, 1, 1);             /* AFE_ADDA_DL_SRC2_CON0 ON */
+            set_afereg(eac_fd, 0x34, 1, 1);              /* AFE_I2S_CON1 ON */
+            /* Enable AFE Uplink ADC (48 kHz) and route mono TRRS mic (I03)
+             * directly to both Left & Right headphone DAC outputs (O03 & O04)
+             * in hardware for sub-millisecond latency. */
+            set_afereg(eac_fd, 0x120, 0, 1);                /* AFE_ADDA_TOP_CON0: internal ADC */
+            set_afereg(eac_fd, 0x114, 0x1e0001U, 0x1e0001U);/* UL_SRC 48k (0x1e0000) + ON */
+            set_afereg(eac_fd, 0x138, 0x03f87201U, ~0U);    /* AFE_ADDA_NEWIF_CFG0 */
+            set_afereg(eac_fd, 0x13c, 0x0c00U, 0x0c00U);    /* AFE_ADDA_NEWIF_CFG1 (0xc00 for 48k) */
+            set_afereg(eac_fd, 0x124, 1, 1);                /* ADDA_AFE_ON */
+            set_afereg(eac_fd, 0x10, 1, 1);                 /* AFE_ON */
+            set_afereg(eac_fd, 0x024, (1U << 19), (1U << 19)); /* AFE_CONN1: I03 -> O03 (L) */
+            set_afereg(eac_fd, 0x028, (1U << 3),  (1U << 3));  /* AFE_CONN2: I03 -> O04 (R) */
+            y1_audio_enable_recording_path(y1_jack_has_mic()
+                                           ? Y1_REC_SOURCE_HEADPHONE_MIC
+                                           : Y1_REC_SOURCE_INTERNAL_MIC);
+            transparency_active = true;
+            y1_logf("[liby1-audio] Transparency Mode enabled (level=%d%%)\n", level_pct);
+        }
+        transparency_apply_gain_locked(level_pct);
+        pthread_mutex_unlock(&audio_mtx);
+        return true;
+    }
+
+    if (transparency_active && eac_fd >= 0) {
+        set_afereg(eac_fd, 0x024, 0, (1U << 19)); /* Disconnect I03 -> O03 */
+        set_afereg(eac_fd, 0x028, 0, (1U << 3));  /* Disconnect I03 -> O04 */
+        if (!rec_active) {
+            set_afereg(eac_fd, 0x114, 0, 1);      /* UL_SRC_ON off */
+            y1_audio_disable_recording_path();
+        }
+        audio_clocks(0);
+        y1_log("[liby1-audio] Transparency Mode disabled\n");
+    }
+    transparency_active = false;
+    transparency_restore_pending = false;
+    pthread_mutex_unlock(&audio_mtx);
+    return true;
+}
+
+void y1_audio_on_jack_unplug(void)
+{
+    pthread_mutex_lock(&audio_mtx);
+    if (transparency_active) {
+        if (eac_fd >= 0) {
+            set_afereg(eac_fd, 0x024, 0, (1U << 19)); /* Disconnect I03 -> O03 */
+            set_afereg(eac_fd, 0x028, 0, (1U << 3));  /* Disconnect I03 -> O04 */
+            if (!rec_active) {
+                set_afereg(eac_fd, 0x114, 0, 1);      /* UL_SRC_ON off */
+                y1_audio_disable_recording_path();
+            }
+            audio_clocks(0);
+        }
+        transparency_active = false;
+        transparency_restore_pending = true;
+        y1_log("[liby1-audio] Transparency Mode paused on headphone unplug (will restore after 1s settle)\n");
+    }
+    pthread_mutex_unlock(&audio_mtx);
+}
+
+void y1_audio_on_jack_settled(void)
+{
+    if (!transparency_restore_pending || transparency_active)
+        return;
+    transparency_restore_pending = false;
+    int vol = transparency_level_pct;
+    if (y1_audio_set_transparency(true, vol)) {
+        y1_logf("[liby1-audio] Transparency Mode restored after headphone settle (level=%d%%)\n", vol);
+    }
+}
+
+bool y1_audio_get_transparency(void)
+{
+    return transparency_active;
+}
+
+void y1_audio_set_transparency_volume(int level_pct)
+{
+    pthread_mutex_lock(&audio_mtx);
+    transparency_apply_gain_locked(level_pct);
     pthread_mutex_unlock(&audio_mtx);
 }
 

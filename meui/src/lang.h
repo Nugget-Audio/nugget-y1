@@ -23,6 +23,8 @@ static const struct home_entry k_home_items[] = {
     { "Search",             "검색",              "search" },
     { "Shuffle All",        "전체 랜덤 재생",    "shuffle" },
     { "Bluetooth Receiver", "블루투스 수신기",   "bluetooth" },
+    { "FM Radio",           "FM 라디오",         "radio" },
+    { "Voice Recorder",     "음성 녹음",         "mic" },
     { "Settings",           "설정",              "settings" },
 };
 
@@ -118,6 +120,32 @@ static inline const char *meui_ampm_ko(int pm)
 #define STR_SHUFFLE_KO "랜덤 재생"
 #define STR_REPEAT_EN "Repeat"
 #define STR_REPEAT_KO "반복 재생"
+#define STR_FM_RADIO_EN "FM Radio"
+#define STR_FM_RADIO_KO "FM 라디오"
+#define STR_FM_MUTED_EN "Muted"
+#define STR_FM_MUTED_KO "음소거"
+#define STR_FM_STEREO_EN "Stereo"
+#define STR_FM_STEREO_KO "스테레오"
+#define STR_FM_MONO_EN "Mono"
+#define STR_FM_MONO_KO "모노"
+#define STR_FM_HINT_EN "< / > Tune  •  OK Seek  •  Play Mute"
+#define STR_FM_HINT_KO "< / > 주파수  •  OK 탐색  •  재생 음소거"
+#define STR_VOICE_RECORDER_EN "Voice Recorder"
+#define STR_VOICE_RECORDER_KO "음성 녹음"
+#define STR_REC_READY_EN "Ready"
+#define STR_REC_READY_KO "준비됨"
+#define STR_REC_RECORDING_EN "Recording"
+#define STR_REC_RECORDING_KO "녹음 중"
+#define STR_REC_PAUSED_EN "Paused"
+#define STR_REC_PAUSED_KO "일시정지"
+#define STR_REC_SAVED_EN "Saved recording"
+#define STR_REC_SAVED_KO "녹음 저장됨"
+#define STR_REC_HEADSET_MIC_EN "Headset Mic"
+#define STR_REC_HEADSET_MIC_KO "이어폰 마이크"
+#define STR_REC_BUILTIN_MIC_EN "Built-in Mic"
+#define STR_REC_BUILTIN_MIC_KO "내장 마이크"
+#define STR_REC_HINT_EN "OK Start/Stop  •  Play Pause  •  Wheel Gain"
+#define STR_REC_HINT_KO "OK 시작/정지  •  재생 일시정지  •  휠 게인"
 #define STR_ONE_EN "One"
 #define STR_ONE_KO "한 곡"
 #define STR_ALL_EN "All"

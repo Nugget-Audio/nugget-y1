@@ -306,11 +306,12 @@ static uint16_t *rgb888_to_rgb565_thumb_cover(const uint8_t *src, int sw, int sh
 }
 
 #define THUMB_DISK_DIR   "/mnt/sdcard/.meui/photo_thumbs"
-#define THUMB_DISK_MAGIC 0x54484D31U
+#define THUMB_DISK_MAGIC 0x54484D32U
 
 struct thumb_disk_hdr {
     uint32_t magic;
-    uint32_t mtime;
+    uint32_t reserved;
+    int64_t  mtime;
     uint16_t w;
     uint16_t h;
 };
@@ -325,7 +326,7 @@ static void make_thumb_cache_path(const char *src_path, char *out, size_t out_sz
     snprintf(out, out_sz, "%s/%016llx.thmb", THUMB_DISK_DIR, (unsigned long long)h);
 }
 
-static uint16_t *try_load_disk_thumb(const char *src_path, uint32_t mtime)
+static uint16_t *try_load_disk_thumb(const char *src_path, int64_t mtime)
 {
     char tp[256];
     make_thumb_cache_path(src_path, tp, sizeof(tp));
@@ -349,7 +350,7 @@ static uint16_t *try_load_disk_thumb(const char *src_path, uint32_t mtime)
     return bmp;
 }
 
-static void save_disk_thumb(const char *src_path, uint32_t mtime, const uint16_t *bmp)
+static void save_disk_thumb(const char *src_path, int64_t mtime, const uint16_t *bmp)
 {
     mkdir("/mnt/sdcard/.meui", 0777);
     mkdir(THUMB_DISK_DIR, 0777);
@@ -357,7 +358,7 @@ static void save_disk_thumb(const char *src_path, uint32_t mtime, const uint16_t
     make_thumb_cache_path(src_path, tp, sizeof(tp));
     FILE *f = fopen(tp, "wb");
     if (!f) return;
-    struct thumb_disk_hdr hdr = { THUMB_DISK_MAGIC, mtime, THUMB_W, THUMB_H };
+    struct thumb_disk_hdr hdr = { THUMB_DISK_MAGIC, 0, mtime, THUMB_W, THUMB_H };
     fwrite(&hdr, sizeof(hdr), 1, f);
     fwrite(bmp, 1, (size_t)THUMB_W * (size_t)THUMB_H * 2, f);
     fclose(f);
@@ -459,7 +460,7 @@ const struct photo_bitmap *photos_get_thumb(int idx)
         if (!bmp) return NULL;
     } else {
         struct stat st;
-        uint32_t cur_mtime = (stat(g_photos[idx].path, &st) == 0) ? (uint32_t)st.st_mtime : 0;
+        int64_t cur_mtime = (stat(g_photos[idx].path, &st) == 0) ? (int64_t)st.st_mtime : 0;
         bmp = try_load_disk_thumb(g_photos[idx].path, cur_mtime);
         if (!bmp) {
             int sw = 0, sh = 0;

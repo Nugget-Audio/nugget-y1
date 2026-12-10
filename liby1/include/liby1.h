@@ -252,6 +252,7 @@ bool y1_wheel_button_allowed(uint32_t btn);
 int  y1_jack_get_raw_state(void);
 bool y1_jack_is_inserted(void);
 bool y1_jack_has_mic(void);
+bool y1_jack_is_settled(uint32_t settle_ms);
 
 /* =========================================================================
  * 5. Audio (MT6572 /dev/eac AFE + MT6323 PMIC DAC / Headphone Amp / ADC)
@@ -299,9 +300,20 @@ void y1_audio_set_recording_pga_db(int gain_db);
 bool y1_audio_rec_start(enum y1_audio_rec_source source, unsigned long sample_rate);
 ssize_t y1_audio_rec_read(void *pcm_stereo_s16, size_t bytes);
 void y1_audio_rec_stop(void);
+bool y1_audio_rec_is_active(void);
 
 /** Route MT6627 FM I2S / MRG audio to MT6572 AFE Downlink (headphones). */
 void y1_audio_set_fm_route(bool enable);
+/** Set FM digital gain in centibels (-740 = mute .. 0 = 0 dB). */
+void y1_audio_set_fm_volume_cb(int vol_cb);
+
+/** Low-latency hardware Transparency Mode (wired earphone TRRS mic -> headphone DAC).
+ *  Does not support Bluetooth; returns false if BT TX is connected or no wired headphones. */
+bool y1_audio_set_transparency(bool enable, int level_pct);
+bool y1_audio_get_transparency(void);
+void y1_audio_set_transparency_volume(int level_pct);
+void y1_audio_on_jack_unplug(void);
+void y1_audio_on_jack_settled(void);
 
 /** Direct MT6323 PMIC analog register & MT6572 AFE register access via /dev/eac. */
 int  y1_pmic_read_reg(uint32_t offset);
@@ -314,9 +326,11 @@ void y1_pmic_tune_accdet_debounce(void);
  * ========================================================================= */
 
 int  y1_fm_power(bool on);
+bool y1_fm_is_powered(void);
 int  y1_fm_tune(int freq_hz); /* e.g. 87500000 to 108000000 */
 int  y1_fm_seek(int freq_hz, bool up);
 int  y1_fm_get_freq(void);
+int  y1_fm_set_volume(int vol_0_15);
 int  y1_fm_set_mute(bool mute);
 bool y1_fm_is_muted(void);
 int  y1_fm_get_rssi(void);
@@ -335,7 +349,10 @@ bool y1_usb_check_host_ejected(void);
 bool y1_usb_reattach_if_ejected(void);
 bool y1_usb_is_serial_active(void);
 void y1_usb_tune_performance(bool enable);
-bool y1_rtc_set_time(time_t t);
+/* Set system clock, hardware RTC, and 64-bit persistent rtc.dat (Y2038-safe). */
+bool y1_rtc_set_time(int64_t t);
+/* Read current 64-bit Unix epoch seconds (Y2038-safe even on 32-bit Linux 3.4). */
+int64_t y1_rtc_get_time(void);
 bool y1_usb_sync_clock_from_sdcard(void);
 
 /* =========================================================================

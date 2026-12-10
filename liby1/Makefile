@@ -5,7 +5,7 @@ AR            := $(CROSS_COMPILE)ar
 STRIP         := $(CROSS_COMPILE)strip
 
 FDK_AAC_DIR := third_party/fdk-aac
-CFLAGS  ?= -O2 -Wall -Wextra -fPIC -Iinclude -Isrc -Isrc/sbc -I$(FDK_AAC_DIR)/include
+CFLAGS  ?= -O2 -Wall -Wextra -fPIC -D_FILE_OFFSET_BITS=64 -D_TIME_BITS=64 -Iinclude -Isrc -Isrc/sbc -I$(FDK_AAC_DIR)/include
 LDFLAGS ?= $(FDK_AAC_DIR)/lib/libfdk-aac.a -lpthread -lm
 
 BUILD_DIR := build
