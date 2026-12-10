@@ -494,11 +494,20 @@ bool gfx_has_custom_font(void)
     return g_custom_font_active;
 }
 
-#define WP_SHARP_PATH "/mnt/sdcard/.system/meui_wallpaper.raw"
-#define WP_BLUR_PATH  "/mnt/sdcard/.system/meui_wallpaper_blur.raw"
+#define WP_SHARP_PATH   "/mnt/sdcard/.system/meui_wallpaper.raw"
+#define WP_BLUR_PATH    "/mnt/sdcard/.system/meui_wallpaper_blur.raw"
+#define WP_PENDING_PATH "/mnt/sdcard/.system/pending_wallpaper.png"
+
+bool gfx_set_wallpaper_from_image(const char *path);
 
 static void load_saved_wallpaper(void)
 {
+    if (access(WP_PENDING_PATH, F_OK) == 0) {
+        if (gfx_set_wallpaper_from_image(WP_PENDING_PATH)) {
+            unlink(WP_PENDING_PATH);
+            return;
+        }
+    }
     size_t bytes = (size_t)UI_W * (size_t)UI_H * 4;
     FILE *fs = fopen(WP_SHARP_PATH, "rb");
     FILE *fb_f = fopen(WP_BLUR_PATH, "rb");

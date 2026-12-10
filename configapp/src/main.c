@@ -461,7 +461,7 @@ struct cfg_wp_entry {
     bool is_clear;
 };
 static bool                g_wp_open = false;
-static bool                g_picker_is_font = false;
+static int                 g_picker_mode = 0; /* 0 = Wallpaper, 1 = Font, 2 = Boot Screen */
 static char                g_wp_dir[256] = "/mnt/sdcard";
 static struct cfg_wp_entry g_wp_items[CFG_WP_MAX];
 static int                 g_wp_count = 0;
@@ -673,16 +673,23 @@ static void cfg_scan_wp_dir(const char *dir)
 {
     snprintf(g_wp_dir, sizeof(g_wp_dir), "%s", dir);
     g_wp_count = 0;
-    if (!g_picker_is_font && gfx_has_wallpaper() && g_wp_count < CFG_WP_MAX) {
+    if (g_picker_mode == 0 && gfx_has_wallpaper() && g_wp_count < CFG_WP_MAX) {
         snprintf(g_wp_items[g_wp_count].name, sizeof(g_wp_items[0].name), "%s",
                  TR_ID(STR_CLEAR_WALLPAPER));
         g_wp_items[g_wp_count].path[0] = '\0';
         g_wp_items[g_wp_count].is_dir = false;
         g_wp_items[g_wp_count].is_clear = true;
         g_wp_count++;
-    } else if (g_picker_is_font && gfx_has_custom_font() && g_wp_count < CFG_WP_MAX) {
+    } else if (g_picker_mode == 1 && gfx_has_custom_font() && g_wp_count < CFG_WP_MAX) {
         snprintf(g_wp_items[g_wp_count].name, sizeof(g_wp_items[0].name), "%s",
                  TR_ID(STR_RESET_DEFAULT_FONT));
+        g_wp_items[g_wp_count].path[0] = '\0';
+        g_wp_items[g_wp_count].is_dir = false;
+        g_wp_items[g_wp_count].is_clear = true;
+        g_wp_count++;
+    } else if (g_picker_mode == 2 && gfx_has_boot_screen() && g_wp_count < CFG_WP_MAX) {
+        snprintf(g_wp_items[g_wp_count].name, sizeof(g_wp_items[0].name), "%s",
+                 g_cfg.lang ? "기본 부팅 화면 복원" : "Reset Default Boot Screen");
         g_wp_items[g_wp_count].path[0] = '\0';
         g_wp_items[g_wp_count].is_dir = false;
         g_wp_items[g_wp_count].is_clear = true;
@@ -708,7 +715,7 @@ static void cfg_scan_wp_dir(const char *dir)
         snprintf(full, sizeof(full), "%s/%s", g_wp_dir, de->d_name);
         struct stat st;
         if (stat(full, &st) != 0) continue;
-        bool match = g_picker_is_font ? cfg_has_font_ext(de->d_name) : cfg_has_image_ext(de->d_name);
+        bool match = (g_picker_mode == 1) ? cfg_has_font_ext(de->d_name) : cfg_has_image_ext(de->d_name);
         if (S_ISDIR(st.st_mode) || (S_ISREG(st.st_mode) && match)) {
             snprintf(g_wp_items[g_wp_count].name, sizeof(g_wp_items[0].name), "%.127s", de->d_name);
             snprintf(g_wp_items[g_wp_count].path, sizeof(g_wp_items[0].path), "%.383s", full);
@@ -726,14 +733,21 @@ static void cfg_scan_wp_dir(const char *dir)
 
 static void act_open_wallpaper(void)
 {
-    g_picker_is_font = false;
+    g_picker_mode = 0;
+    cfg_scan_wp_dir("/mnt/sdcard");
+    g_wp_open = true;
+}
+
+static void act_open_boot_screen(void)
+{
+    g_picker_mode = 2;
     cfg_scan_wp_dir("/mnt/sdcard");
     g_wp_open = true;
 }
 
 static void act_open_font(void)
 {
-    g_picker_is_font = true;
+    g_picker_mode = 1;
     cfg_scan_wp_dir("/mnt/sdcard");
     g_wp_open = true;
 }
@@ -1717,7 +1731,7 @@ static struct cfg_item status_items[] = {
     { NULL, STR_BATTERY_EN,    STR_BATTERY_KO,    STR_CHARGE_LEVEL_VOLTAGE_EN, STR_CHARGE_LEVEL_VOLTAGE_KO,     "battery-charging", CFG_TYPE_INFO, 0, 0, 0, NULL, NULL, NULL, 0, NULL, NULL, info_battery, NULL },    { NULL, STR_POWER_DRAW_EN, STR_POWER_DRAW_KO,STR_CURRENT_USB_POWER_EN,    STR_CURRENT_USB_POWER_KO, "activity",         CFG_TYPE_INFO, 0, 0, 0, NULL, NULL, NULL, 0, NULL, NULL, info_current, NULL },    { NULL, STR_PROCESSOR_EN,  STR_PROCESSOR_KO,  STR_LIVE_CLOCK_CORE_COUNT_EN,STR_LIVE_CLOCK_CORE_COUNT_KO,   "cpu",              CFG_TYPE_INFO, 0, 0, 0, NULL, NULL, NULL, 0, NULL, NULL, info_cpu,     NULL },    { NULL, STR_MEMORY_EN,     STR_MEMORY_KO,    STR_SYSTEM_RAM_USAGE_EN,       STR_SYSTEM_RAM_USAGE_KO,  "sliders",          CFG_TYPE_INFO, 0, 0, 0, NULL, NULL, NULL, 0, NULL, NULL, info_memory,  NULL },    { NULL, STR_SD_STORAGE_EN, STR_SD_STORAGE_KO, STR_MICROSD_FREE_SPACE_EN,     STR_MICROSD_FREE_SPACE_KO,     "hard-drive",       CFG_TYPE_INFO, 0, 0, 0, NULL, NULL, NULL, 0, NULL, NULL, info_storage, NULL },    { NULL, STR_KERNEL_EN,     STR_KERNEL_KO,      STR_LINUX_KERNEL_VERSION_EN,   STR_LINUX_KERNEL_VERSION_KO,      "info",             CFG_TYPE_INFO, 0, 0, 0, NULL, NULL, NULL, 0, NULL, NULL, info_kernel,  NULL },    { NULL, STR_UPTIME_EN,     STR_UPTIME_KO, STR_TIME_SINCE_BOOT_EN,        STR_TIME_SINCE_BOOT_KO,     "refresh-cw",       CFG_TYPE_INFO, 0, 0, 0, NULL, NULL, NULL, 0, NULL, NULL, info_uptime,  NULL },};
 
 static struct cfg_item display_items[] = {
-    { "dark_mode",      STR_DARK_MODE_EN,        STR_DARK_MODE_KO,       STR_DARK_MEUI_COLOR_THEME_EN,     STR_DARK_MEUI_COLOR_THEME_KO,  "sliders", CFG_TYPE_TOGGLE, 0, 1,   1, NULL, NULL, NULL, 0, get_dark_mode,  set_dark_mode,  NULL, NULL },    { NULL,             STR_WALLPAPER_EN,        STR_WALLPAPER_KO,        STR_PNG_JPG_BACKGROUND_IMAGE_EN,STR_PNG_JPG_BACKGROUND_IMAGE_KO,  "image",   CFG_TYPE_ACTION, 0, 0,   0, NULL, NULL, NULL, 0, NULL,           NULL,           NULL, act_open_wallpaper },    { NULL,             STR_FONT_EN,             STR_FONT_KO,            STR_CUSTOM_TTF_OTF_UI_FONT_EN,  STR_CUSTOM_TTF_OTF_UI_FONT_KO,  "sliders", CFG_TYPE_ACTION, 0, 0,   0, NULL, NULL, NULL, 0, NULL,           NULL,           NULL, act_open_font },    { "brightness_pct", STR_BRIGHTNESS_EN,       STR_BRIGHTNESS_KO,       STR_BACKLIGHT_INTENSITY_EN,       STR_BACKLIGHT_INTENSITY_KO,     "sun",     CFG_TYPE_INT,    5, 100, 5, "%",  NULL, NULL, 0, get_brightness, set_brightness, NULL, NULL },    { "eco_mode",       STR_DISPLAY_ECO_MODE_EN, STR_DISPLAY_ECO_MODE_KO, STR_PANEL_LOW_POWER_MODE_EN,      STR_PANEL_LOW_POWER_MODE_KO,       "sliders", CFG_TYPE_TRISTATE, 0, 2,  1, NULL, NULL, NULL, 0, get_eco_mode,   set_eco_mode,   NULL, NULL },    { "touch_scan",     STR_TOUCH_WHEEL_EN,      STR_TOUCH_WHEEL_KO,         STR_CAPACITIVE_WHEEL_SCANNING_EN, STR_CAPACITIVE_WHEEL_SCANNING_KO,  "activity",CFG_TYPE_TRISTATE, 0, 2,  1, NULL, NULL, NULL, 0, get_touch_scan, set_touch_scan, NULL, NULL },    { "smooth_wheel",   "Smooth Clickwheel",     "부드러운 클릭휠",          "16-step capacitive pad wheel",   "16단계 정전식 패드 휠",            "disc",    CFG_TYPE_TOGGLE,   0, 1,  1, NULL, NULL, NULL, 0, get_smooth_wheel, set_smooth_wheel, NULL, NULL },    { "vibrate_ms",     STR_HAPTIC_DURATION_EN,  STR_HAPTIC_DURATION_KO,       STR_MOTOR_PULSE_LENGTH_EN,        STR_MOTOR_PULSE_LENGTH_KO,    "vibrate", CFG_TYPE_INT,    5, 100, 5, "ms", NULL, NULL, 0, get_vibrate_ms, set_vibrate_ms, NULL, NULL },    { NULL,             STR_TEST_HAPTICS_EN,     STR_TEST_HAPTICS_KO,     STR_TRIGGER_VIBRATION_PULSE_EN,   STR_TRIGGER_VIBRATION_PULSE_KO,"vibrate", CFG_TYPE_ACTION, 0, 0,   0, NULL, NULL, NULL, 0, NULL,           NULL,           NULL, act_vibrate_test },};
+    { "dark_mode",      STR_DARK_MODE_EN,        STR_DARK_MODE_KO,       STR_DARK_MEUI_COLOR_THEME_EN,     STR_DARK_MEUI_COLOR_THEME_KO,  "sliders", CFG_TYPE_TOGGLE, 0, 1,   1, NULL, NULL, NULL, 0, get_dark_mode,  set_dark_mode,  NULL, NULL },    { NULL,             STR_WALLPAPER_EN,        STR_WALLPAPER_KO,        STR_PNG_JPG_BACKGROUND_IMAGE_EN,STR_PNG_JPG_BACKGROUND_IMAGE_KO,  "image",   CFG_TYPE_ACTION, 0, 0,   0, NULL, NULL, NULL, 0, NULL,           NULL,           NULL, act_open_wallpaper },    { NULL,             "Boot Screen Image",     "부팅 화면 이미지",       "Custom boot splash (PNG/JPG)",  "사용자 지정 부팅 화면 (PNG/JPG)", "image",   CFG_TYPE_ACTION, 0, 0,   0, NULL, NULL, NULL, 0, NULL,           NULL,           NULL, act_open_boot_screen },    { NULL,             STR_FONT_EN,             STR_FONT_KO,            STR_CUSTOM_TTF_OTF_UI_FONT_EN,  STR_CUSTOM_TTF_OTF_UI_FONT_KO,  "sliders", CFG_TYPE_ACTION, 0, 0,   0, NULL, NULL, NULL, 0, NULL,           NULL,           NULL, act_open_font },    { "brightness_pct", STR_BRIGHTNESS_EN,       STR_BRIGHTNESS_KO,       STR_BACKLIGHT_INTENSITY_EN,       STR_BACKLIGHT_INTENSITY_KO,     "sun",     CFG_TYPE_INT,    5, 100, 5, "%",  NULL, NULL, 0, get_brightness, set_brightness, NULL, NULL },    { "eco_mode",       STR_DISPLAY_ECO_MODE_EN, STR_DISPLAY_ECO_MODE_KO, STR_PANEL_LOW_POWER_MODE_EN,      STR_PANEL_LOW_POWER_MODE_KO,       "sliders", CFG_TYPE_TRISTATE, 0, 2,  1, NULL, NULL, NULL, 0, get_eco_mode,   set_eco_mode,   NULL, NULL },    { "touch_scan",     STR_TOUCH_WHEEL_EN,      STR_TOUCH_WHEEL_KO,         STR_CAPACITIVE_WHEEL_SCANNING_EN, STR_CAPACITIVE_WHEEL_SCANNING_KO,  "activity",CFG_TYPE_TRISTATE, 0, 2,  1, NULL, NULL, NULL, 0, get_touch_scan, set_touch_scan, NULL, NULL },    { "smooth_wheel",   "Smooth Clickwheel",     "부드러운 클릭휠",          "16-step capacitive pad wheel",   "16단계 정전식 패드 휠",            "disc",    CFG_TYPE_TOGGLE,   0, 1,  1, NULL, NULL, NULL, 0, get_smooth_wheel, set_smooth_wheel, NULL, NULL },    { "vibrate_ms",     STR_HAPTIC_DURATION_EN,  STR_HAPTIC_DURATION_KO,       STR_MOTOR_PULSE_LENGTH_EN,        STR_MOTOR_PULSE_LENGTH_KO,    "vibrate", CFG_TYPE_INT,    5, 100, 5, "ms", NULL, NULL, 0, get_vibrate_ms, set_vibrate_ms, NULL, NULL },    { NULL,             STR_TEST_HAPTICS_EN,     STR_TEST_HAPTICS_KO,     STR_TRIGGER_VIBRATION_PULSE_EN,   STR_TRIGGER_VIBRATION_PULSE_KO,"vibrate", CFG_TYPE_ACTION, 0, 0,   0, NULL, NULL, NULL, 0, NULL,           NULL,           NULL, act_vibrate_test },};
 
 static struct cfg_item clickwheel_items[] = {
     { "wheel_touch_btn", "Touch Required for Button", "터치 후 버튼 입력",  "Require finger touch for wheel keys", "터치 중일 때만 휠 버튼 입력", "activity", CFG_TYPE_TOGGLE, 0, 1, 1, NULL, NULL, NULL, 0, get_wheel_touch_btn, set_wheel_touch_btn, NULL, NULL },
@@ -2862,8 +2876,10 @@ static void handle_osk_button(uint32_t btn)
 
 static void render_wp_picker(void)
 {
-    draw_header(g_picker_is_font ? TR_ID(STR_FONT) : TR_ID(STR_WALLPAPER),
-                g_picker_is_font ? "sliders" : "image");
+    const char *picker_title = (g_picker_mode == 1) ? TR_ID(STR_FONT)
+                             : (g_picker_mode == 2) ? (g_cfg.lang ? "부팅 화면 이미지" : "Boot Screen Image")
+                             : TR_ID(STR_WALLPAPER);
+    draw_header(picker_title, (g_picker_mode == 1) ? "sliders" : "image");
     int list_top = 60, row_h = 68, gap = 6, step = row_h + gap, visible = 4;
     if (g_wp_sel < g_wp_scroll) g_wp_scroll = g_wp_sel;
     if (g_wp_sel >= g_wp_scroll + visible) g_wp_scroll = g_wp_sel - visible + 1;
@@ -2889,7 +2905,7 @@ static void render_wp_picker(void)
             gfx_stroke_round_rect(x, y, w, row_h, r, 2, COL_BORDER_HI);
 
         const struct cfg_wp_entry *we = &g_wp_items[idx];
-        const char *wic = we->is_clear ? "trash-2" : (we->is_dir ? "folder" : (g_picker_is_font ? "sliders" : "image"));
+        const char *wic = we->is_clear ? "trash-2" : (we->is_dir ? "folder" : ((g_picker_mode == 1) ? "sliders" : "image"));
         uint32_t wcol = we->is_clear ? COL_DANGER : COL_TEXT;
         gfx_draw_icon(wic, x + 14, y + 20, 28, wcol);
         gfx_draw_text_ellipsize(x + 52, y + 19, w - 98, we->name, 24.0f, UI_FONT_SEMIBOLD, wcol);
@@ -2926,9 +2942,12 @@ static void handle_button(uint32_t btn)
         else if (btn == Y1_BTN_SELECT) {
             const struct cfg_wp_entry *we = &g_wp_items[g_wp_sel];
             if (we->is_clear) {
-                if (g_picker_is_font) {
+                if (g_picker_mode == 1) {
                     gfx_reset_default_font();
                     show_toast(TR_ID(STR_DEFAULT_FONT_RESTORED), 1200);
+                } else if (g_picker_mode == 2) {
+                    gfx_clear_boot_screen();
+                    show_toast(g_cfg.lang ? "기본 부팅 화면 복원됨" : "Default boot screen restored", 1200);
                 } else {
                     gfx_clear_wallpaper();
                     show_toast(TR_ID(STR_WALLPAPER_CLEARED), 1200);
@@ -2936,12 +2955,21 @@ static void handle_button(uint32_t btn)
                 g_wp_open = false;
             } else if (we->is_dir) {
                 cfg_scan_wp_dir(we->path);
-            } else if (g_picker_is_font) {
+            } else if (g_picker_mode == 1) {
                 if (gfx_set_custom_font(we->path)) {
                     g_wp_open = false;
                     show_toast(TR_ID(STR_FONT_APPLIED), 1400);
                 } else {
                     show_toast(TR_ID(STR_FAILED_TO_LOAD_FONT), 1400);
+                }
+            } else if (g_picker_mode == 2) {
+                show_toast(g_cfg.lang ? "부팅 화면 적용 중..." : "Applying boot screen...", 1000);
+                render_frame();
+                if (gfx_set_boot_screen_from_image(we->path)) {
+                    g_wp_open = false;
+                    show_toast(g_cfg.lang ? "부팅 화면 적용됨" : "Boot screen applied", 1400);
+                } else {
+                    show_toast(TR_ID(STR_FAILED_TO_LOAD_IMAGE), 1400);
                 }
             } else {
                 show_toast(TR_ID(STR_APPLYING_WALLPAPER), 1000);
@@ -3239,6 +3267,12 @@ static void handle_button(uint32_t btn)
                     } else if (strcmp(g_launch_apps[l_idx].exec_path, "__ANDROID__") == 0) {
                         show_toast(TR_ID(STR_REBOOT_TO_ANDROID_FROM_BOOT), 1500);
                     } else {
+                        FILE *sf = fopen("/tmp/configapp_switching", "w");
+                        if (sf) {
+                            fprintf(sf, "1\n");
+                            fclose(sf);
+                        }
+                        sync();
                         show_toast(TR_ID(STR_LAUNCHING), 1000);
                         g_should_exit = true;
                     }

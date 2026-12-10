@@ -36,6 +36,9 @@
 #include <termios.h>
 #include <poll.h>
 #include <time.h>
+#include <stdint.h>
+#include <sys/time.h>
+#include <linux/rtc.h>
 #include <sys/utsname.h>
 #include <sys/statvfs.h>
 #include <sys/klog.h>
@@ -644,8 +647,9 @@ static void log_line(const char *msg)
 
     size_t len = strlen(msg);
 
-    if (is_mounted("/mnt/sdcard")) {
-        mkdir("/mnt/sdcard/.system", 0777);
+    struct stat sys_st;
+    if (is_mounted("/mnt/sdcard") &&
+        stat("/mnt/sdcard/.system", &sys_st) == 0 && S_ISDIR(sys_st.st_mode)) {
         int fd = open("/mnt/sdcard/.system/y1_debug.txt",
                       O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
         if (fd >= 0) {
@@ -950,49 +954,566 @@ static const char *get_sdcard_app_binary(void)
 
 static int has_sdcard_rockbox(void)
 {
-    if (get_sdcard_app_binary() == NULL)
-        return 0;
-
     struct stat st;
-    if (stat("/mnt/sdcard/.system", &st) != 0 || !S_ISDIR(st.st_mode))
-        return 0;
-
-    if (access("/mnt/sdcard/.system/lib/liby1.so", F_OK) != 0 &&
-        access("/mnt/sdcard/.system/bt", F_OK) != 0)
-        return 0;
-
-    return 1;
+    return (stat("/mnt/sdcard/.system", &st) == 0 && S_ISDIR(st.st_mode)) ? 1 : 0;
 }
 
-static void ensure_ftu_url_file(void)
+static const char *ftu_html_path = "/mnt/sdcard/!! START !!.html";
+static const char *ftu_marker_path = "/mnt/sdcard/.y1_ftu_id";
+
+static int read_trimmed_version_file(const char *path, char *out, size_t out_sz)
 {
-    if (!is_mounted("/mnt/sdcard") || has_sdcard_rockbox())
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return 0;
+    ssize_t n = read(fd, out, out_sz - 1);
+    close(fd);
+    if (n <= 0)
+        return 0;
+    out[n] = '\0';
+    while (n > 0 && (out[n - 1] == '\r' || out[n - 1] == '\n' || out[n - 1] == ' ' || out[n - 1] == '\t'))
+        out[--n] = '\0';
+    return n > 0 ? 1 : 0;
+}
+
+static int is_system_version_matched(void)
+{
+    char boot_ver[256];
+    char sd_ver[256];
+
+    if (!has_sdcard_rockbox())
+        return 1; /* First setup (.system not present yet) -> not a version mismatch */
+
+    if (!read_trimmed_version_file("/etc/VERSION", boot_ver, sizeof(boot_ver)))
+        return 1; /* No version stamp in boot image -> allow boot */
+
+    if (!read_trimmed_version_file("/mnt/sdcard/.system/VERSION", sd_ver, sizeof(sd_ver)))
+        return 1; /* Missing .system/VERSION -> do not block first setup */
+
+    return (strcmp(boot_ver, sd_ver) == 0) ? 1 : 0;
+}
+
+static int is_system_ready_to_boot(void)
+{
+    return has_sdcard_rockbox() && is_system_version_matched();
+}
+
+static void ensure_ftu_html_file(int is_update_mode)
+{
+    if (!is_mounted("/mnt/sdcard"))
         return;
 
-    static const char *url_path =
-        "/mnt/sdcard/!! Please click here for instructions \xe2\x80\xa2 "
-        "\xec\x97\xac\xea\xb8\xb0\xeb\xa5\xbc \xed\x81\xb4\xeb\xa6\xad\xed\x95\x98\xec\x97\xac "
-        "\xec\x95\x88\xeb\x82\xb4\xec\x82\xac\xed\x95\xad\xec\x9d\x84 "
-        "\xed\x99\x95\xec\x9d\xb8\xed\x95\x98\xec\x84\xb8\xec\x9a\x94 !!.url";
-    static const char *url_content =
-        "[InternetShortcut]\r\n"
-        "URL=https://norocoral.github.io/y1/inupdater/ftu\r\n";
+    const char *target_url = is_update_mode
+        ? "https://norocoral.github.io/y1/update/sdcard"
+        : "https://norocoral.github.io/y1/setup/sdcard";
+    const char *title = is_update_mode ? "Nugget Y1 Update" : "Nugget Y1 Setup";
+    const char *mode_str = is_update_mode ? "update" : "setup";
 
-    if (access(url_path, F_OK) == 0)
-        return;
+    char html_content[512];
+    snprintf(html_content, sizeof(html_content),
+             "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
+             "<meta http-equiv=\"refresh\" content=\"0;url=%s\">"
+             "<title>%s</title></head><body>"
+             "<p>Redirecting to <a href=\"%s\">%s</a>...</p>"
+             "</body></html>\n",
+             target_url, title, target_url, title);
 
-    int fd = open(url_path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    char marker_content[128];
+    snprintf(marker_content, sizeof(marker_content),
+             "device=innioasis_y1\nformat=1\nmode=%s\n", mode_str);
+
+    int need_write_html = 1;
+    char existing[512];
+    int efd = open(ftu_html_path, O_RDONLY | O_CLOEXEC);
+    if (efd >= 0) {
+        ssize_t n = read(efd, existing, sizeof(existing) - 1);
+        close(efd);
+        if (n > 0) {
+            existing[n] = '\0';
+            if (strcmp(existing, html_content) == 0)
+                need_write_html = 0;
+        }
+    }
+
+    int wrote_any = 0;
+    if (need_write_html) {
+        int fd = open(ftu_html_path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        if (fd >= 0) {
+            (void)!write(fd, html_content, strlen(html_content));
+            fsync(fd);
+            close(fd);
+            wrote_any = 1;
+        }
+    }
+
+    int fd = open(ftu_marker_path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (fd >= 0) {
-        size_t len = strlen(url_content);
-        ssize_t w = write(fd, url_content, len);
-        (void)w;
+        (void)!write(fd, marker_content, strlen(marker_content));
         fsync(fd);
         close(fd);
-        sync();
-        log_line("Created FTU instructions .url shortcut on /mnt/sdcard.\n");
-    } else {
-        log_line("WARNING: Failed to create FTU instructions .url shortcut on /mnt/sdcard.\n");
+        wrote_any = 1;
     }
+
+    if (wrote_any) {
+        sync();
+        log_line(is_update_mode
+                 ? "Created !! START !!.html for Update Mode (https://norocoral.github.io/y1/update/sdcard).\n"
+                 : "Created !! START !!.html for Setup Mode (https://norocoral.github.io/y1/setup/sdcard).\n");
+    }
+}
+
+static void ftu_trim_inplace(char *s)
+{
+    if (!s) return;
+    char *p = s;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (p != s) memmove(s, p, strlen(p) + 1);
+    size_t n = strlen(s);
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r' || s[n - 1] == '\n'))
+        s[--n] = '\0';
+}
+
+static void ftu_set_rtc_epoch64(int64_t epoch)
+{
+    if (epoch < 1672531200LL)
+        return;
+
+    /* 1. Try settimeofday (succeeds when <= INT32_MAX or on 64-bit kernels) */
+    struct timeval tv = { .tv_sec = (time_t)epoch, .tv_usec = 0 };
+    (void)settimeofday(&tv, NULL);
+
+    /* 2. Write hardware RTC (/dev/rtc0) using UTC struct rtc_time */
+    time_t t64 = (time_t)epoch;
+    struct tm tm_utc;
+    if (gmtime_r(&t64, &tm_utc)) {
+        int rfd = open("/dev/rtc0", O_WRONLY | O_CLOEXEC);
+        if (rfd < 0)
+            rfd = open("/dev/rtc", O_WRONLY | O_CLOEXEC);
+        if (rfd >= 0) {
+            struct rtc_time rtm;
+            memset(&rtm, 0, sizeof(rtm));
+            rtm.tm_sec  = tm_utc.tm_sec;
+            rtm.tm_min  = tm_utc.tm_min;
+            rtm.tm_hour = tm_utc.tm_hour;
+            rtm.tm_mday = tm_utc.tm_mday;
+            rtm.tm_mon  = tm_utc.tm_mon;
+            rtm.tm_year = tm_utc.tm_year;
+            rtm.tm_wday = tm_utc.tm_wday;
+            rtm.tm_yday = tm_utc.tm_yday;
+            (void)ioctl(rfd, RTC_SET_TIME, &rtm);
+            close(rfd);
+        }
+    }
+
+    /* 3. Persist 64-bit epoch to /mnt/sdcard/.rockbox/rtc.dat (Y2038-safe) */
+    mkdir("/mnt/sdcard/.rockbox", 0777);
+    int fd = open("/mnt/sdcard/.rockbox/rtc.dat", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+    if (fd >= 0) {
+        (void)!write(fd, &epoch, sizeof(epoch));
+        fsync(fd);
+        close(fd);
+    }
+}
+
+static void ftu_copy_file(const char *src, const char *dst)
+{
+    int in_fd = open(src, O_RDONLY | O_CLOEXEC);
+    if (in_fd < 0) return;
+    int out_fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+    if (out_fd < 0) {
+        close(in_fd);
+        return;
+    }
+    char buf[16384];
+    ssize_t n;
+    while ((n = read(in_fd, buf, sizeof(buf))) > 0) {
+        ssize_t off = 0;
+        while (off < n) {
+            ssize_t w = write(out_fd, buf + off, (size_t)(n - off));
+            if (w <= 0) break;
+            off += w;
+        }
+    }
+    fsync(out_fd);
+    close(out_fd);
+    close(in_fd);
+}
+
+static int ftu_find_cfg_in_dir(const char *dir, char *out_path, size_t out_sz)
+{
+    static const char *preferred[] = {
+        "setup.nug", "nugget_setup.nug", "drag_to_device.nug", "config.nug", NULL
+    };
+    for (int i = 0; preferred[i]; i++) {
+        snprintf(out_path, out_sz, "%s/%s", dir, preferred[i]);
+        if (access(out_path, F_OK) == 0)
+            return 1;
+    }
+    /* Fallback: any single *.nug file at package root */
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        size_t len = strlen(de->d_name);
+        if (len > 4 && strcasecmp(de->d_name + len - 4, ".nug") == 0) {
+            snprintf(out_path, out_sz, "%s/%s", dir, de->d_name);
+            closedir(d);
+            return 1;
+        }
+    }
+    closedir(d);
+    return 0;
+}
+
+static void ftu_apply_nugget_cfg(const char *cfg_path)
+{
+    FILE *f = fopen(cfg_path, "r");
+    if (!f) return;
+
+    /* Load existing ConfigApp settings.conf defaults so unspecified keys stay sane */
+    int lang = 0, dark_mode = 0, brightness_pct = 65, eco_mode = 0;
+    int touch_scan = 1, vibrate_ms = 20, cpu_mode = 1, dual_core = 1;
+    int screen_off_clamp = 1, usb_ipod_mode = 0, usb_perf_tune = 1;
+    int debug_log = 0, bt_codec = 0, screenshot = 0, smooth_wheel = 0;
+    int wheel_touch_btn = 0, wheel_speed = 3, wheel_accel = 2, wheel_inertia = 1;
+
+    FILE *cur = fopen("/mnt/sdcard/.system/configapp/settings.conf", "r");
+    if (cur) {
+        char cline[128];
+        while (fgets(cline, sizeof(cline), cur)) {
+            char k[64]; int v = 0;
+            if (sscanf(cline, "%63[^=]=%d", k, &v) == 2) {
+                if (strcmp(k, "lang") == 0) lang = v;
+                else if (strcmp(k, "dark_mode") == 0) dark_mode = v;
+                else if (strcmp(k, "brightness_pct") == 0) brightness_pct = v;
+                else if (strcmp(k, "eco_mode") == 0) eco_mode = v;
+                else if (strcmp(k, "touch_scan") == 0) touch_scan = v;
+                else if (strcmp(k, "vibrate_ms") == 0) vibrate_ms = v;
+                else if (strcmp(k, "cpu_mode") == 0) cpu_mode = v;
+                else if (strcmp(k, "dual_core") == 0) dual_core = v;
+                else if (strcmp(k, "screen_off_clamp") == 0) screen_off_clamp = v;
+                else if (strcmp(k, "usb_ipod_mode") == 0) usb_ipod_mode = v;
+                else if (strcmp(k, "usb_perf_tune") == 0) usb_perf_tune = v;
+                else if (strcmp(k, "debug_log") == 0) debug_log = v;
+                else if (strcmp(k, "bt_codec") == 0) bt_codec = v;
+                else if (strcmp(k, "screenshot") == 0) screenshot = v;
+                else if (strcmp(k, "smooth_wheel") == 0) smooth_wheel = v;
+                else if (strcmp(k, "wheel_touch_btn") == 0) wheel_touch_btn = v;
+                else if (strcmp(k, "wheel_speed") == 0) wheel_speed = v;
+                else if (strcmp(k, "wheel_accel") == 0) wheel_accel = v;
+                else if (strcmp(k, "wheel_inertia") == 0) wheel_inertia = v;
+            }
+        }
+        fclose(cur);
+    }
+
+    char wifi_ssid[64] = "";
+    char wifi_psk[128] = "";
+    int wifi_secured = -1;
+    char default_boot[64] = "";
+    int64_t epoch_val = 0;
+
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        ftu_trim_inplace(line);
+        if (line[0] == '\0' || line[0] == '#' || line[0] == ';')
+            continue;
+        char *eq = strchr(line, '=');
+        if (!eq) eq = strchr(line, ':');
+        if (!eq) continue;
+        *eq = '\0';
+        char *key = line;
+        char *val = eq + 1;
+        ftu_trim_inplace(key);
+        ftu_trim_inplace(val);
+
+        /* 1. Language */
+        if (strcasecmp(key, "lang") == 0 || strcasecmp(key, "language") == 0) {
+            if (strcasecmp(val, "ko") == 0 || strcasecmp(val, "korean") == 0 || strcmp(val, "1") == 0)
+                lang = 1;
+            else
+                lang = 0;
+        }
+        /* 2. Date & Time */
+        else if (strcasecmp(key, "epoch") == 0 || strcasecmp(key, "timestamp") == 0 || strcasecmp(key, "unix_time") == 0) {
+            epoch_val = strtoll(val, NULL, 10);
+        }
+        else if (strcasecmp(key, "datetime") == 0 || strcasecmp(key, "date_time") == 0) {
+            int y = 0, mo = 0, d = 0, hh = 0, mm = 0, ss = 0;
+            if (sscanf(val, "%d-%d-%d %d:%d:%d", &y, &mo, &d, &hh, &mm, &ss) >= 5 && y >= 2023) {
+                struct tm tmv;
+                memset(&tmv, 0, sizeof(tmv));
+                tmv.tm_year = y - 1900;
+                tmv.tm_mon  = mo - 1;
+                tmv.tm_mday = d;
+                tmv.tm_hour = hh;
+                tmv.tm_min  = mm;
+                tmv.tm_sec  = ss;
+                time_t t = timegm(&tmv);
+                if (t != (time_t)-1)
+                    epoch_val = (int64_t)t;
+            }
+        }
+        /* 3. Wi-Fi */
+        else if (strcasecmp(key, "wifi_ssid") == 0) {
+            snprintf(wifi_ssid, sizeof(wifi_ssid), "%s", val);
+        }
+        else if (strcasecmp(key, "wifi_password") == 0 || strcasecmp(key, "wifi_psk") == 0) {
+            snprintf(wifi_psk, sizeof(wifi_psk), "%s", val);
+        }
+        else if (strcasecmp(key, "wifi_secured") == 0) {
+            wifi_secured = atoi(val) ? 1 : 0;
+        }
+        /* 4. Optimize your device for you (presets + granular keys) */
+        else if (strcasecmp(key, "optimize") == 0 || strcasecmp(key, "power_profile") == 0) {
+            if (strcasecmp(val, "battery") == 0 || strcasecmp(val, "powersave") == 0 || strcmp(val, "0") == 0) {
+                cpu_mode = 0; dual_core = 0; eco_mode = 2; screen_off_clamp = 1;
+            } else if (strcasecmp(val, "performance") == 0 || strcmp(val, "2") == 0) {
+                cpu_mode = 2; dual_core = 2; eco_mode = 0; screen_off_clamp = 0;
+            } else {
+                cpu_mode = 1; dual_core = 1; eco_mode = 0; screen_off_clamp = 1;
+            }
+        }
+        else if (strcasecmp(key, "cpu_mode") == 0) {
+            cpu_mode = atoi(val);
+        }
+        else if (strcasecmp(key, "dual_core") == 0) {
+            dual_core = atoi(val);
+        }
+        else if (strcasecmp(key, "eco_mode") == 0) {
+            eco_mode = atoi(val);
+        }
+        else if (strcasecmp(key, "screen_off_clamp") == 0) {
+            screen_off_clamp = atoi(val) ? 1 : 0;
+        }
+        else if (strcasecmp(key, "brightness_pct") == 0 || strcasecmp(key, "brightness") == 0) {
+            brightness_pct = atoi(val);
+            if (brightness_pct < 5) brightness_pct = 5;
+            if (brightness_pct > 100) brightness_pct = 100;
+        }
+        /* 7. Dark/Light mode Settings/MeUI */
+        else if (strcasecmp(key, "dark_mode") == 0 || strcasecmp(key, "ui_theme") == 0) {
+            if (strcasecmp(val, "dark") == 0 || strcmp(val, "1") == 0 || strcasecmp(val, "true") == 0)
+                dark_mode = 1;
+            else
+                dark_mode = 0;
+        }
+        /* 8. iPod USB mode */
+        else if (strcasecmp(key, "usb_ipod_mode") == 0) {
+            usb_ipod_mode = atoi(val);
+        }
+        else if (strcasecmp(key, "ipod_mode") == 0 || strcasecmp(key, "ipod_usb_mode") == 0) {
+            if (strcasecmp(val, "on") == 0 || strcasecmp(val, "true") == 0 || strcmp(val, "1") == 0 || strcmp(val, "2") == 0)
+                usb_ipod_mode = 2;
+            else
+                usb_ipod_mode = 0;
+        }
+        /* 9. Smooth Clickwheel */
+        else if (strcasecmp(key, "smooth_wheel") == 0 || strcasecmp(key, "smooth_clickwheel") == 0) {
+            smooth_wheel = (strcasecmp(val, "on") == 0 || strcasecmp(val, "true") == 0 || strcmp(val, "1") == 0) ? 1 : 0;
+        }
+        /* 12. Preferred default boot */
+        else if (strcasecmp(key, "default_boot") == 0 || strcasecmp(key, "default_player") == 0) {
+            snprintf(default_boot, sizeof(default_boot), "%s", val);
+        }
+    }
+    fclose(f);
+
+    /* Apply RTC */
+    if (epoch_val >= 1672531200LL) {
+        ftu_set_rtc_epoch64(epoch_val);
+        log_line("FTU: Applied 64-bit date/time from setup config.\n");
+    }
+
+    /* Write settings.conf */
+    mkdir("/mnt/sdcard/.system", 0777);
+    mkdir("/mnt/sdcard/.system/configapp", 0777);
+    FILE *out = fopen("/mnt/sdcard/.system/configapp/settings.conf", "w");
+    if (out) {
+        fprintf(out, "lang=%d\n", lang);
+        fprintf(out, "dark_mode=%d\n", dark_mode);
+        fprintf(out, "brightness_pct=%d\n", brightness_pct);
+        fprintf(out, "eco_mode=%d\n", eco_mode);
+        fprintf(out, "touch_scan=%d\n", touch_scan);
+        fprintf(out, "vibrate_ms=%d\n", vibrate_ms);
+        fprintf(out, "cpu_mode=%d\n", cpu_mode);
+        fprintf(out, "dual_core=%d\n", dual_core);
+        fprintf(out, "screen_off_clamp=%d\n", screen_off_clamp);
+        fprintf(out, "usb_ipod_mode=%d\n", usb_ipod_mode);
+        fprintf(out, "usb_perf_tune=%d\n", usb_perf_tune);
+        fprintf(out, "debug_log=%d\n", debug_log);
+        fprintf(out, "bt_codec=%d\n", bt_codec);
+        fprintf(out, "screenshot=%d\n", screenshot);
+        fprintf(out, "smooth_wheel=%d\n", smooth_wheel);
+        fprintf(out, "wheel_touch_btn=%d\n", wheel_touch_btn);
+        fprintf(out, "wheel_speed=%d\n", wheel_speed);
+        fprintf(out, "wheel_accel=%d\n", wheel_accel);
+        fprintf(out, "wheel_inertia=%d\n", wheel_inertia);
+        fflush(out);
+        fsync(fileno(out));
+        fclose(out);
+        log_line("FTU: Saved /mnt/sdcard/.system/configapp/settings.conf.\n");
+    }
+
+    /* Smooth clickwheel marker */
+    if (smooth_wheel) {
+        int sfd = open("/mnt/sdcard/.system/enable_smooth_wheel", O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        if (sfd >= 0) { (void)!write(sfd, "1\n", 2); close(sfd); }
+    } else {
+        unlink("/mnt/sdcard/.system/enable_smooth_wheel");
+    }
+
+    /* Wi-Fi saved network */
+    if (wifi_ssid[0] != '\0') {
+        int sec = (wifi_secured >= 0) ? wifi_secured : (wifi_psk[0] != '\0' ? 1 : 0);
+        FILE *wf = fopen("/mnt/sdcard/.system/wifi_networks.dat", "a");
+        if (wf) {
+            fprintf(wf, "%s\t%d\t%s\n", wifi_ssid, sec, wifi_psk);
+            fflush(wf);
+            fsync(fileno(wf));
+            fclose(wf);
+            log_line("FTU: Added Wi-Fi network to wifi_networks.dat.\n");
+        }
+    }
+
+    /* Preferred default boot */
+    if (default_boot[0] != '\0') {
+        const char *norm = NULL;
+        if (strcasecmp(default_boot, "rockbox") == 0) norm = "rockbox";
+        else if (strcasecmp(default_boot, "meui") == 0) norm = "meui";
+        else if (strcasecmp(default_boot, "configapp") == 0 || strcasecmp(default_boot, "settings") == 0) norm = "configapp";
+        if (norm) {
+            FILE *df = fopen("/mnt/sdcard/.system/default_player", "w");
+            if (df) {
+                fprintf(df, "%s\n", norm);
+                fflush(df);
+                fsync(fileno(df));
+                fclose(df);
+                log_line("FTU: Configured preferred default boot player.\n");
+            }
+        }
+    }
+}
+
+static void display_screen(const char *name);
+
+/* Detects and applies drag_to_device.zip, drag_to_device/, or SD-root setup files.
+ * Returns 1 if a setup package was processed (caller should sync & reboot), 0 otherwise. */
+static int process_ftu_setup_package(void)
+{
+    if (!is_mounted("/mnt/sdcard"))
+        return 0;
+
+    char pkg_root[256] = "";
+    int from_zip = 0;
+    int from_dir = 0;
+    char cfg_path[320] = "";
+
+    /* Case A: /mnt/sdcard/drag_to_device.zip */
+    if (access("/mnt/sdcard/drag_to_device.zip", F_OK) == 0) {
+        log_line("FTU: Found /mnt/sdcard/drag_to_device.zip; extracting...\n");
+        (void)!system("/bin/busybox rm -rf /tmp/ftu_pkg && /bin/busybox mkdir -p /tmp/ftu_pkg");
+        if (system("/bin/busybox unzip -o /mnt/sdcard/drag_to_device.zip -d /tmp/ftu_pkg >/dev/null 2>&1") == 0) {
+            struct stat st;
+            if (stat("/tmp/ftu_pkg/drag_to_device", &st) == 0 && S_ISDIR(st.st_mode))
+                snprintf(pkg_root, sizeof(pkg_root), "/tmp/ftu_pkg/drag_to_device");
+            else
+                snprintf(pkg_root, sizeof(pkg_root), "/tmp/ftu_pkg");
+            from_zip = 1;
+        } else {
+            log_line("FTU: ERROR extracting drag_to_device.zip!\n");
+            return 0;
+        }
+    }
+    /* Case B: /mnt/sdcard/drag_to_device/ */
+    else {
+        struct stat st;
+        if (stat("/mnt/sdcard/drag_to_device", &st) == 0 && S_ISDIR(st.st_mode)) {
+            snprintf(pkg_root, sizeof(pkg_root), "/mnt/sdcard/drag_to_device");
+            from_dir = 1;
+            log_line("FTU: Found /mnt/sdcard/drag_to_device/ folder.\n");
+        }
+        /* Case C: files directly in SD card root */
+        else if (access("/mnt/sdcard/rockbox_sdcard.zip", F_OK) == 0 ||
+                 ftu_find_cfg_in_dir("/mnt/sdcard", cfg_path, sizeof(cfg_path))) {
+            snprintf(pkg_root, sizeof(pkg_root), "/mnt/sdcard");
+            log_line("FTU: Found setup files directly in /mnt/sdcard root.\n");
+        }
+    }
+
+    if (pkg_root[0] == '\0')
+        return 0;
+
+    display_screen("startf");
+
+    /* 1. Extract rockbox_sdcard.zip if present */
+    char rb_zip[320];
+    snprintf(rb_zip, sizeof(rb_zip), "%s/rockbox_sdcard.zip", pkg_root);
+    if (access(rb_zip, F_OK) == 0) {
+        log_line("FTU: Extracting rockbox_sdcard.zip to /mnt/sdcard...\n");
+        char cmd[512];
+        snprintf(cmd, sizeof(cmd), "/bin/busybox unzip -o \"%s\" -d /mnt/sdcard >/dev/null 2>&1", rb_zip);
+        (void)!system(cmd);
+    }
+
+    /* 2. Apply Nugget .cfg (items 1, 2, 3, 4, 7, 8, 9, 12) */
+    if (ftu_find_cfg_in_dir(pkg_root, cfg_path, sizeof(cfg_path))) {
+        ftu_apply_nugget_cfg(cfg_path);
+    }
+
+    /* 3. Item 5: User uploaded boot wallpaper (Pictures/boot.raw) */
+    char pic_path[320];
+    snprintf(pic_path, sizeof(pic_path), "%s/Pictures/boot.raw", pkg_root);
+    if (access(pic_path, F_OK) == 0) {
+        mkdir("/mnt/sdcard/.system", 0777);
+        ftu_copy_file(pic_path, "/mnt/sdcard/.system/custom_boot.raw");
+        log_line("FTU: Installed custom boot screen (/mnt/sdcard/.system/custom_boot.raw).\n");
+    }
+
+    /* 4. Item 6: User uploaded Settings/MeUI wallpaper (Pictures/wallpaper.png) */
+    snprintf(pic_path, sizeof(pic_path), "%s/Pictures/wallpaper.png", pkg_root);
+    if (access(pic_path, F_OK) == 0) {
+        mkdir("/mnt/sdcard/.system", 0777);
+        ftu_copy_file(pic_path, "/mnt/sdcard/.system/pending_wallpaper.png");
+        unlink("/mnt/sdcard/.system/meui_wallpaper.raw");
+        unlink("/mnt/sdcard/.system/meui_wallpaper_blur.raw");
+        log_line("FTU: Staged custom UI wallpaper (/mnt/sdcard/.system/pending_wallpaper.png).\n");
+    }
+
+    /* 5. Stage Rockbox items (10 & 11) verbatim for Rockbox itself to handle (GPL-clean) */
+    if (strcmp(pkg_root, "/mnt/sdcard") != 0) {
+        char rb_dir[320];
+        struct stat st;
+        snprintf(rb_dir, sizeof(rb_dir), "%s/Rockbox", pkg_root);
+        if (stat(rb_dir, &st) == 0 && S_ISDIR(st.st_mode)) {
+            char cmd[512];
+            snprintf(cmd, sizeof(cmd), "/bin/busybox mkdir -p /mnt/sdcard/Rockbox && /bin/busybox cp -a \"%s/.\" /mnt/sdcard/Rockbox/", rb_dir);
+            (void)!system(cmd);
+            log_line("FTU: Staged Rockbox/ directory for Rockbox first-boot setup.\n");
+        }
+    }
+
+    /* 6. Cleanup installer artifacts & FTU shortcuts */
+    if (from_zip) {
+        unlink("/mnt/sdcard/drag_to_device.zip");
+        (void)!system("/bin/busybox rm -rf /tmp/ftu_pkg");
+    }
+    if (from_dir) {
+        (void)!system("/bin/busybox rm -rf /mnt/sdcard/drag_to_device");
+    }
+    if (strcmp(pkg_root, "/mnt/sdcard") == 0) {
+        unlink("/mnt/sdcard/rockbox_sdcard.zip");
+        if (cfg_path[0]) unlink(cfg_path);
+        unlink("/mnt/sdcard/Pictures/boot.raw");
+        unlink("/mnt/sdcard/Pictures/wallpaper.png");
+    }
+    unlink(ftu_html_path);
+    unlink(ftu_marker_path);
+
+    sync();
+    log_line("FTU: Setup/Update package applied cleanly. Displaying startf.raw and rebooting...\n");
+    sleep(2);
+    return 1;
 }
 
 /* Link all user folders and files from /mnt/sdcard into / so plugins and apps see / as SD root */
@@ -1323,9 +1844,15 @@ static void display_screen(const char *name)
         char path[128];
         int img_fd = -1;
 
-        /* 1. Try initramfs /etc/<name>.raw first */
-        snprintf(path, sizeof(path), "/etc/%s.raw", name);
-        img_fd = open(path, O_RDONLY | O_CLOEXEC);
+        /* 1. For custom boot splash, prefer user-uploaded /mnt/sdcard/.system/custom_boot.raw */
+        if (strcmp(name, "boot") == 0) {
+            img_fd = open("/mnt/sdcard/.system/custom_boot.raw", O_RDONLY | O_CLOEXEC);
+        }
+        /* 2. Try initramfs /etc/<name>.raw */
+        if (img_fd < 0) {
+            snprintf(path, sizeof(path), "/etc/%s.raw", name);
+            img_fd = open(path, O_RDONLY | O_CLOEXEC);
+        }
 
         /* 2. Try SD card .system and .rockbox fallbacks */
         if (img_fd < 0) {
@@ -1604,9 +2131,10 @@ static int is_menu_button_held_at_boot(void)
             }
         }
 
-        struct input_event ev;
-        while (read(fd, &ev, sizeof(ev)) == sizeof(ev)) {
-            if (ev.type == EV_KEY && (ev.code == 158 || ev.code == 139) && ev.value != 0) {
+        /* Linux 3.4.5 emits 16-byte 32-bit-timeval input_event records */
+        struct { uint32_t sec, usec; uint16_t type, code; int32_t value; } ev32;
+        while (read(fd, &ev32, sizeof(ev32)) == sizeof(ev32)) {
+            if (ev32.type == EV_KEY && (ev32.code == 158 || ev32.code == 139) && ev32.value != 0) {
                 held = 1;
             }
         }
@@ -2662,10 +3190,15 @@ static void run_bootloader_menu(void)
     }
 
     const char *cfg_bin = NULL;
-    if (access("/mnt/sdcard/.system/configapp/configapp", X_OK) == 0)
-        cfg_bin = "/mnt/sdcard/.system/configapp/configapp";
-    else if (access("/.system/configapp/configapp", X_OK) == 0)
-        cfg_bin = "/.system/configapp/configapp";
+    if (is_system_ready_to_boot()) {
+        if (access("/mnt/sdcard/.system/configapp/configapp", F_OK) == 0) {
+            chmod("/mnt/sdcard/.system/configapp/configapp", 0755);
+            cfg_bin = "/mnt/sdcard/.system/configapp/configapp";
+        } else if (access("/.system/configapp/configapp", F_OK) == 0) {
+            chmod("/.system/configapp/configapp", 0755);
+            cfg_bin = "/.system/configapp/configapp";
+        }
+    }
 
     if (cfg_bin) {
         for (int k = 0; k < 16; k++) {
@@ -4132,6 +4665,18 @@ int main(int argc, char *argv[])
     /* 6. Mount physical MicroSD and its secondary partitions. */
     mount_storage_at_boot(1);
 
+    /* Apply drag_to_device.zip / drag_to_device/ / SD-root FTU setup package if present */
+    if (process_ftu_setup_package()) {
+        sync();
+        reboot(RB_AUTOBOOT);
+    }
+
+    /* Immediately display user's custom Boot Screen Image only when system is ready & version matches */
+    if (is_system_ready_to_boot() && access("/mnt/sdcard/.system/custom_boot.raw", R_OK) == 0) {
+        current_displayed_screen[0] = '\0';
+        display_screen("boot");
+    }
+
     /* Check for Rockbox Reboot to Android flag */
     if (access("/mnt/sdcard/.boot_android", F_OK) == 0) {
         unlink("/mnt/sdcard/.boot_android");
@@ -4144,17 +4689,20 @@ int main(int argc, char *argv[])
     optimize_power_and_battery();
 
     /* Bootloader Menu check:
-     * Holding MENU while booting will always show this menu, regardless of disablement.
-     * Otherwise, shown if enabled in settings (bootloader menu: on). */
-    if (menu_held || bootloader_menu_enabled_from_config()) {
+     * Re-sample MENU key right after SD mount / splash so holding MENU during boot
+     * logo reliably opens ConfigApp (when system is ready) or rescue text menu. */
+    if (!menu_held && is_menu_button_held_at_boot()) {
+        menu_held = 1;
+    }
+    if (menu_held || (is_system_ready_to_boot() && bootloader_menu_enabled_from_config())) {
         run_bootloader_menu();
     }
 
-    start_diagnostic_monitor();
-
-    /* 8. Hardware initialization, Bluetooth WMT/STP subsystem, & USB Gadget */
-    enable_touch_keys();
-    {
+    /* 8. Hardware initialization: when .system is missing or VERSION mismatches,
+     *    do NOT load any apps, ConfigApp, Bluetooth, wheel modules, or diagnostics. */
+    if (is_system_ready_to_boot()) {
+        start_diagnostic_monitor();
+        enable_touch_keys();
         /* Load 8-pad capacitive wheel modules (flashes MCU only if opt-in flag exists) */
         if (access("/mnt/sdcard/.system/enable_smooth_wheel", F_OK) == 0 &&
             access("/proc/y1_wheel_pads", F_OK) != 0 &&
@@ -4166,15 +4714,15 @@ int main(int argc, char *argv[])
             access("/proc/y1_wheel_pads", F_OK) != 0) {
             (void)!system("insmod /lib/modules/nugget_wheel_pads.ko");
         }
+        init_bluetooth_subsystem();
+    } else if (is_mounted("/mnt/sdcard")) {
+        int update_mode = has_sdcard_rockbox() && !is_system_version_matched();
+        ensure_ftu_html_file(update_mode);
     }
-    init_bluetooth_subsystem();
-    if (!has_sdcard_rockbox() && is_mounted("/mnt/sdcard")) {
-        ensure_ftu_url_file();
-    }
-    if (is_usb_power_online() || !has_sdcard_rockbox()) {
+    if (is_usb_power_online() || !is_system_ready_to_boot()) {
         setup_usb_gadget(active_sd_dev[0] ? active_sd_dev : NULL,
                          active_ext_dev[0] ? active_ext_dev : NULL,
-                         has_sdcard_rockbox());
+                         is_system_ready_to_boot());
     } else {
         write_sysfs("/sys/class/android_usb/android0/f_mass_storage/lun0/file", "\n");
         write_sysfs("/sys/class/android_usb/android0/f_mass_storage/lun/file", "\n");
@@ -4182,7 +4730,7 @@ int main(int argc, char *argv[])
         write_sysfs("/sys/class/android_usb/android0/enable", "0\n");
     }
 
-    /* 8. Setup /.rockbox directory: strictly require .rockbox on MicroSD */
+    /* 8. Setup / Update gate: require /mnt/sdcard/.system AND matching VERSION */
     int rockbox_found = 0;
     int waited_for_rockbox = 0;
     int saw_ftu_usb = 0;
@@ -4191,7 +4739,7 @@ int main(int argc, char *argv[])
 
     while (1) {
         while (!rockbox_found) {
-            if (!waited_for_rockbox && has_sdcard_rockbox()) {
+            if (!waited_for_rockbox && is_system_ready_to_boot()) {
                 char rb_link[256];
                 ssize_t rblen = readlink("/.rockbox", rb_link, sizeof(rb_link) - 1);
                 if (rblen <= 0 || strncmp(rb_link, "/mnt/sdcard/.rockbox", rblen) != 0) {
@@ -4206,24 +4754,26 @@ int main(int argc, char *argv[])
 
             waited_for_rockbox = 1;
 
+            int usb_to_pc = 0;
+            int lun_ejected = 0;
             /* If user transferred files over USB Mass Storage and then ejected
-             * or disconnected USB, remount /mnt/sdcard and boot into ConfigApp
-             * if it exists; otherwise do nothing and stay on the start screen. */
+             * or disconnected USB, remount /mnt/sdcard and apply setup/update. */
             {
-                int usb_to_pc = 0;
-                int ufd = open("/sys/class/android_usb/android0/state", O_RDONLY);
-                if (ufd >= 0) {
-                    char usb_state[32] = {0};
-                    ssize_t rb = read(ufd, usb_state, sizeof(usb_state) - 1);
-                    close(ufd);
-                    if (rb > 0) {
-                        usb_state[rb] = '\0';
-                        if (strstr(usb_state, "CONFIGURED") || strstr(usb_state, "CONNECTED"))
-                            usb_to_pc = 1;
+                if (is_usb_power_online()) {
+                    int ufd = open("/sys/class/android_usb/android0/state", O_RDONLY);
+                    if (ufd >= 0) {
+                        char usb_state[32] = {0};
+                        ssize_t rb = read(ufd, usb_state, sizeof(usb_state) - 1);
+                        close(ufd);
+                        if (rb > 0) {
+                            usb_state[rb] = '\0';
+                            if (strncmp(usb_state, "CONFIGURED", 10) == 0 ||
+                                strncmp(usb_state, "CONNECTED", 9) == 0)
+                                usb_to_pc = 1;
+                        }
                     }
                 }
 
-                int lun_ejected = 0;
                 if (usb_to_pc && saw_ftu_usb) {
                     const char *lun_paths[] = {
                         "/sys/class/android_usb/android0/f_mass_storage/lun0/file",
@@ -4272,21 +4822,23 @@ int main(int argc, char *argv[])
                         write_sysfs("/proc/sys/vm/drop_caches", "3\n");
                         try_mount_storage(active_sd_dev, "/mnt/sdcard");
                         sdcard_linked = 0;
-                        if (access("/mnt/sdcard/.system/configapp/configapp", F_OK) == 0) {
-                            chmod("/mnt/sdcard/.system/configapp/configapp", 0755);
-                            if (access("/mnt/sdcard/.rockbox", F_OK) == 0) {
-                                unlink("/.rockbox");
-                                (void)!symlink("/mnt/sdcard/.rockbox", "/.rockbox");
-                            }
-                            snprintf(custom_app_override, sizeof(custom_app_override),
-                                     "/mnt/sdcard/.system/configapp/configapp");
-                            log_line("FTU transfer complete (ejected/disconnected); booting into ConfigApp.\n");
-                            rockbox_found = 1;
-                            break;
+                        if (process_ftu_setup_package()) {
+                            sync();
+                            reboot(RB_AUTOBOOT);
                         }
+                        if (is_system_ready_to_boot()) {
+                            display_screen("startf");
+                            last_screen = "startf";
+                            unlink(ftu_html_path);
+                            unlink(ftu_marker_path);
+                            sync();
+                            sleep(2);
+                            log_line("FTU/Update transfer complete; displaying startf.raw and rebooting.\n");
+                            reboot(RB_AUTOBOOT);
+                        }
+                        /* Still missing .system or VERSION still mismatched -> refresh !! START !!.html */
+                        ensure_ftu_html_file(has_sdcard_rockbox() && !is_system_version_matched());
                         if (usb_to_pc) {
-                            /* Host ejected drive while cable stayed plugged in, and ConfigApp does not exist.
-                             * Do nothing; re-arm USB gadget once cable is unplugged. */
                             ftu_wait_unplug = 1;
                         } else {
                             setup_usb_gadget(active_sd_dev[0] ? active_sd_dev : NULL,
@@ -4297,15 +4849,30 @@ int main(int argc, char *argv[])
                 }
             }
 
-            /* Show start.raw when SD card is mounted but files have not been copied yet;
-             * show sdcard.raw when no usable MicroSD card is detected. */
-            const char *missing_screen = (card_found && is_mounted("/mnt/sdcard")) ? "start" : "sdcard";
+            /* Screen selection for FTU / Update mode:
+             * - No SD card mounted: sdcard.raw
+             * - Connected to PC (FTU or Update): start2.raw
+             * - .system exists but VERSION mismatched (idle): update.raw
+             * - .system missing (idle): start.raw */
+            const char *missing_screen;
+            if (!card_found || !is_mounted("/mnt/sdcard")) {
+                missing_screen = "sdcard";
+            } else if (usb_to_pc && !lun_ejected && !ftu_wait_unplug) {
+                missing_screen = "start2";
+            } else if (has_sdcard_rockbox() && !is_system_version_matched()) {
+                missing_screen = "update";
+            } else {
+                missing_screen = "start";
+            }
             if (strcmp(last_screen, missing_screen) != 0) {
                 if (strcmp(missing_screen, "start") == 0) {
-                    log_line("First-time setup: SD card mounted without Rockbox files; displaying start.raw (USB enabled, non-iPod).\n");
+                    log_line("First-time setup: displaying start.raw (USB enabled, non-iPod).\n");
+                } else if (strcmp(missing_screen, "update") == 0) {
+                    log_line("Update mode: .system/VERSION mismatch; displaying update.raw (USB enabled, non-iPod).\n");
+                } else if (strcmp(missing_screen, "start2") == 0) {
+                    log_line("FTU/Update mode: connected to PC; displaying start2.raw.\n");
                 } else {
-                    log_line("WARNING: Primary MicroSD card not mounted!\n");
-                    log_line("Displaying sdcard.raw. Insert card or copy .rockbox.\n");
+                    log_line("WARNING: Primary MicroSD card not mounted! Displaying sdcard.raw.\n");
                 }
                 display_screen(missing_screen);
                 last_screen = missing_screen;
@@ -4333,9 +4900,28 @@ int main(int argc, char *argv[])
         setenv("HOME", "/mnt/sdcard", 1);
         setenv("TERM", "linux", 1);
 
+        /* Hard guard: never launch any app (including ConfigApp) on missing .system or VERSION mismatch */
+        if (!is_system_ready_to_boot()) {
+            ensure_ftu_html_file(has_sdcard_rockbox() && !is_system_version_matched());
+            setup_usb_gadget(active_sd_dev[0] ? active_sd_dev : NULL,
+                             active_ext_dev[0] ? active_ext_dev : NULL,
+                             0);
+            rockbox_found = 0;
+            waited_for_rockbox = 1;
+            continue;
+        }
+
         const char *app_bin = get_sdcard_app_binary();
-        if (!app_bin)
-            app_bin = "/mnt/sdcard/.rockbox/rockbox";
+        if (!app_bin) {
+            log_line("No launchable app binary found on MicroSD; returning to First-Time Setup.\n");
+            ensure_ftu_html_file(0);
+            setup_usb_gadget(active_sd_dev[0] ? active_sd_dev : NULL,
+                             active_ext_dev[0] ? active_ext_dev : NULL,
+                             0);
+            rockbox_found = 0;
+            waited_for_rockbox = 1;
+            continue;
+        }
 
         log_line("Launching application from the MicroSD card...\n");
 
@@ -4413,7 +4999,8 @@ int main(int argc, char *argv[])
                 while (1) sleep(1);
             }
 
-            if (access("/tmp/configapp_switching", F_OK) == 0) {
+            if (access("/tmp/configapp_switching", F_OK) == 0 ||
+                access("/tmp/configapp_launch", F_OK) == 0) {
                 unlink("/tmp/configapp_switching");
                 FILE *lf = fopen("/tmp/configapp_launch", "r");
                 if (lf) {
@@ -4467,15 +5054,18 @@ int main(int argc, char *argv[])
          * - When issues are resolved, seamlessly continue operation! */
         while (1) {
             int usb_to_pc = 0;
-            int ufd = open("/sys/class/android_usb/android0/state", O_RDONLY);
-            if (ufd >= 0) {
-                char usb_state[32] = {0};
-                ssize_t rb = read(ufd, usb_state, sizeof(usb_state) - 1);
-                close(ufd);
-                if (rb > 0) {
-                    usb_state[rb] = '\0';
-                    if (strstr(usb_state, "CONFIGURED") || strstr(usb_state, "CONNECTED")) {
-                        usb_to_pc = 1;
+            if (is_usb_power_online()) {
+                int ufd = open("/sys/class/android_usb/android0/state", O_RDONLY);
+                if (ufd >= 0) {
+                    char usb_state[32] = {0};
+                    ssize_t rb = read(ufd, usb_state, sizeof(usb_state) - 1);
+                    close(ufd);
+                    if (rb > 0) {
+                        usb_state[rb] = '\0';
+                        if (strncmp(usb_state, "CONFIGURED", 10) == 0 ||
+                            strncmp(usb_state, "CONNECTED", 9) == 0) {
+                            usb_to_pc = 1;
+                        }
                     }
                 }
             }

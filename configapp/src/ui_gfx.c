@@ -394,11 +394,105 @@ bool gfx_has_custom_font(void)
     return g_custom_font_active;
 }
 
-#define WP_SHARP_PATH "/mnt/sdcard/.system/meui_wallpaper.raw"
-#define WP_BLUR_PATH  "/mnt/sdcard/.system/meui_wallpaper_blur.raw"
+#define WP_SHARP_PATH   "/mnt/sdcard/.system/meui_wallpaper.raw"
+#define WP_BLUR_PATH    "/mnt/sdcard/.system/meui_wallpaper_blur.raw"
+#define WP_PENDING_PATH "/mnt/sdcard/.system/pending_wallpaper.png"
+#define BOOT_RAW_PATH   "/mnt/sdcard/.system/custom_boot.raw"
+
+bool gfx_has_boot_screen(void)
+{
+    return access(BOOT_RAW_PATH, R_OK) == 0;
+}
+
+void gfx_clear_boot_screen(void)
+{
+    unlink(BOOT_RAW_PATH);
+}
+
+bool gfx_set_boot_screen_from_image(const char *path)
+{
+    if (!path || !*path) return false;
+    int sw = 0, sh = 0, ch = 0;
+    unsigned char *img = stbi_load(path, &sw, &sh, &ch, 4);
+    if (!img || sw <= 0 || sh <= 0) {
+        if (img) stbi_image_free(img);
+        return false;
+    }
+
+    size_t bytes = (size_t)UI_W * (size_t)UI_H * 4;
+    uint8_t *bgra = malloc(bytes);
+    if (!bgra) {
+        stbi_image_free(img);
+        return false;
+    }
+
+    float scale_x = (float)sw / (float)UI_W;
+    float scale_y = (float)sh / (float)UI_H;
+    float scale = (scale_x < scale_y) ? scale_x : scale_y;
+    float crop_w = (float)UI_W * scale;
+    float crop_h = (float)UI_H * scale;
+    float off_x = ((float)sw - crop_w) * 0.5f;
+    float off_y = ((float)sh - crop_h) * 0.5f;
+
+    for (int y = 0; y < UI_H; y++) {
+        float sy = off_y + ((float)y + 0.5f) * scale - 0.5f;
+        if (sy < 0.0f) sy = 0.0f;
+        int y0 = (int)sy;
+        int y1 = (y0 + 1 < sh) ? (y0 + 1) : (sh - 1);
+        float fy = sy - (float)y0;
+        for (int x = 0; x < UI_W; x++) {
+            float sx = off_x + ((float)x + 0.5f) * scale - 0.5f;
+            if (sx < 0.0f) sx = 0.0f;
+            int x0 = (int)sx;
+            int x1 = (x0 + 1 < sw) ? (x0 + 1) : (sw - 1);
+            float fx = sx - (float)x0;
+
+            const unsigned char *p00 = img + (y0 * sw + x0) * 4;
+            const unsigned char *p10 = img + (y0 * sw + x1) * 4;
+            const unsigned char *p01 = img + (y1 * sw + x0) * 4;
+            const unsigned char *p11 = img + (y1 * sw + x1) * 4;
+
+            float w00 = (1.0f - fx) * (1.0f - fy);
+            float w10 = fx * (1.0f - fy);
+            float w01 = (1.0f - fx) * fy;
+            float w11 = fx * fy;
+
+            uint8_t r = (uint8_t)(p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11);
+            uint8_t g = (uint8_t)(p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11);
+            uint8_t b = (uint8_t)(p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11);
+
+            size_t idx = ((size_t)y * (size_t)UI_W + (size_t)x) * 4;
+            bgra[idx + 0] = b;
+            bgra[idx + 1] = g;
+            bgra[idx + 2] = r;
+            bgra[idx + 3] = 0xFF;
+        }
+    }
+    stbi_image_free(img);
+
+    mkdir("/mnt/sdcard/.system", 0777);
+    FILE *f = fopen(BOOT_RAW_PATH, "wb");
+    bool ok = false;
+    if (f) {
+        ok = (fwrite(bgra, 1, bytes, f) == bytes);
+        fflush(f);
+        fsync(fileno(f));
+        fclose(f);
+    }
+    free(bgra);
+    return ok;
+}
+
+bool gfx_set_wallpaper_from_image(const char *path);
 
 static void load_saved_wallpaper(void)
 {
+    if (access(WP_PENDING_PATH, F_OK) == 0) {
+        if (gfx_set_wallpaper_from_image(WP_PENDING_PATH)) {
+            unlink(WP_PENDING_PATH);
+            return;
+        }
+    }
     size_t bytes = (size_t)UI_W * (size_t)UI_H * 4;
     FILE *fs = fopen(WP_SHARP_PATH, "rb");
     FILE *fb_f = fopen(WP_BLUR_PATH, "rb");

@@ -342,6 +342,11 @@ if [[ "${BUILD_DIST:-0}" -eq 1 && -z "${DIST_VERSION:-}" ]]; then
 fi
 export DIST_VERSION BUILD_DIST_IUCE
 
+NUGGET_BUILD_DATE="${NUGGET_BUILD_DATE:-$(date -u '+%Y-%m-%d %H:%M:%S UTC')}"
+NUGGET_GIT_REV="$(git -C "$SCRIPT_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+NUGGET_VERSION_STR="${DIST_VERSION:-dev-$NUGGET_GIT_REV}"
+export NUGGET_BUILD_DATE NUGGET_GIT_REV NUGGET_VERSION_STR
+
 echo "=========================================================="
 echo " Innioasis Y1 Modular Build System"
 echo "=========================================================="
@@ -406,7 +411,7 @@ if [[ "$BUILD_ROOTFS" -eq 1 ]]; then
     mkdir -p "$ROOTFS_DIR/etc" "$ROOTFS_DIR/bin"
 
     # Convert splash and status images.
-    for img in boot sdcard connect errconnect error start; do
+    for img in boot sdcard connect errconnect error start start2 startf update; do
         SRC_IMG=""
 
         if [[ "$img" == "boot" && -f "$SPLASH_DIR/bootorg.png" ]]; then
@@ -438,10 +443,15 @@ if [[ "$BUILD_ROOTFS" -eq 1 ]]; then
     # Clean up any legacy generated bootloader menu raw assets (unused)
     rm -f "$ROOTFS_DIR/etc/bootl_pick"*.raw "$ROOTFS_DIR/etc/bootl_usb.raw" "$ROOTFS_DIR/etc/bootl_terminal.raw" "$ROOTFS_DIR/etc/terminal.raw"
 
+    # Stamp version and build date into initramfs (/etc/VERSION -> boot_nugget.img)
+    cat > "$ROOTFS_DIR/etc/VERSION" << EOF_VER
+VERSION=$NUGGET_VERSION_STR
+BUILD_DATE=$NUGGET_BUILD_DATE
+EOF_VER
+    echo "[+] Stamped boot_nugget.img VERSION: $NUGGET_VERSION_STR ($NUGGET_BUILD_DATE)"
+
     echo "[*] Compiling native utilities with parallel jobs..."
 
-    NUGGET_BUILD_DATE="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
-    NUGGET_GIT_REV="$(git -C "$SCRIPT_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
     "${CC[@]}" -O2 -Wall \
         -DNUGGET_BUILD_DATE="\"$NUGGET_BUILD_DATE\"" \
         -DNUGGET_GIT_REV="\"$NUGGET_GIT_REV\"" \
@@ -868,6 +878,17 @@ if [[ "$PACKAGE_SDCARD" -eq 1 ]]; then
     if ((${#RAW_ASSETS[@]})); then
         cp "${RAW_ASSETS[@]}" "$SD_STAGE/.system/"
     fi
+
+    # Stamp matching VERSION file into /.system/VERSION (packaged in rockbox_sdcard.zip)
+    if [[ "$BUILD_ROOTFS" -eq 0 && -f "$ROOTFS_DIR/etc/VERSION" ]]; then
+        cp -f "$ROOTFS_DIR/etc/VERSION" "$SD_STAGE/.system/VERSION"
+    else
+        cat > "$SD_STAGE/.system/VERSION" << EOF_SD_VER
+VERSION=$NUGGET_VERSION_STR
+BUILD_DATE=$NUGGET_BUILD_DATE
+EOF_SD_VER
+    fi
+    echo "[+] Stamped rockbox_sdcard.zip .system/VERSION: $(tr '\n' ' ' < "$SD_STAGE/.system/VERSION")"
 
     # Bundle stock Android ramdisk into /.system/ramdisk_android.cpio.gz
     if [[ "${BUNDLE_ANDROID_RAMDISK:-1}" -eq 1 ]]; then
