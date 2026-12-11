@@ -1,6 +1,5 @@
 name: "LibY1 Bug issue"
 description: Bug in LibY1
-title: ""
 labels: ["bug", "LibY1"]
 body:
   - type: input

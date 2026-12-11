@@ -1,6 +1,5 @@
 name: "MeUI Bug issue"
 description: Bug in MeUI
-title: ""
 labels: ["bug", "MeUI"]
 body:
   - type: input

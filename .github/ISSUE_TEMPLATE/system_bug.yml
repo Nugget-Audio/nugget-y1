@@ -1,6 +1,5 @@
 name: "System Bug issue"
 description: Bug in System
-title: ""
 labels: ["bug", "System"]
 body:
   - type: input

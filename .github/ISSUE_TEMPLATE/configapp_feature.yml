@@ -1,6 +1,5 @@
 name: "ConfigApp Ask for feature"
 description: Ask for new feature
-title: ""
 labels: ["enhancement", "ConfigApp"]
 body:
   - type: textarea

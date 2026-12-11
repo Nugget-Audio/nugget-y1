@@ -1,6 +1,5 @@
 name: "ConfigApp Bug issue"
 description: Bug in ConfigApp
-title: ""
 labels: ["bug", "ConfigApp"]
 body:
   - type: input

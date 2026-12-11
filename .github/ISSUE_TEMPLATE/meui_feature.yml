@@ -1,6 +1,5 @@
 name: "MeUI Ask for feature"
 description: Ask for new feature
-title: ""
 labels: ["enhancement", "MeUI"]
 body:
   - type: textarea
