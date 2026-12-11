@@ -1,0 +1,27 @@
+name: "System Ask for feature"
+description: Ask for new feature
+title: ""
+labels: ["enhancement", "System"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What problem does this solve or what workflow would it improve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: The proposed solution
+      description: Describe how this feature should look and work.
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional information
+    validations:
+      required: false

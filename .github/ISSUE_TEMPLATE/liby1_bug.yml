@@ -1,0 +1,66 @@
+name: "LibY1 Bug issue"
+description: Bug in LibY1
+title: ""
+labels: ["bug", "LibY1"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Nugget version information
+      description: When booting, the default splash screen will show the VER.
+      placeholder: "0.0.0.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Audio, DAC, and volume
+        - Microphone, recording, and transparency mode
+        - FM radio
+        - Input, clickwheel, touch pads, and MFB
+        - Display and backlight
+        - Bluetooth
+        - Wi-Fi
+        - CPU and power management
+        - RTC and time
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Bug description
+      description: Explain the information about it. Explain in depth in your own words.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps for reproduction
+      placeholder: |
+        1. Open ...
+        2. Select ...
+        3. See it ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs. actual behavior
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Screenshot and info
+      description: Add the screenshot (MENU + PLAY/PAUSE) and the entire file of `.system/y1_debug.txt` and `debuginfo_*.txt`.
+      render: text
+    validations:
+      required: false
