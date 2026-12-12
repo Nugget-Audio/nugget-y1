@@ -7,9 +7,10 @@ set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONF_FILE="$SCRIPT_DIR/build.conf"
+DIST_CONF_FILE="$SCRIPT_DIR/dist.conf"
 
 # ---------------------------------------------------------------------------
-# Default configuration (overridden by build.conf and CLI flags)
+# Default configuration (overridden by build.conf, dist.conf, and CLI flags)
 # ---------------------------------------------------------------------------
 BUILD_LIBY1=1
 BUILD_ROOTFS=1
@@ -18,11 +19,18 @@ BUILD_VIDEO_LIB=1
 BUILD_ROCKBOX=1
 BUILD_MEUI=1
 BUILD_CONFIGAPP=1
+BUILD_BROWSER=1
 DEFAULT_PLAYER="${DEFAULT_PLAYER:-}"
 PACKAGE_SDCARD=1
 BUILD_DIST=0
 BUILD_DIST_IUCE=0
+BUILD_Y1Y2=0
 DIST_VERSION="${DIST_VERSION:-}"
+DIST_INCLUDE_SDK=1
+DIST_INCLUDE_LOGO=1
+DIST_SHA256=1
+DIST_AUTO_YES=0
+CONFIGURE_DIST_ONLY=0
 BUNDLE_BT_BLOBS=1
 BUNDLE_ANDROID_RAMDISK=1
 CUSTOM_APP_BIN=""
@@ -35,6 +43,35 @@ if [[ -f "$CONF_FILE" ]]; then
     source "$CONF_FILE"
 fi
 
+# Pre-scan CLI args so dist.conf is loaded before CLI flags (allowing CLI flags to override dist.conf)
+_WANT_DIST_CONF=0
+_PREV_ARG=""
+for _arg in "$@"; do
+    if [[ "$_PREV_ARG" == "--dist-conf" ]]; then
+        DIST_CONF_FILE="$_arg"
+        _WANT_DIST_CONF=1
+        _PREV_ARG=""
+        continue
+    fi
+    case "$_arg" in
+        --dist|--dist-iuce|--dist-config)
+            _WANT_DIST_CONF=1
+            ;;
+        --dist-conf)
+            _PREV_ARG="--dist-conf"
+            ;;
+    esac
+done
+if [[ "$_WANT_DIST_CONF" -eq 1 && -f "$DIST_CONF_FILE" ]]; then
+    # Preserve env-supplied DIST_VERSION if set
+    _ENV_DIST_VERSION="${DIST_VERSION:-}"
+    # shellcheck disable=SC1090
+    source "$DIST_CONF_FILE"
+    if [[ -n "$_ENV_DIST_VERSION" ]]; then
+        DIST_VERSION="$_ENV_DIST_VERSION"
+    fi
+fi
+
 usage() {
     cat <<EOF
 Usage: $(basename "$0") [OPTIONS]
@@ -43,8 +80,13 @@ Innioasis Y1 Modular Build System (liby1 Hardware Layer + Linux Boot + Rockbox)
 
 Options:
   --gui, --tui, --menu, menuconfig   Launch the interactive Terminal GUI configurator
-  --dist                             Build & assemble complete GitHub release distribution into dist/
+  --dist                             Build & assemble release distribution into dist/ (uses dist.conf)
   --dist-iuce                        Same as --dist, plus package dist/rom.zip for Innioasis Updater CE
+  --dist-config                      Interactively configure & save dist.conf without building
+  --dist-conf <path>                 Use a custom dist configuration file instead of dist.conf
+  --version <ver>                    Set distribution version string (overrides dist.conf)
+  --y1y2                             Package separated Y1 + Y2 distributions in dist/
+  -y, --yes                          Skip interactive dist config confirmation prompt
   --only-liby1                       Build only liby1 (liby1.a, liby1.so, hello_y1)
   --only-rootfs                      Build only liby1 and initramfs rootfs utilities
   --only-bootimg                     Build only liby1, rootfs, and boot_nugget.img
@@ -52,8 +94,19 @@ Options:
   --only-rockbox                     Build only Rockbox (rockbox + rockbox.zip)
   --only-meui                        Build only liby1 + MeUI standalone player
   --only-configapp                   Build only liby1 + ConfigApp
-  --no-rockbox                       Build standalone Y1 SDK & boot image without Rockbox
+  --only-browser                     Build only liby1 + Y1 Web Browser
+  --no-liby1                         Skip building liby1
+  --no-rootfs                        Skip building initramfs rootfs
+  --no-bootimg                       Skip packaging boot_nugget.img
+  --no-video                         Skip building liby1video.so
+  --no-rockbox                       Skip building/packaging Rockbox
   --no-meui                          Skip building/staging MeUI
+  --no-configapp                     Skip building/staging ConfigApp
+  --no-browser                       Skip building/staging Y1 Web Browser
+  --no-sdcard                        Skip packaging SD card zip
+  --no-sdk                           Exclude liby1-sdk.zip from dist/
+  --no-logo                          Exclude logo.bin from dist/
+  --no-sha256                        Skip generating dist/sha256sums.txt
   --default-player <name>            Set default_player (rockbox, meui, configapp)
   --custom-app <path>                Bundle custom ARM binary at /.system/app on SD card
   -j, --jobs <N>                     Number of parallel build jobs (0 = auto-detect)
@@ -71,13 +124,23 @@ while [[ $# -gt 0 ]]; do
             ;;
         --dist)
             BUILD_DIST=1
-            BUILD_ROCKBOX=1
             shift
             ;;
         --dist-iuce)
             BUILD_DIST=1
             BUILD_DIST_IUCE=1
-            BUILD_ROCKBOX=1
+            shift
+            ;;
+        --dist-config)
+            CONFIGURE_DIST_ONLY=1
+            shift
+            ;;
+        --dist-conf)
+            DIST_CONF_FILE="${2:-}"
+            shift 2
+            ;;
+        -y|--yes)
+            DIST_AUTO_YES=1
             shift
             ;;
         --y1y2)
@@ -94,6 +157,9 @@ while [[ $# -gt 0 ]]; do
             BUILD_BOOTIMG=0
             BUILD_VIDEO_LIB=0
             BUILD_ROCKBOX=0
+            BUILD_MEUI=0
+            BUILD_CONFIGAPP=0
+            BUILD_BROWSER=0
             PACKAGE_SDCARD=0
             shift
             ;;
@@ -103,6 +169,9 @@ while [[ $# -gt 0 ]]; do
             BUILD_BOOTIMG=0
             BUILD_VIDEO_LIB=0
             BUILD_ROCKBOX=0
+            BUILD_MEUI=0
+            BUILD_CONFIGAPP=0
+            BUILD_BROWSER=0
             PACKAGE_SDCARD=0
             shift
             ;;
@@ -112,6 +181,9 @@ while [[ $# -gt 0 ]]; do
             BUILD_BOOTIMG=1
             BUILD_VIDEO_LIB=0
             BUILD_ROCKBOX=0
+            BUILD_MEUI=0
+            BUILD_CONFIGAPP=0
+            BUILD_BROWSER=0
             PACKAGE_SDCARD=0
             shift
             ;;
@@ -121,6 +193,9 @@ while [[ $# -gt 0 ]]; do
             BUILD_BOOTIMG=0
             BUILD_VIDEO_LIB=1
             BUILD_ROCKBOX=0
+            BUILD_MEUI=0
+            BUILD_CONFIGAPP=0
+            BUILD_BROWSER=0
             PACKAGE_SDCARD=0
             shift
             ;;
@@ -130,6 +205,9 @@ while [[ $# -gt 0 ]]; do
             BUILD_BOOTIMG=0
             BUILD_VIDEO_LIB=0
             BUILD_ROCKBOX=1
+            BUILD_MEUI=0
+            BUILD_CONFIGAPP=0
+            BUILD_BROWSER=0
             PACKAGE_SDCARD=0
             shift
             ;;
@@ -141,6 +219,7 @@ while [[ $# -gt 0 ]]; do
             BUILD_ROCKBOX=0
             BUILD_MEUI=1
             BUILD_CONFIGAPP=0
+            BUILD_BROWSER=0
             PACKAGE_SDCARD=0
             shift
             ;;
@@ -152,7 +231,36 @@ while [[ $# -gt 0 ]]; do
             BUILD_ROCKBOX=0
             BUILD_MEUI=0
             BUILD_CONFIGAPP=1
+            BUILD_BROWSER=0
             PACKAGE_SDCARD=0
+            shift
+            ;;
+        --only-browser)
+            BUILD_LIBY1=1
+            BUILD_ROOTFS=0
+            BUILD_BOOTIMG=0
+            BUILD_VIDEO_LIB=0
+            BUILD_ROCKBOX=0
+            BUILD_MEUI=0
+            BUILD_CONFIGAPP=0
+            BUILD_BROWSER=1
+            PACKAGE_SDCARD=0
+            shift
+            ;;
+        --no-liby1)
+            BUILD_LIBY1=0
+            shift
+            ;;
+        --no-rootfs)
+            BUILD_ROOTFS=0
+            shift
+            ;;
+        --no-bootimg)
+            BUILD_BOOTIMG=0
+            shift
+            ;;
+        --no-video)
+            BUILD_VIDEO_LIB=0
             shift
             ;;
         --no-rockbox)
@@ -161,6 +269,30 @@ while [[ $# -gt 0 ]]; do
             ;;
         --no-meui)
             BUILD_MEUI=0
+            shift
+            ;;
+        --no-configapp)
+            BUILD_CONFIGAPP=0
+            shift
+            ;;
+        --no-browser)
+            BUILD_BROWSER=0
+            shift
+            ;;
+        --no-sdcard)
+            PACKAGE_SDCARD=0
+            shift
+            ;;
+        --no-sdk)
+            DIST_INCLUDE_SDK=0
+            shift
+            ;;
+        --no-logo)
+            DIST_INCLUDE_LOGO=0
+            shift
+            ;;
+        --no-sha256)
+            DIST_SHA256=0
             shift
             ;;
         --default-player)
@@ -331,16 +463,147 @@ trap cleanup EXIT
 # Build information & prerequisite validation
 # ---------------------------------------------------------------------------
 
-if [[ "${BUILD_DIST:-0}" -eq 1 && -z "${DIST_VERSION:-}" ]]; then
-    if [[ -t 0 ]]; then
-        read -rp "Enter distribution version number: " DIST_VERSION
+save_dist_conf() {
+    cat > "$DIST_CONF_FILE" <<EOF_DIST
+# =============================================================================
+# Innioasis Y1 Distribution Build Configuration (dist.conf)
+# =============================================================================
+# Loaded automatically by \`./build.sh --dist\` and \`./build.sh --dist-iuce\`.
+# Edit this file directly or run \`./build.sh --dist-config\` to configure interactively.
+
+# --- 1. What to Build / Not Build (1 = build, 0 = skip) ---
+BUILD_LIBY1=$BUILD_LIBY1
+BUILD_ROOTFS=$BUILD_ROOTFS
+BUILD_BOOTIMG=$BUILD_BOOTIMG
+BUILD_VIDEO_LIB=$BUILD_VIDEO_LIB
+BUILD_ROCKBOX=$BUILD_ROCKBOX
+BUILD_MEUI=$BUILD_MEUI
+BUILD_CONFIGAPP=$BUILD_CONFIGAPP
+BUILD_BROWSER=$BUILD_BROWSER
+PACKAGE_SDCARD=$PACKAGE_SDCARD
+
+# --- 2. Distribution & Packaging Options ---
+DIST_VERSION="$DIST_VERSION"
+BUILD_DIST_IUCE=$BUILD_DIST_IUCE
+BUILD_Y1Y2=$BUILD_Y1Y2
+DIST_INCLUDE_SDK=$DIST_INCLUDE_SDK
+DIST_INCLUDE_LOGO=$DIST_INCLUDE_LOGO
+DIST_SHA256=$DIST_SHA256
+
+# --- 3. System & Toolchain Options ---
+DEFAULT_PLAYER="$DEFAULT_PLAYER"
+BUNDLE_BT_BLOBS=$BUNDLE_BT_BLOBS
+BUNDLE_ANDROID_RAMDISK=$BUNDLE_ANDROID_RAMDISK
+USE_CCACHE=$USE_CCACHE
+JOBS=$JOBS
+EOF_DIST
+    echo "[+] Saved dist configuration to: $DIST_CONF_FILE"
+}
+
+print_dist_summary() {
+    echo "=========================================================="
+    echo " Distribution Configuration ($DIST_CONF_FILE)"
+    echo "=========================================================="
+    echo "  Build components:"
+    echo "    liby1=$BUILD_LIBY1  rootfs=$BUILD_ROOTFS  bootimg=$BUILD_BOOTIMG  video=$BUILD_VIDEO_LIB"
+    echo "    rockbox=$BUILD_ROCKBOX  meui=$BUILD_MEUI  configapp=$BUILD_CONFIGAPP  browser=$BUILD_BROWSER  sdcard=$PACKAGE_SDCARD"
+    echo "  Other options:"
+    echo "    version=${DIST_VERSION:-(prompt)}  iuce_rom_zip=$BUILD_DIST_IUCE  y1y2=$BUILD_Y1Y2"
+    echo "    include_sdk=$DIST_INCLUDE_SDK  include_logo=$DIST_INCLUDE_LOGO  sha256=$DIST_SHA256"
+    echo "    default_player=${DEFAULT_PLAYER:-(none)}  bt_blobs=$BUNDLE_BT_BLOBS  android_ramdisk=$BUNDLE_ANDROID_RAMDISK"
+    echo "    ccache=$USE_CCACHE  jobs=${JOBS:-0}"
+    echo "=========================================================="
+}
+
+prompt_toggle() {
+    local label="$1"
+    local varname="$2"
+    local cur="${!varname}"
+    local hint="[Y/n]"
+    [[ "$cur" -eq 0 ]] && hint="[y/N]"
+    local ans=""
+    read -rp "  $label $hint: " ans
+    case "$ans" in
+        [Yy]*) printf -v "$varname" '1' ;;
+        [Nn]*) printf -v "$varname" '0' ;;
+        "")    ;;
+    esac
+}
+
+configure_dist_interactive() {
+    echo
+    echo "=== 1. What to Build / Not Build ==="
+    prompt_toggle "Build liby1 (hardware layer)" BUILD_LIBY1
+    prompt_toggle "Build rootfs & /init" BUILD_ROOTFS
+    prompt_toggle "Build boot_nugget.img" BUILD_BOOTIMG
+    prompt_toggle "Build liby1video.so" BUILD_VIDEO_LIB
+    prompt_toggle "Build Rockbox (.rockbox/)" BUILD_ROCKBOX
+    prompt_toggle "Build MeUI (.meui/)" BUILD_MEUI
+    prompt_toggle "Build ConfigApp (.system/configapp/)" BUILD_CONFIGAPP
+    prompt_toggle "Build Y1 Web Browser (WPE WebKit)" BUILD_BROWSER
+    prompt_toggle "Package SD card archive (.zip)" PACKAGE_SDCARD
+
+    echo
+    echo "=== 2. Other Distribution Options ==="
+    local ans=""
+    read -rp "  Default DIST_VERSION (blank = prompt on build) [${DIST_VERSION}]: " ans
+    if [[ -n "$ans" ]]; then
+        [[ "$ans" == "-" ]] && DIST_VERSION="" || DIST_VERSION="$ans"
+    fi
+    prompt_toggle "Package dist/rom.zip (Innioasis Updater CE)" BUILD_DIST_IUCE
+    prompt_toggle "Package separated Y1 + Y2 distributions" BUILD_Y1Y2
+    prompt_toggle "Include liby1-sdk.zip in dist/" DIST_INCLUDE_SDK
+    prompt_toggle "Include logo.bin in dist/" DIST_INCLUDE_LOGO
+    prompt_toggle "Generate dist/sha256sums.txt" DIST_SHA256
+
+    read -rp "  Default player (blank/rockbox/meui/configapp) [${DEFAULT_PLAYER}]: " ans
+    if [[ -n "$ans" ]]; then
+        [[ "$ans" == "-" ]] && DEFAULT_PLAYER="" || DEFAULT_PLAYER="$ans"
+    fi
+    prompt_toggle "Bundle Bluetooth firmware & modules" BUNDLE_BT_BLOBS
+    prompt_toggle "Bundle stock Android ramdisk" BUNDLE_ANDROID_RAMDISK
+    prompt_toggle "Use ccache" USE_CCACHE
+    read -rp "  Parallel jobs (0 = auto) [${JOBS}]: " ans
+    if [[ -n "$ans" ]]; then
+        JOBS="$ans"
+    fi
+
+    save_dist_conf
+}
+
+if [[ "$CONFIGURE_DIST_ONLY" -eq 1 ]]; then
+    print_dist_summary
+    configure_dist_interactive
+    print_dist_summary
+    exit 0
+fi
+
+if [[ "${BUILD_DIST:-0}" -eq 1 ]]; then
+    print_dist_summary
+    if [[ -t 0 && "$DIST_AUTO_YES" -eq 0 ]]; then
+        read -rp "Use this configuration? [Y/n/e(dit)]: " _dist_ans
+        case "$_dist_ans" in
+            [Ee]*)
+                configure_dist_interactive
+                print_dist_summary
+                ;;
+            [Nn]*)
+                echo "[*] Dist build cancelled."
+                exit 0
+                ;;
+        esac
     fi
     if [[ -z "${DIST_VERSION:-}" ]]; then
-        echo "[!] Error: Version number is required when building for --dist (pass --version <num> or DIST_VERSION)."
-        exit 1
+        if [[ -t 0 ]]; then
+            read -rp "Enter distribution version number: " DIST_VERSION
+        fi
+        if [[ -z "${DIST_VERSION:-}" ]]; then
+            echo "[!] Error: Version number is required when building for --dist (pass --version <num> or DIST_VERSION)."
+            exit 1
+        fi
     fi
 fi
-export DIST_VERSION BUILD_DIST_IUCE
+export DIST_VERSION BUILD_DIST_IUCE DIST_INCLUDE_SDK DIST_INCLUDE_LOGO DIST_SHA256 BUILD_BOOTIMG PACKAGE_SDCARD
 
 NUGGET_BUILD_DATE="${NUGGET_BUILD_DATE:-$(date -u '+%Y-%m-%d %H:%M:%S UTC')}"
 NUGGET_GIT_REV="$(git -C "$SCRIPT_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
@@ -355,7 +618,7 @@ if [[ -n "${DIST_VERSION:-}" ]]; then
 fi
 echo "Toolchain:      ${CC[*]}"
 echo "Parallelism:    $JOBS jobs"
-echo "Components:     liby1=$BUILD_LIBY1 rootfs=$BUILD_ROOTFS bootimg=$BUILD_BOOTIMG video=$BUILD_VIDEO_LIB rockbox=$BUILD_ROCKBOX sdcard=$PACKAGE_SDCARD"
+echo "Components:     liby1=$BUILD_LIBY1 rootfs=$BUILD_ROOTFS bootimg=$BUILD_BOOTIMG video=$BUILD_VIDEO_LIB rockbox=$BUILD_ROCKBOX meui=$BUILD_MEUI configapp=$BUILD_CONFIGAPP browser=$BUILD_BROWSER sdcard=$PACKAGE_SDCARD"
 if [[ -n "$CUSTOM_APP_BIN" ]]; then
     echo "Custom App:     $CUSTOM_APP_BIN -> /.system/app"
 fi
@@ -922,6 +1185,17 @@ EOF_SD_VER
         chmod +x "$SD_STAGE/.meui/meui"
     fi
 
+    # Build and stage standalone Y1 Web Browser into /.browser/ (incremental + parallel)
+    if [[ "$BUILD_BROWSER" -eq 1 && -f "$SCRIPT_DIR/browser/Makefile" ]]; then
+        if [[ ! -f "$SCRIPT_DIR/browser/third_party/wpe_arm/lib/libWPEWebKit-2.0.so" ]]; then
+            echo "[*] WPE WebKit sysroot not found; building via Buildroot..."
+            bash "$SCRIPT_DIR/browser/buildroot/build_wpe.sh"
+        fi
+        make -C "$SCRIPT_DIR/browser" -j"${JOBS:-$(nproc)}" CROSS_COMPILE="$CROSS_COMPILE" \
+            STAGE_DIR="$SD_STAGE" USE_WPE=1 stage
+        chmod +x "$SD_STAGE/.browser/browser"
+    fi
+
     # Stage optional custom standalone C application binary at /.system/app
     if [[ -n "$CUSTOM_APP_BIN" ]]; then
         if [[ ! -f "$CUSTOM_APP_BIN" ]]; then
@@ -980,6 +1254,7 @@ EOF_SYSINFO
         zip -u -q "$SD_STAGE/rockbox_sdcard.zip" .rockbox/rockbox
         ZIP_EXTRAS=(.system Videos iPod_Control Playlists)
         [[ -d "$SD_STAGE/.meui" ]] && ZIP_EXTRAS+=(.meui)
+        [[ -d "$SD_STAGE/.browser" ]] && ZIP_EXTRAS+=(.browser)
         zip -u -q -r "$SD_STAGE/rockbox_sdcard.zip" "${ZIP_EXTRAS[@]}"
         mv -f "$SD_STAGE/rockbox_sdcard.zip" "$SCRIPT_DIR/rockbox_sdcard.zip"
         cd "$SCRIPT_DIR"
@@ -989,6 +1264,7 @@ EOF_SYSINFO
         cd "$SD_STAGE"
         ZIP_EXTRAS=(.system Videos iPod_Control Playlists)
         [[ -d "$SD_STAGE/.meui" ]] && ZIP_EXTRAS+=(.meui)
+        [[ -d "$SD_STAGE/.browser" ]] && ZIP_EXTRAS+=(.browser)
         zip -q -r "$SD_STAGE/y1_sdcard.zip" "${ZIP_EXTRAS[@]}"
         mv -f "$SD_STAGE/y1_sdcard.zip" "$SCRIPT_DIR/y1_sdcard.zip"
         cd "$SCRIPT_DIR"
@@ -1000,6 +1276,14 @@ EOF_SYSINFO
     SD_STAGE=""
 else
     echo "[5/6] Skipping SD card packaging (PACKAGE_SDCARD=0)."
+    if [[ "$BUILD_BROWSER" -eq 1 && -f "$SCRIPT_DIR/browser/Makefile" ]]; then
+        if [[ ! -f "$SCRIPT_DIR/browser/third_party/wpe_arm/lib/libWPEWebKit-2.0.so" ]]; then
+            echo "[*] WPE WebKit sysroot not found; building via Buildroot..."
+            bash "$SCRIPT_DIR/browser/buildroot/build_wpe.sh"
+        fi
+        make -C "$SCRIPT_DIR/browser" -j"${JOBS:-$(nproc)}" CROSS_COMPILE="$CROSS_COMPILE" \
+            USE_WPE=1 stage
+    fi
 fi
 
 # ---------------------------------------------------------------------------
