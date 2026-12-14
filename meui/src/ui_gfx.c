@@ -23,8 +23,26 @@
 #include "nanosvgrast.h"
 
 static uint32_t fb[UI_W * UI_H];
+static int g_clip_x0 = 0;
+static int g_clip_x1 = UI_W;
 static int g_clip_y0 = 0;
 static int g_clip_y1 = UI_H;
+
+static bool     g_marquee_active = false;
+static bool     g_marquee_overflowed = false;
+static uint64_t g_marquee_reset_ms = 0;
+
+static uint64_t gfx_mnow_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
+void gfx_marquee_begin_frame(void) { g_marquee_overflowed = false; g_marquee_active = false; }
+void gfx_marquee_reset(void)       { g_marquee_reset_ms = gfx_mnow_ms(); }
+void gfx_set_marquee_active(bool a){ g_marquee_active = a; }
+bool gfx_marquee_needs_redraw(void){ return g_marquee_overflowed; }
 
 void gfx_set_clip_y(int y0, int y1)
 {
@@ -34,6 +52,8 @@ void gfx_set_clip_y(int y0, int y1)
 
 void gfx_reset_clip(void)
 {
+    g_clip_x0 = 0;
+    g_clip_x1 = UI_W;
     g_clip_y0 = 0;
     g_clip_y1 = UI_H;
 }
@@ -241,8 +261,109 @@ static uint64_t wp_now_ms(void)
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
 }
 
+static const struct ui_palette k_pal_light_hc = {
+    .bg           = 0xFFFFFFFFU,
+    .surface      = 0xFFFFFFFFU,
+    .surface_hi   = 0xFFE5E7EBU,
+    .border       = 0xFF000000U,
+    .border_hi    = 0xFF000000U,
+    .accent       = 0xFF000000U,
+    .accent_text  = 0xFFFFFFFFU,
+    .accent_soft  = 0xFFE5E7EBU,
+    .sel_bg       = 0xFFFDE047U,
+    .sel_text     = 0xFF000000U,
+    .modal_bg     = 0xFFFFFFFFU,
+    .modal_hi     = 0xFFE5E7EBU,
+    .modal_border = 0xFF000000U,
+    .text         = 0xFF000000U,
+    .text_dim     = 0xFF111827U,
+    .text_muted   = 0xFF1F2937U,
+    .success      = 0xFF15803DU,
+    .warn         = 0xFFB45309U,
+    .danger       = 0xFFB91C1CU,
+    .key_bg       = 0xFFFFFFFFU,
+    .switch_icon  = 0xFFFFFFFFU,
+};
+
+static const struct ui_palette k_pal_dark_hc = {
+    .bg           = 0xFF000000U,
+    .surface      = 0xFF000000U,
+    .surface_hi   = 0xFF1F2937U,
+    .border       = 0xFFFFFFFFU,
+    .border_hi    = 0xFFFFFF00U,
+    .accent       = 0xFFFFFF00U,
+    .accent_text  = 0xFF000000U,
+    .accent_soft  = 0xFF1F2937U,
+    .sel_bg       = 0xFF1D4ED8U,
+    .sel_text     = 0xFFFFFFFFU,
+    .modal_bg     = 0xFF000000U,
+    .modal_hi     = 0xFF1F2937U,
+    .modal_border = 0xFFFFFFFFU,
+    .text         = 0xFFFFFFFFU,
+    .text_dim     = 0xFFF3F4F6U,
+    .text_muted   = 0xFFE5E7EBU,
+    .success      = 0xFF22C55EU,
+    .warn         = 0xFFF59E0BU,
+    .danger       = 0xFFEF4444U,
+    .key_bg       = 0xFF111827U,
+    .switch_icon  = 0xFF000000U,
+};
+
+static const struct ui_palette k_pal_amber_hc = {
+    .bg           = 0xFF000000U,
+    .surface      = 0xFF0A0800U,
+    .surface_hi   = 0xFF261C00U,
+    .border       = 0xFFFFB000U,
+    .border_hi    = 0xFFFFD000U,
+    .accent       = 0xFFFFB000U,
+    .accent_text  = 0xFF000000U,
+    .accent_soft  = 0xFF261C00U,
+    .sel_bg       = 0xFF332200U,
+    .sel_text     = 0xFFFFD000U,
+    .modal_bg     = 0xFF0A0800U,
+    .modal_hi     = 0xFF261C00U,
+    .modal_border = 0xFFFFB000U,
+    .text         = 0xFFFFB000U,
+    .text_dim     = 0xFFFFC840U,
+    .text_muted   = 0xFFE09800U,
+    .success      = 0xFFFFB000U,
+    .warn         = 0xFFFF8800U,
+    .danger       = 0xFFFF4400U,
+    .key_bg       = 0xFF141000U,
+    .switch_icon  = 0xFF000000U,
+};
+
+static const struct ui_palette k_pal_mono_hc = {
+    .bg           = 0xFF000000U,
+    .surface      = 0xFF000000U,
+    .surface_hi   = 0xFF262626U,
+    .border       = 0xFFFFFFFFU,
+    .border_hi    = 0xFFFFFFFFU,
+    .accent       = 0xFFFFFFFFU,
+    .accent_text  = 0xFF000000U,
+    .accent_soft  = 0xFF262626U,
+    .sel_bg       = 0xFF262626U,
+    .sel_text     = 0xFFFFFFFFU,
+    .modal_bg     = 0xFF000000U,
+    .modal_hi     = 0xFF262626U,
+    .modal_border = 0xFFFFFFFFU,
+    .text         = 0xFFFFFFFFU,
+    .text_dim     = 0xFFE5E5E5U,
+    .text_muted   = 0xFFD4D4D4U,
+    .success      = 0xFFFFFFFFU,
+    .warn         = 0xFFCCCCCCU,
+    .danger       = 0xFFFFFFFFU,
+    .key_bg       = 0xFF141414U,
+    .switch_icon  = 0xFF000000U,
+};
+
 static void update_active_palette(void)
 {
+    int hc = y1_a11y_high_contrast_mode();
+    if (hc == Y1_HC_LIGHT)      { g_pal = &k_pal_light_hc; return; }
+    else if (hc == Y1_HC_DARK)  { g_pal = &k_pal_dark_hc;  return; }
+    else if (hc == Y1_HC_AMBER) { g_pal = &k_pal_amber_hc; return; }
+    else if (hc == Y1_HC_MONO)  { g_pal = &k_pal_mono_hc;  return; }
     if (g_wp_sharp && g_wp_blur) {
         const struct ui_palette *base = g_dark_enabled ? &k_pal_glass_dark : &k_pal_glass_light;
         g_dyn_pal = *base;
@@ -253,6 +374,8 @@ static void update_active_palette(void)
         g_pal = g_dark_enabled ? &k_pal_dark : &k_pal_light;
     }
 }
+
+void gfx_refresh_a11y_palette(void) { update_active_palette(); }
 
 void gfx_set_dark_mode(bool dark)
 {
@@ -931,7 +1054,7 @@ static inline uint32_t div255(uint32_t v)
 
 static inline void blend_pixel(int x, int y, uint32_t col, uint8_t alpha)
 {
-    if ((unsigned)x >= UI_W || y < g_clip_y0 || y >= g_clip_y1 || alpha == 0)
+    if (x < g_clip_x0 || x >= g_clip_x1 || y < g_clip_y0 || y >= g_clip_y1 || alpha == 0)
         return;
     if (alpha == 255) {
         fb[y * UI_W + x] = col | 0xFF000000U;
@@ -1115,6 +1238,93 @@ void gfx_fill_round_rect(int x, int y, int w, int h, int r, uint32_t color)
         if (rx0 < 0) rx0 = 0;
         if (rx1 > UI_W) rx1 = UI_W;
         blend_span_fast(fb + py * UI_W, rx0, rx1, color, a);
+    }
+}
+
+void gfx_fill_round_rect_corners(int x, int y, int w, int h, int rtl, int rtr, int rbl, int rbr, uint32_t color)
+{
+    if (w <= 0 || h <= 0) return;
+    int max_r = (w < h ? w : h) / 2;
+    if (max_r > 64) max_r = 64;
+    if (rtl > max_r) rtl = max_r;
+    if (rtr > max_r) rtr = max_r;
+    if (rbl > max_r) rbl = max_r;
+    if (rbr > max_r) rbr = max_r;
+    if (rtl < 0) rtl = 0;
+    if (rtr < 0) rtr = 0;
+    if (rbl < 0) rbl = 0;
+    if (rbr < 0) rbr = 0;
+
+    uint8_t a = (uint8_t)((color >> 24) & 0xFF);
+    if (a == 0) a = 255;
+
+    const float *itl = (rtl > 0) ? get_corner_insets_aa(rtl, calc_corner_exp_x10(rtl, w, h)) : NULL;
+    const float *itr = (rtr > 0) ? get_corner_insets_aa(rtr, calc_corner_exp_x10(rtr, w, h)) : NULL;
+    const float *ibl = (rbl > 0) ? get_corner_insets_aa(rbl, calc_corner_exp_x10(rbl, w, h)) : NULL;
+    const float *ibr = (rbr > 0) ? get_corner_insets_aa(rbr, calc_corner_exp_x10(rbr, w, h)) : NULL;
+
+    int py0 = y < g_clip_y0 ? g_clip_y0 : y;
+    int py1 = y + h > g_clip_y1 ? g_clip_y1 : y + h;
+
+    for (int py = py0; py < py1; py++) {
+        float ins_l = 0.0f, ins_r = 0.0f;
+        if (py < y + rtl && itl) ins_l = itl[(y + rtl - 1) - py];
+        else if (py >= y + h - rbl && ibl) ins_l = ibl[py - (y + h - rbl)];
+        if (py < y + rtr && itr) ins_r = itr[(y + rtr - 1) - py];
+        else if (py >= y + h - rbr && ibr) ins_r = ibr[py - (y + h - rbr)];
+
+        int il = (int)ins_l, ir = (int)ins_r;
+        uint8_t al = (uint8_t)((1.0f - (ins_l - (float)il)) * (float)a);
+        uint8_t ar = (uint8_t)((1.0f - (ins_r - (float)ir)) * (float)a);
+        int rx0 = x + il;
+        int rx1 = x + w - ir;
+        if (ins_l > 0.0f && al > 0) {
+            if (rx0 >= 0 && rx0 < UI_W) blend_pixel(rx0, py, color, al);
+            rx0++;
+        }
+        if (ins_r > 0.0f && ar > 0) {
+            if (rx1 - 1 >= 0 && rx1 - 1 < UI_W && rx1 - 1 >= rx0) blend_pixel(rx1 - 1, py, color, ar);
+            rx1--;
+        }
+        if (rx0 < 0) rx0 = 0;
+        if (rx1 > UI_W) rx1 = UI_W;
+        blend_span_fast(fb + py * UI_W, rx0, rx1, color, a);
+    }
+}
+
+void gfx_draw_figma_slider(int x, int y, int w, int h, float ratio, bool neutral, bool slim)
+{
+    if (h <= 0) h = slim ? 38 : 60;
+    if (ratio < 0.0f) ratio = 0.0f;
+    if (ratio > 1.0f) ratio = 1.0f;
+
+    gfx_fill_round_rect(x, y, w, h, 40, COL_SURFACE);
+
+    int pad_x = 10, pad_y = 8, gap = 6, handle_w = 10;
+    int ix = x + pad_x;
+    int iy = y + pad_y;
+    int iw = w - pad_x * 2;
+    int ih = h - pad_y * 2;
+    if (iw <= handle_w + gap * 2 || ih <= 4) return;
+
+    int avail = iw - handle_w - gap * 2;
+    int lw = (int)roundf(ratio * (float)avail);
+    if (lw < 0) lw = 0;
+    if (lw > avail) lw = avail;
+
+    int hx = ix + lw + gap;
+    int rx = hx + handle_w + gap;
+    int rw = (ix + iw) - rx;
+
+    int inner_r = slim ? 8 : 12;
+    if (lw > 0) {
+        uint32_t lcol = neutral ? COL_SURFACE_HI : COL_ACCENT;
+        int r_right = neutral ? inner_r : 100;
+        gfx_fill_round_rect_corners(ix, iy, lw, ih, 100, r_right, 100, r_right, lcol);
+    }
+    gfx_fill_round_rect(hx, iy, handle_w, ih, 100, COL_BORDER);
+    if (rw > 0) {
+        gfx_fill_round_rect_corners(rx, iy, rw, ih, inner_r, 100, inner_r, 100, COL_SURFACE_HI);
     }
 }
 
@@ -1451,6 +1661,7 @@ static const struct glyph_entry *get_glyph(uint32_t cp, float size_px, enum ui_f
 int gfx_text_width(const char *utf8, float size_px, enum ui_font_weight weight)
 {
     if (!utf8 || !g_fonts[weight].loaded) return 0;
+    size_px *= y1_a11y_font_scale();
     int width = 0;
     const char *p = utf8;
     while (*p) {
@@ -1596,6 +1807,7 @@ void gfx_draw_text(int x, int y, const char *utf8, float size_px,
                    enum ui_font_weight weight, uint32_t color)
 {
     if (!utf8 || !g_fonts[weight].loaded) return;
+    size_px *= y1_a11y_font_scale();
     if (g_text_shadow && g_wp_sharp && g_wp_blur) {
         uint32_t sh_rgb = g_dark_enabled ? 0x00000000U : 0x00FFFFFFU;
         draw_text_shadow_blurred(x, y, utf8, size_px, weight, sh_rgb);
@@ -1606,9 +1818,41 @@ void gfx_draw_text(int x, int y, const char *utf8, float size_px,
 void gfx_draw_text_ellipsize(int x, int y, int max_w, const char *utf8, float size_px,
                              enum ui_font_weight weight, uint32_t color)
 {
-    if (!utf8) return;
-    if (gfx_text_width(utf8, size_px, weight) <= max_w) {
+    if (!utf8 || max_w <= 0) return;
+    int full_w = gfx_text_width(utf8, size_px, weight);
+    if (full_w <= max_w) {
         gfx_draw_text(x, y, utf8, size_px, weight, color);
+        if (g_marquee_active && y1_a11y_button_shapes())
+            gfx_fill_rect(x, y + (int)size_px + 2, full_w, 2, color);
+        return;
+    }
+    if (g_marquee_active) {
+        g_marquee_overflowed = true;
+        int overflow = full_w - max_w + 4;
+        uint64_t elapsed = gfx_mnow_ms() - g_marquee_reset_ms;
+        int scroll_px = 0;
+        if (y1_a11y_reduce_motion()) {
+            scroll_px = ((elapsed / 1800ULL) % 2ULL) ? overflow : 0;
+        } else {
+            int spd = y1_a11y_marquee_speed_px();
+            uint64_t hold_ms = 550ULL;
+            uint64_t pan_ms  = ((uint64_t)overflow * 1000ULL) / (uint64_t)spd;
+            if (pan_ms < 350ULL) pan_ms = 350ULL;
+            uint64_t cycle = hold_ms + pan_ms + hold_ms + pan_ms;
+            uint64_t pos = elapsed % cycle;
+            if (pos <= hold_ms) scroll_px = 0;
+            else if (pos < hold_ms + pan_ms) scroll_px = (int)(((pos - hold_ms) * (uint64_t)overflow) / pan_ms);
+            else if (pos <= hold_ms + pan_ms + hold_ms) scroll_px = overflow;
+            else scroll_px = overflow - (int)(((pos - (hold_ms + pan_ms + hold_ms)) * (uint64_t)overflow) / pan_ms);
+        }
+        int prev_x0 = g_clip_x0, prev_x1 = g_clip_x1;
+        g_clip_x0 = x < 0 ? 0 : x;
+        g_clip_x1 = (x + max_w) > UI_W ? UI_W : (x + max_w);
+        gfx_draw_text(x - scroll_px, y, utf8, size_px, weight, color);
+        if (y1_a11y_button_shapes())
+            gfx_fill_rect(g_clip_x0, y + (int)size_px + 2, g_clip_x1 - g_clip_x0, 2, color);
+        g_clip_x0 = prev_x0;
+        g_clip_x1 = prev_x1;
         return;
     }
     char buf[192];

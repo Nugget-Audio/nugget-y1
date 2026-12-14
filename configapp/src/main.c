@@ -1,5 +1,6 @@
 #include "ui_gfx.h"
 #include "cfg_registry.h"
+#include "modules_ui.h"
 #include "hangul_ime.h"
 #include "lang.h"
 #include "zmodem.h"
@@ -85,6 +86,16 @@ static bool g_should_exit = false;
 static bool g_boot_mode = false;
 static char g_toast_msg[96] = "";
 static struct timespec g_toast_until = {0, 0};
+static uint64_t g_toast_start_ms = 0;
+static int g_toast_dur_ms = 1200;
+
+/* Modal & slider animation state */
+static float g_modal_anim = 0.0f;
+static int   g_last_modal_kind = 0; /* 1=slider, 2=choice, 3=switch */
+static const struct cfg_item *g_last_modal_item = NULL;
+static float g_slider_anim_ratio = 0.0f;
+static const struct cfg_item *g_slider_anim_item = NULL;
+static uint64_t cfg_now_ms(void);
 
 /* Editable Date/Time staging (synced from system/RTC) */
 static int dt_year = 2026;
@@ -98,13 +109,22 @@ static bool dt_loaded = false;
 static void show_toast(const char *msg, int ms)
 {
     snprintf(g_toast_msg, sizeof(g_toast_msg), "%s", msg ? msg : "");
+    g_toast_start_ms = cfg_now_ms();
+    g_toast_dur_ms = ms > 0 ? ms : 1200;
     clock_gettime(CLOCK_MONOTONIC, &g_toast_until);
-    g_toast_until.tv_sec += ms / 1000;
-    g_toast_until.tv_nsec += (long)(ms % 1000) * 1000000L;
+    g_toast_until.tv_sec += g_toast_dur_ms / 1000;
+    g_toast_until.tv_nsec += (long)(g_toast_dur_ms % 1000) * 1000000L;
     if (g_toast_until.tv_nsec >= 1000000000L) {
         g_toast_until.tv_sec += 1;
         g_toast_until.tv_nsec -= 1000000000L;
     }
+}
+
+static bool toast_anim_active(void)
+{
+    if (!g_toast_msg[0]) return false;
+    uint64_t el = cfg_now_ms() - g_toast_start_ms;
+    return (el < 200ULL || (uint64_t)g_toast_dur_ms - el < 220ULL);
 }
 
 static bool toast_active(void)
@@ -2083,24 +2103,111 @@ static struct cfg_item applet_items[] = {
     { NULL, "Rescan Applets", "애플릿 다시 검색", NULL, NULL, "refresh-cw", CFG_TYPE_ACTION, 0, 0, 0, NULL, NULL, NULL, 0, NULL, NULL, NULL, scan_applets },
 };
 
+static void act_rescan_modules(void)
+{
+    mod_ui_scan();
+    y1_mod_send_control("mod.reload", NULL, NULL);
+    show_toast(g_cfg.lang ? "모듈 다시 검색됨" : "Modules rescanned", 1200);
+}
+
+static void act_restart_modd(void)
+{
+    y1_mod_ensure_daemon();
+    y1_mod_send_control("mod.reload", NULL, NULL);
+    mod_ui_scan();
+    show_toast(g_cfg.lang ? "모듈 데몬 다시 로드됨" : "Module daemon reloaded", 1200);
+}
+
+static const char *hc_choices[]    = { "Off", "Light HC", "Dark HC", "Amber", "Mono" };
+static const char *hc_choices_ko[] = { "끔",  "라이트 고대비", "다크 고대비", "앰버", "흑백" };
+
+static int  get_a11y_hc(void)     { struct y1_a11y_config c; y1_a11y_get(&c); return c.high_contrast_mode; }
+static void set_a11y_hc(int v)    { struct y1_a11y_config c; y1_a11y_get(&c); c.high_contrast_mode = v; y1_a11y_set(&c); gfx_refresh_a11y_palette(); }
+static int  get_a11y_rm(void)     { struct y1_a11y_config c; y1_a11y_get(&c); return c.reduce_motion ? 1 : 0; }
+static void set_a11y_rm(int v)    { struct y1_a11y_config c; y1_a11y_get(&c); c.reduce_motion = (v != 0); y1_a11y_set(&c); }
+static int  get_a11y_bs(void)     { struct y1_a11y_config c; y1_a11y_get(&c); return c.button_shapes ? 1 : 0; }
+static void set_a11y_bs(int v)    { struct y1_a11y_config c; y1_a11y_get(&c); c.button_shapes = (v != 0); y1_a11y_set(&c); }
+static int  get_a11y_fsize(void)  { struct y1_a11y_config c; y1_a11y_get(&c); return c.font_scale_pct; }
+static void set_a11y_fsize(int v) { struct y1_a11y_config c; y1_a11y_get(&c); c.font_scale_pct = v; y1_a11y_set(&c); }
+static int  get_a11y_lim(void)    { struct y1_a11y_config c; y1_a11y_get(&c); return c.audio_limit_pct; }
+static void set_a11y_lim(int v)   { struct y1_a11y_config c; y1_a11y_get(&c); c.audio_limit_pct = v; y1_a11y_set(&c); }
+static int  get_a11y_mono(void)   { struct y1_a11y_config c; y1_a11y_get(&c); return c.mono_audio ? 1 : 0; }
+static void set_a11y_mono(int v)  { struct y1_a11y_config c; y1_a11y_get(&c); c.mono_audio = (v != 0); y1_a11y_set(&c); }
+static int  get_a11y_bal(void)    { struct y1_a11y_config c; y1_a11y_get(&c); return c.audio_balance; }
+static void set_a11y_bal(int v)   { struct y1_a11y_config c; y1_a11y_get(&c); c.audio_balance = v; y1_a11y_set(&c); }
+static int  get_a11y_lp(void)     { struct y1_a11y_config c; y1_a11y_get(&c); return c.long_press_ms; }
+static void set_a11y_lp(int v)    { struct y1_a11y_config c; y1_a11y_get(&c); c.long_press_ms = v; y1_a11y_set(&c); }
+static int  get_a11y_mspd(void)   { return y1_a11y_marquee_speed_px(); }
+static void set_a11y_mspd(int v)  { struct y1_a11y_config c; y1_a11y_get(&c); c.marquee_speed_px = v; y1_a11y_set(&c); }
+
+static struct cfg_item a11y_items[] = {
+    { NULL, "High Contrast",               "고대비 모드",          "Light, Dark, Amber or Mono",     "라이트, 다크, 앰버, 흑백",       "eye",           CFG_TYPE_CHOICE, 0,    4,    1,   NULL, hc_choices, hc_choices_ko, 5, get_a11y_hc,    set_a11y_hc,    NULL, NULL },
+    { NULL, "Reduce Motion",               "동작 줄이기",          "Crossfade instead of sliding",   "슬라이드 대신 페이드 전환",      "activity",      CFG_TYPE_TOGGLE, 0,    1,    1,   NULL, NULL,       NULL,          0, get_a11y_rm,    set_a11y_rm,    NULL, NULL },
+    { NULL, "Highlight/Underline Buttons", "버튼 강조 및 밑줄",    "Underline interactive labels",   "버튼 텍스트에 밑줄 및 강조",     "type",          CFG_TYPE_TOGGLE, 0,    1,    1,   NULL, NULL,       NULL,          0, get_a11y_bs,    set_a11y_bs,    NULL, NULL },
+    { NULL, "Font Size",                   "글꼴 크기",            "Global text scale (85% - 130%)", "전체 텍스트 크기 (85% - 130%)",  "type",          CFG_TYPE_INT,    85,   130,  5,   "%",  NULL,       NULL,          0, get_a11y_fsize, set_a11y_fsize, NULL, NULL },
+    { NULL, "Marquee Speed",               "텍스트 스크롤 속도",   NULL,                             NULL,                             "fast-forward",  CFG_TYPE_INT,    45,   180,  15,  "px/s",NULL,      NULL,          0, get_a11y_mspd,  set_a11y_mspd,  NULL, NULL },
+    { NULL, "Audio Output Limit",          "오디오 출력 제한",     "Max safe listening volume",      "최대 안전 청취 음량",            "volume-2",      CFG_TYPE_INT,    30,   100,  5,   "%",  NULL,       NULL,          0, get_a11y_lim,   set_a11y_lim,   NULL, NULL },
+    { NULL, "Mono Audio",                  "모노 오디오",          "Combine left & right channels",  "좌우 채널을 모노로 합침",        "music",         CFG_TYPE_TOGGLE, 0,    1,    1,   NULL, NULL,       NULL,          0, get_a11y_mono,  set_a11y_mono,  NULL, NULL },
+    { NULL, "L/R Balance",                 "좌우 밸런스",          "-100 Left / 0 Center / +100 R",  "-100 왼쪽 / 0 중앙 / +100 오른쪽","sliders",       CFG_TYPE_INT,    -100, 100,  10,  "%",  NULL,       NULL,          0, get_a11y_bal,   set_a11y_bal,   NULL, NULL },
+    { NULL, "Long Press Time",             "길게 누르기 시간",     "Hold duration for long press",   "길게 누르기 인식 시간",          "clock",         CFG_TYPE_INT,    300,  2000, 100, "ms", NULL,       NULL,          0, get_a11y_lp,    set_a11y_lp,    NULL, NULL },
+};
+
+static const char *const kbd_layout_choices[] = { "QWERTY", "AZERTY", "QWERTZ", "DVORAK" };
+static int  get_kbd_layout(void)  { struct y1_kbd_config c; y1_kbd_get(&c); return c.layout; }
+static void set_kbd_layout(int v) { struct y1_kbd_config c; y1_kbd_get(&c); c.layout = v; y1_kbd_set(&c); }
+static int  get_kbd_lang_bit(int id) { struct y1_kbd_config c; y1_kbd_get(&c); return (c.enabled_langs_mask & (1u << id)) ? 1 : 0; }
+static void set_kbd_lang_bit(int id, int v)
+{
+    struct y1_kbd_config c;
+    y1_kbd_get(&c);
+    if (v) {
+        c.enabled_langs_mask |= (1u << id);
+    } else {
+        uint32_t next = c.enabled_langs_mask & ~(1u << id);
+        if (next == 0) {
+            show_toast(TR("At least one language required", "최소 1개 언어가 필요합니다"), 1200);
+            return;
+        }
+        c.enabled_langs_mask = next;
+    }
+    y1_kbd_set(&c);
+}
+static int  get_kbd_lang_en(void)  { return get_kbd_lang_bit(Y1_KBD_LANG_ID_EN); }
+static void set_kbd_lang_en(int v) { set_kbd_lang_bit(Y1_KBD_LANG_ID_EN, v); }
+static int  get_kbd_lang_ko(void)  { return get_kbd_lang_bit(Y1_KBD_LANG_ID_KO); }
+static void set_kbd_lang_ko(int v) { set_kbd_lang_bit(Y1_KBD_LANG_ID_KO, v); }
+static struct cfg_item keyboard_items[] = {
+    { NULL, "Layout",   "키보드 배열", NULL, NULL, "keyboard", CFG_TYPE_CHOICE, 0, 3, 1, NULL, kbd_layout_choices, kbd_layout_choices, 4, get_kbd_layout,  set_kbd_layout,  NULL, NULL },
+    { NULL, "English",  "영어",       NULL, NULL, "globe",    CFG_TYPE_TOGGLE, 0, 1, 1, NULL, NULL,               NULL,               0, get_kbd_lang_en, set_kbd_lang_en, NULL, NULL },
+    { NULL, "한국어",    "한국어",      NULL, NULL, "globe",    CFG_TYPE_TOGGLE, 0, 1, 1, NULL, NULL,               NULL,               0, get_kbd_lang_ko, set_kbd_lang_ko, NULL, NULL },
+};
+
+static struct cfg_item module_items[] = {
+    { NULL, "Rescan Modules",       "모듈 다시 검색",       NULL, NULL, "refresh-cw", CFG_TYPE_ACTION, 0, 0, 0, NULL, NULL, NULL, 0, NULL, NULL, NULL, act_rescan_modules },
+    { NULL, "Reload Module Daemon", "모듈 데몬 다시 로드",  NULL, NULL, "rotate-ccw", CFG_TYPE_ACTION, 0, 0, 0, NULL, NULL, NULL, 0, NULL, NULL, NULL, act_restart_modd },
+};
+
 static struct cfg_page g_pages[] = {
     /* Top-level Main Menu cards (Lucide SVG icons) */
-    { "software",   "Software",               "소프트웨어",                STR_START_INSTALLED_SOFTWARE_EN,   STR_START_INSTALLED_SOFTWARE_KO,     "play",                0xFF10B981U, launch_items,     (int)(sizeof(launch_items) / sizeof(launch_items[0])),     false, false, true,  false, false, false, false },
-    { "applets",    "Applets",                "애플릿",                    "Run alongside Software",          "소프트웨어와 함께 실행",             "layout-grid-circles", 0xFF0EA5E9U, applet_items,     (int)(sizeof(applet_items) / sizeof(applet_items[0])),     false, false, false, true,  false, false, false },
-    { "settings",   STR_SETTINGS_EN,          STR_SETTINGS_KO,            "System & hardware settings",      "시스템 및 하드웨어 설정",            "settings",            0xFF64748BU, NULL,             0,                                                         false, false, false, false, true,  false, false },
-    { "exit",       STR_EXIT_SHUT_DOWN_EN,    STR_EXIT_SHUT_DOWN_KO,      STR_EXIT_APP_OR_POWER_OFF_EN,      STR_EXIT_APP_OR_POWER_OFF_KO,        "power",               0xFFDC2626U, exit_power_items, (int)(sizeof(exit_power_items) / sizeof(exit_power_items[0])), false, false, false, false, false, false, false },
+    { "software",   "Software",               "소프트웨어",                STR_START_INSTALLED_SOFTWARE_EN,   STR_START_INSTALLED_SOFTWARE_KO,     "play",                0xFF10B981U, launch_items,     (int)(sizeof(launch_items) / sizeof(launch_items[0])),     false, false, true,  false, false, false, false, false },
+    { "applets",    "Applets",                "애플릿",                    "Run alongside Software",          "소프트웨어와 함께 실행",             "layout-grid-circles", 0xFF0EA5E9U, applet_items,     (int)(sizeof(applet_items) / sizeof(applet_items[0])),     false, false, false, true,  false, false, false, false },
+    { "modules",    "Modules",                "모듈",                      "Background plugins & scripts",    "백그라운드 플러그인 및 스크립트",    "blocks",              0xFF8B5CF6U, module_items,     (int)(sizeof(module_items) / sizeof(module_items[0])),     false, false, false, false, true,  false, false, false },
+    { "settings",   STR_SETTINGS_EN,          STR_SETTINGS_KO,            "System & hardware settings",      "시스템 및 하드웨어 설정",            "settings",            0xFF64748BU, NULL,             0,                                                         false, false, false, false, false, true,  false, false },
+    { "exit",       STR_EXIT_SHUT_DOWN_EN,    STR_EXIT_SHUT_DOWN_KO,      STR_EXIT_APP_OR_POWER_OFF_EN,      STR_EXIT_APP_OR_POWER_OFF_KO,        "power",               0xFFDC2626U, exit_power_items, (int)(sizeof(exit_power_items) / sizeof(exit_power_items[0])), false, false, false, false, false, false, false, false },
     /* Settings List sub-pages (in_settings_list = true, Lucide SVG icons) */
-    { "status",     STR_SYSTEM_STATUS_EN,     STR_SYSTEM_STATUS_KO,       STR_BATTERY_CPU_RAM_DISK_EN,       STR_BATTERY_CPU_RAM_DISK_KO,         "activity",            0xFF16A34AU, status_items,     (int)(sizeof(status_items) / sizeof(status_items[0])),     false, false, false, false, false, true,  false },
-    { "display",    STR_DISPLAY_HAPTICS_EN,   STR_DISPLAY_HAPTICS_KO,     STR_BRIGHTNESS_WHEEL_MOTOR_EN,     STR_BRIGHTNESS_WHEEL_MOTOR_KO,       "sun",                 0xFFD97706U, display_items,    (int)(sizeof(display_items) / sizeof(display_items[0])),   false, false, false, false, false, true,  false },
-    { "clickwheel", "Clickwheel",             "클릭휠",                    "Touch, speed, accel & inertia",   "터치, 속도, 가속 및 관성",           "disc",                0xFFF59E0BU, clickwheel_items, (int)(sizeof(clickwheel_items) / sizeof(clickwheel_items[0])), false, false, false, false, false, true,  false },
-    { "cpu",        STR_CPU_POWER_EN,         STR_CPU_POWER_KO,           STR_GOVERNOR_CORE_HOTPLUG_EN,      STR_GOVERNOR_CORE_HOTPLUG_KO,        "cpu",                 0xFF2563EBU, cpu_items,        (int)(sizeof(cpu_items) / sizeof(cpu_items[0])),           false, false, false, false, false, true,  false },
-    { "datetime",   STR_DATE_TIME_EN,         STR_DATE_TIME_KO,           STR_S_12_HOUR_CLOCK_RTC_EN,        STR_S_12_HOUR_CLOCK_RTC_KO,          "clock",               0xFF0EA5E9U, datetime_items,   (int)(sizeof(datetime_items) / sizeof(datetime_items[0])), false, false, false, false, false, true,  false },
-    { "bt",         STR_BLUETOOTH_EN,         STR_BLUETOOTH_KO,           STR_SCAN_PAIR_A2DP_CODEC_EN,       STR_SCAN_PAIR_A2DP_CODEC_KO,         "bluetooth",           0xFF0284C7U, bt_items,         (int)(sizeof(bt_items) / sizeof(bt_items[0])),             true,  false, false, false, false, true,  false },
-    { "wifi",       STR_WI_FI_EN,             STR_WI_FI_KO,               STR_SCAN_CONNECT_WIRELESS_EN,      STR_SCAN_CONNECT_WIRELESS_KO,        "wifi",                0xFF0284C7U, wifi_items,       (int)(sizeof(wifi_items) / sizeof(wifi_items[0])),         false, true,  false, false, false, true,  false },
-    { "usb",        STR_USB_STORAGE_EN,       STR_USB_STORAGE_KO,         STR_IPOD_MODE_DISK_SYNC_EN,        STR_IPOD_MODE_DISK_SYNC_KO,          "usb",                 0xFF7C3AEDU, usb_items,        (int)(sizeof(usb_items) / sizeof(usb_items[0])),           false, false, false, false, false, true,  false },
-    { "serial",     STR_SERIAL_TERMINAL_EN,   STR_SERIAL_TERMINAL_KO,     STR_USB_ACM_ROOT_CONSOLE_EN,       STR_USB_ACM_ROOT_CONSOLE_KO,         "terminal",            0xFF0F766EU, serial_items,     (int)(sizeof(serial_items) / sizeof(serial_items[0])),     false, false, false, false, false, true,  false },
-    { "debug",      STR_DEBUG_INFO_EN,        STR_DEBUG_INFO_KO,          STR_HARDWARE_SYSTEM_DUMP_EN,       STR_HARDWARE_SYSTEM_DUMP_KO,         "bug",                 0xFF6366F1U, debug_items,      (int)(sizeof(debug_items) / sizeof(debug_items[0])),       false, false, false, false, false, true,  true  },
-    { "system",     "System",                 "시스템",                    STR_LANGUAGE_DEBUG_LOGS_EN,        STR_LANGUAGE_DEBUG_LOGS_KO,          "settings",            0xFF64748BU, power_items,      (int)(sizeof(power_items) / sizeof(power_items[0])),       false, false, false, false, false, true,  false },
+    { "status",     STR_SYSTEM_STATUS_EN,     STR_SYSTEM_STATUS_KO,       STR_BATTERY_CPU_RAM_DISK_EN,       STR_BATTERY_CPU_RAM_DISK_KO,         "activity",            0xFF16A34AU, status_items,     (int)(sizeof(status_items) / sizeof(status_items[0])),     false, false, false, false, false, false, true,  false },
+    { "display",    STR_DISPLAY_HAPTICS_EN,   STR_DISPLAY_HAPTICS_KO,     STR_BRIGHTNESS_WHEEL_MOTOR_EN,     STR_BRIGHTNESS_WHEEL_MOTOR_KO,       "sun",                 0xFFD97706U, display_items,    (int)(sizeof(display_items) / sizeof(display_items[0])),   false, false, false, false, false, false, true,  false },
+    { "a11y",       "Accessibility",          "손쉬운 사용",               "Contrast, motion, audio & hold",  "고대비, 동작, 오디오, 길게 누르기", "accessibility",       0xFF2563EBU, a11y_items,       (int)(sizeof(a11y_items) / sizeof(a11y_items[0])),         false, false, false, false, false, false, true,  false },
+    { "keyboard",   "Keyboard",               "키보드",                    "Layout & languages",            "배열 및 언어 설정",                 "keyboard",            0xFF0EA5E9U, keyboard_items,   (int)(sizeof(keyboard_items) / sizeof(keyboard_items[0])), false, false, false, false, false, false, true,  false },
+    { "clickwheel", "Clickwheel",             "클릭휠",                    "Touch, speed, accel & inertia",   "터치, 속도, 가속 및 관성",           "disc",                0xFFF59E0BU, clickwheel_items, (int)(sizeof(clickwheel_items) / sizeof(clickwheel_items[0])), false, false, false, false, false, false, true,  false },
+    { "cpu",        STR_CPU_POWER_EN,         STR_CPU_POWER_KO,           STR_GOVERNOR_CORE_HOTPLUG_EN,      STR_GOVERNOR_CORE_HOTPLUG_KO,        "cpu",                 0xFF2563EBU, cpu_items,        (int)(sizeof(cpu_items) / sizeof(cpu_items[0])),           false, false, false, false, false, false, true,  false },
+    { "datetime",   STR_DATE_TIME_EN,         STR_DATE_TIME_KO,           STR_S_12_HOUR_CLOCK_RTC_EN,        STR_S_12_HOUR_CLOCK_RTC_KO,          "clock",               0xFF0EA5E9U, datetime_items,   (int)(sizeof(datetime_items) / sizeof(datetime_items[0])), false, false, false, false, false, false, true,  false },
+    { "bt",         STR_BLUETOOTH_EN,         STR_BLUETOOTH_KO,           STR_SCAN_PAIR_A2DP_CODEC_EN,       STR_SCAN_PAIR_A2DP_CODEC_KO,         "bluetooth",           0xFF0284C7U, bt_items,         (int)(sizeof(bt_items) / sizeof(bt_items[0])),             true,  false, false, false, false, false, true,  false },
+    { "wifi",       STR_WI_FI_EN,             STR_WI_FI_KO,               STR_SCAN_CONNECT_WIRELESS_EN,      STR_SCAN_CONNECT_WIRELESS_KO,        "wifi",                0xFF0284C7U, wifi_items,       (int)(sizeof(wifi_items) / sizeof(wifi_items[0])),         false, true,  false, false, false, false, true,  false },
+    { "usb",        STR_USB_STORAGE_EN,       STR_USB_STORAGE_KO,         STR_IPOD_MODE_DISK_SYNC_EN,        STR_IPOD_MODE_DISK_SYNC_KO,          "usb",                 0xFF7C3AEDU, usb_items,        (int)(sizeof(usb_items) / sizeof(usb_items[0])),           false, false, false, false, false, false, true,  false },
+    { "serial",     STR_SERIAL_TERMINAL_EN,   STR_SERIAL_TERMINAL_KO,     STR_USB_ACM_ROOT_CONSOLE_EN,       STR_USB_ACM_ROOT_CONSOLE_KO,         "terminal",            0xFF0F766EU, serial_items,     (int)(sizeof(serial_items) / sizeof(serial_items[0])),     false, false, false, false, false, false, true,  false },
+    { "debug",      STR_DEBUG_INFO_EN,        STR_DEBUG_INFO_KO,          STR_HARDWARE_SYSTEM_DUMP_EN,       STR_HARDWARE_SYSTEM_DUMP_KO,         "bug",                 0xFF6366F1U, debug_items,      (int)(sizeof(debug_items) / sizeof(debug_items[0])),       false, false, false, false, false, false, true,  true  },
+    { "system",     "System",                 "시스템",                    STR_LANGUAGE_DEBUG_LOGS_EN,        STR_LANGUAGE_DEBUG_LOGS_KO,          "settings",            0xFF64748BU, power_items,      (int)(sizeof(power_items) / sizeof(power_items[0])),       false, false, false, false, false, false, true,  false },
 };
 
 #define NUM_PAGES ((int)(sizeof(g_pages) / sizeof(g_pages[0])))
@@ -2297,6 +2404,10 @@ static int cfg_item_index_for_row(const struct cfg_page *pg, int row)
         return (row >= g_launch_count && row < g_launch_count + pg->num_items) ? (row - g_launch_count) : -1;
     if (pg->is_applet_page)
         return (row >= g_applet_count && row < g_applet_count + pg->num_items) ? (row - g_applet_count) : -1;
+    if (pg->is_modules_page) {
+        int mc = mod_ui_count();
+        return (row >= mc && row < mc + pg->num_items) ? (row - mc) : -1;
+    }
     return (row >= 0 && row < pg->num_items) ? row : -1;
 }
 
@@ -2308,6 +2419,10 @@ static const char *cfg_row_label(const struct cfg_page *pg, int idx)
         return TR(g_launch_apps[idx].name, g_launch_apps[idx].name_ko[0] ? g_launch_apps[idx].name_ko : g_launch_apps[idx].name);
     if (pg->is_applet_page && idx >= 0 && idx < g_applet_count)
         return TR(g_applets[idx].name, g_applets[idx].name_ko[0] ? g_applets[idx].name_ko : g_applets[idx].name);
+    if (pg->is_modules_page && idx >= 0 && idx < mod_ui_count()) {
+        const struct mod_entry *me = mod_ui_get(idx);
+        if (me) return TR(me->name, me->name_ko[0] ? me->name_ko : me->name);
+    }
     int extra = idx - pg->num_items;
     if (pg->is_settings_hub) {
         int tp = settings_list_page_at(extra);
@@ -2380,15 +2495,27 @@ static void draw_toast_overlay(void)
     if (!toast_active())
         return;
     gfx_set_text_shadow(false);
+    uint64_t now = cfg_now_ms();
+    uint64_t el = now - g_toast_start_ms;
+    uint64_t total = (uint64_t)g_toast_dur_ms;
+    float t = 1.0f;
+    if (el < 180ULL) t = (float)el / 180.0f;
+    else if (total > 180ULL && el > total - 180ULL) t = (float)(total - el) / 180.0f;
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    float ease = 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t);
+
     int tw = gfx_text_width(g_toast_msg, 19.5f, UI_FONT_SEMIBOLD);
     int pw = tw + 40;
     if (pw > UI_W - 24) pw = UI_W - 24;
     int px = (UI_W - pw) / 2;
-    int py = UI_H - 58;
-    gfx_fill_round_rect(px, py, pw, 44, 22, COL_MODAL_BG);
-    gfx_stroke_round_rect(px, py, pw, 44, 22, 2, COL_MODAL_BORDER);
+    int slide = y1_a11y_reduce_motion() ? 0 : (int)roundf((1.0f - ease) * 32.0f);
+    int py = UI_H - 58 + slide;
+    uint32_t bg = (COL_MODAL_BG & 0x00FFFFFFU) | ((uint32_t)roundf(ease * 245.0f) << 24);
+    uint32_t fg = (COL_TEXT & 0x00FFFFFFU) | ((uint32_t)roundf(ease * 255.0f) << 24);
+    gfx_fill_round_rect(px, py, pw, 44, 22, bg);
     gfx_draw_text_ellipsize(px + 20, py + 11, pw - 40, g_toast_msg,
-                            19.5f, UI_FONT_SEMIBOLD, COL_TEXT);
+                            19.5f, UI_FONT_SEMIBOLD, fg);
 }
 
 static void render_home(int ox)
@@ -2438,7 +2565,9 @@ static void render_home(int ox)
 
         gfx_fill_round_rect(x, y, card_w, card_h, r, bg);
         if (sel)
-            gfx_stroke_round_rect(x, y, card_w, card_h, r, 2, COL_BORDER_HI);
+            gfx_stroke_round_rect(x, y, card_w, card_h, r, (y1_a11y_high_contrast() || y1_a11y_button_shapes()) ? 3 : 2, COL_BORDER_HI);
+        else if (y1_a11y_high_contrast())
+            gfx_stroke_round_rect(x, y, card_w, card_h, r, 1, COL_BORDER);
 
         uint32_t badge_bg = (sel && !gfx_has_wallpaper()) ? COL_ACCENT : COL_SURFACE_HI;
         uint32_t icon_col = (sel && !gfx_has_wallpaper()) ? COL_ACCENT_TEXT : COL_TEXT;
@@ -2446,12 +2575,14 @@ static void render_home(int ox)
         gfx_draw_icon(g_pages[i].icon, x + 26, y + 26, 30, icon_col);
 
         gfx_set_text_shadow(false);
+        gfx_set_marquee_active(sel);
         const char *ptitle = TR(g_pages[i].title, g_pages[i].title_ko);
         const char *psub = TR(g_pages[i].subtitle, g_pages[i].subtitle_ko);
         gfx_draw_text_ellipsize(x + 14, y + 73, card_w - 28,
                                 ptitle, 26.0f, UI_FONT_SEMIBOLD, sel ? COL_SEL_TEXT : COL_TEXT);
         gfx_draw_text_ellipsize(x + 14, y + 105, card_w - 28,
                                 psub, 21.5f, UI_FONT_REGULAR, COL_TEXT_DIM);
+        gfx_set_marquee_active(false);
         gfx_set_text_shadow(false);
 
         if (sel) {
@@ -2463,55 +2594,51 @@ static void render_home(int ox)
                        g_home_row_scroll_anim, visible_rows, total_rows);
 }
 
-static void render_slider_modal(const struct cfg_item *it)
+static void render_slider_modal(const struct cfg_item *it, float anim)
 {
     gfx_set_text_shadow(false);
-    int mw = 420, mh = 160;
+    float ease = 1.0f - (1.0f - anim) * (1.0f - anim) * (1.0f - anim);
+    int y_off = y1_a11y_reduce_motion() ? 0 : (int)roundf((1.0f - ease) * 28.0f);
+    int mw = 420, mh = 156;
     int mx = (UI_W - mw) / 2;
-    int my = (UI_H - mh) / 2;
+    int my = (UI_H - mh) / 2 + y_off;
 
     gfx_fill_round_rect(mx, my, mw, mh, 36, COL_MODAL_BG);
-    gfx_stroke_round_rect(mx, my, mw, mh, 36, 2, COL_BORDER_HI);
 
-    gfx_draw_text(mx + 24, my + 20, TR(it->label, it->label_ko),
+    gfx_draw_text(mx + 24, my + 22, TR(it->label, it->label_ko),
                   24.0f, UI_FONT_SEMIBOLD, COL_TEXT);
 
     int val = it->get_int ? it->get_int() : it->min_val;
     char vbuf[32];
     snprintf(vbuf, sizeof(vbuf), "%d%s", val, it->unit ? it->unit : "");
     int vw = gfx_text_width(vbuf, 24.0f, UI_FONT_SEMIBOLD);
-    gfx_draw_text(mx + mw - 24 - vw, my + 20, vbuf, 24.0f, UI_FONT_SEMIBOLD, COL_ACCENT_TEXT);
+    gfx_draw_text(mx + mw - 24 - vw, my + 22, vbuf, 24.0f, UI_FONT_SEMIBOLD, COL_ACCENT_TEXT);
 
-    int tx = mx + 24, ty = my + 90, tw = mw - 48, th = 14;
-    gfx_fill_round_rect(tx, ty, tw, th, 7, COL_SURFACE_HI);
     int range = it->max_val - it->min_val;
-    int fill_w = (range > 0) ? ((val - it->min_val) * tw) / range : 0;
-    if (fill_w < 10 && val > it->min_val) fill_w = 10;
-    if (fill_w > tw) fill_w = tw;
-    if (fill_w > 0)
-        gfx_fill_round_rect(tx, ty, fill_w, th, 7, COL_ACCENT);
-
-    int kx = tx + fill_w - 10;
-    if (kx < tx) kx = tx;
-    if (kx > tx + tw - 20) kx = tx + tw - 20;
-    gfx_fill_round_rect(kx, ty - 5, 24, 24, 10, COL_SUCCESS);
-    gfx_stroke_round_rect(kx, ty - 5, 24, 24, 10, 1, COL_BORDER_HI);
+    float target_ratio = (range > 0) ? (float)(val - it->min_val) / (float)range : 0.0f;
+    if (g_slider_anim_item != it) {
+        g_slider_anim_item = it;
+        g_slider_anim_ratio = target_ratio;
+    }
+    bool is_neutral = (it->min_val < 0);
+    gfx_draw_figma_slider(mx + 24, my + 74, mw - 48, 60, g_slider_anim_ratio, is_neutral, false);
 }
 
-static void render_choice_modal(const struct cfg_item *it)
+static void render_choice_modal(const struct cfg_item *it, float anim)
 {
     if (!it || it->num_choices <= 0) return;
     gfx_set_text_shadow(false);
+    float ease = 1.0f - (1.0f - anim) * (1.0f - anim) * (1.0f - anim);
+    int y_off = y1_a11y_reduce_motion() ? 0 : (int)roundf((1.0f - ease) * 28.0f);
     int n = it->num_choices;
     int vis = (n > 4) ? 4 : n;
     int row_h = 46, gap = 6;
     int mw = 380;
     int mh = 72 + vis * (row_h + gap) + 12;
     int mx = (UI_W - mw) / 2;
-    int my = (UI_H - mh) / 2;
+    int my = (UI_H - mh) / 2 + y_off;
 
     gfx_fill_round_rect(mx, my, mw, mh, 30, COL_MODAL_BG);
-    gfx_stroke_round_rect(mx, my, mw, mh, 30, 2, COL_BORDER_HI);
     gfx_draw_text_ellipsize(mx + 22, my + 18, mw - 44, TR(it->label, it->label_ko),
                             23.0f, UI_FONT_SEMIBOLD, COL_TEXT);
 
@@ -2538,19 +2665,18 @@ static void render_choice_modal(const struct cfg_item *it)
     }
 }
 
-static void render_switch_modal(void)
+static void render_switch_modal(float anim)
 {
-    if (!g_switch_open)
-        return;
     if (!g_switch_is_quit && (g_switch_target_idx < 0 || g_switch_target_idx >= g_launch_count))
         return;
     gfx_set_text_shadow(false);
+    float ease = 1.0f - (1.0f - anim) * (1.0f - anim) * (1.0f - anim);
+    int y_off = y1_a11y_reduce_motion() ? 0 : (int)roundf((1.0f - ease) * 28.0f);
     int mw = 410, mh = 196;
     int mx = (UI_W - mw) / 2;
-    int my = (UI_H - mh) / 2;
+    int my = (UI_H - mh) / 2 + y_off;
 
     gfx_fill_round_rect(mx, my, mw, mh, 30, COL_MODAL_BG);
-    gfx_stroke_round_rect(mx, my, mw, mh, 30, 2, COL_BORDER_HI);
     gfx_draw_text_ellipsize(mx + 24, my + 22, mw - 48,
                             g_switch_is_quit ? TR("Quit Running App?", "실행 중인 앱 종료?") : TR_ID(STR_CLOSE_APP_TITLE),
                             24.0f, UI_FONT_SEMIBOLD, COL_TEXT);
@@ -2848,6 +2974,7 @@ static void render_page(int ox)
     else if (pg->is_wifi_page && !page_locked) extra_rows = g_wifi_net_count;
     else if (pg->is_launch_page) extra_rows = g_launch_count;
     else if (pg->is_applet_page) extra_rows = g_applet_count;
+    else if (pg->is_modules_page) extra_rows = mod_ui_count();
     else if (pg->is_settings_hub) extra_rows = settings_list_count();
     else if (pg->is_debug_page) extra_rows = g_dbg_count;
     int total_rows = pg->num_items + extra_rows;
@@ -2882,7 +3009,10 @@ static void render_page(int ox)
         uint32_t bg = cfg_lerp_argb(COL_SURFACE, COL_SEL_BG, t);
         gfx_fill_round_rect(x, y, w, row_h, r, bg);
         if (sel)
-            gfx_stroke_round_rect(x, y, w, row_h, r, 2, COL_BORDER_HI);
+            gfx_stroke_round_rect(x, y, w, row_h, r, (y1_a11y_high_contrast() || y1_a11y_button_shapes()) ? 3 : 2, COL_BORDER_HI);
+        else if (y1_a11y_high_contrast())
+            gfx_stroke_round_rect(x, y, w, row_h, r, 1, COL_BORDER);
+        gfx_set_marquee_active(sel);
 
         int it_idx = cfg_item_index_for_row(pg, idx);
         if (it_idx >= 0) {
@@ -2890,11 +3020,30 @@ static void render_page(int ox)
             bool item_disabled = page_locked && (it->type != CFG_TYPE_INFO);
             uint32_t title_col = item_disabled ? COL_TEXT_MUTED : COL_TEXT;
             gfx_draw_icon(it->icon ? it->icon : "sliders", x + 14, y + 20, 28, title_col);
+            int right_reserve = 28;
+            if (item_disabled) right_reserve = 96;
+            else if (it->type == CFG_TYPE_TOGGLE) right_reserve = 82;
+            else if (it->type == CFG_TYPE_TRISTATE) right_reserve = 106;
+            else if (it->type == CFG_TYPE_ACTION) right_reserve = 44;
+            else if (it->type == CFG_TYPE_CHOICE && it->get_int && it->choices) {
+                int c = it->get_int();
+                if (c < 0 || c >= it->num_choices) c = 0;
+                const char *vs = (g_cfg.lang == 1 && it->choices_ko) ? it->choices_ko[c] : it->choices[c];
+                right_reserve = gfx_text_width(vs, 20.0f, UI_FONT_SEMIBOLD) + 48;
+            } else if (it->type == CFG_TYPE_INT && it->get_int) {
+                char vb[32];
+                snprintf(vb, sizeof(vb), "%d%s", it->get_int(), it->unit ? it->unit : "");
+                right_reserve = gfx_text_width(vb, 20.0f, UI_FONT_SEMIBOLD) + 48;
+            } else if (it->type == CFG_TYPE_INFO) {
+                right_reserve = 200;
+            }
+            int text_w = w - 52 - right_reserve;
+            if (text_w < 120) text_w = 120;
             int title_y = it->subtitle ? (y + 7) : (y + 20);
-            gfx_draw_text_ellipsize(x + 52, title_y, 232, TR(it->label, it->label_ko), 24.0f,
+            gfx_draw_text_ellipsize(x + 52, title_y, text_w, TR(it->label, it->label_ko), 24.0f,
                                     UI_FONT_SEMIBOLD, title_col);
             if (it->subtitle) {
-                gfx_draw_text_ellipsize(x + 52, y + 38, 232, TR(it->subtitle, it->subtitle_ko),
+                gfx_draw_text_ellipsize(x + 52, y + 38, text_w, TR(it->subtitle, it->subtitle_ko),
                                         18.5f, UI_FONT_REGULAR, COL_TEXT_MUTED);
             }
 
@@ -3017,6 +3166,25 @@ static void render_page(int ox)
             int bw = gfx_text_width(badge, 19.0f, UI_FONT_SEMIBOLD) + 26;
             gfx_fill_round_rect(x + w - 14 - bw, y + 15, bw, 38, 19, COL_ACCENT);
             gfx_draw_text(x + w - 14 - bw + 13, y + 21, badge, 19.0f, UI_FONT_SEMIBOLD, COL_ACCENT_TEXT);
+        } else if (pg->is_modules_page) {
+            const struct mod_entry *me = mod_ui_get(idx);
+            if (me) {
+                gfx_draw_icon("blocks", x + 16, y + 20, 28, COL_TEXT);
+                const char *mname = TR(me->name, me->name_ko[0] ? me->name_ko : me->name);
+                const char *msub = me->status[0] ? me->status
+                    : (me->description[0] ? TR(me->description, me->description_ko[0] ? me->description_ko : me->description)
+                                          : me->targets);
+                gfx_draw_text_ellipsize(x + 56, y + 7, 250, mname, 24.0f,
+                                        UI_FONT_SEMIBOLD, COL_TEXT);
+                gfx_draw_text_ellipsize(x + 56, y + 38, 250, msub, 18.5f,
+                                        UI_FONT_REGULAR, COL_TEXT_MUTED);
+                const char *badge = me->enabled ? TR("ON", "켬") : TR("OFF", "끔");
+                int bw = gfx_text_width(badge, 18.5f, UI_FONT_SEMIBOLD) + 24;
+                uint32_t bcol = me->enabled ? COL_SUCCESS : (sel ? COL_SURFACE : COL_SURFACE_HI);
+                uint32_t tcol = me->enabled ? COL_SWITCH_ICON : COL_TEXT_MUTED;
+                gfx_fill_round_rect(x + w - 14 - bw, y + 16, bw, 36, 18, bcol);
+                gfx_draw_text(x + w - 14 - bw + 12, y + 21, badge, 18.5f, UI_FONT_SEMIBOLD, tcol);
+            }
         } else if (pg->is_debug_page) {
             int d_idx = idx - pg->num_items;
             const char *line = g_dbg_lines[d_idx];
@@ -3099,183 +3267,424 @@ static void render_page(int ox)
         }
     }
 
+    gfx_set_marquee_active(false);
     gfx_reset_clip();
     gfx_draw_scrollbar(UI_W - 12, list_top, visible_rows * step - gap,
                        g_item_scroll_anim, visible_rows, total_rows);
 
     int modal_it = cfg_item_index_for_row(pg, g_item_sel);
-    if (g_editing_slider && modal_it >= 0)
-        render_slider_modal(&pg->items[modal_it]);
-    if (g_editing_choice && modal_it >= 0)
-        render_choice_modal(&pg->items[modal_it]);
-    if (g_switch_open)
-        render_switch_modal();
+    if (g_editing_slider && modal_it >= 0) {
+        g_last_modal_kind = 1;
+        g_last_modal_item = &pg->items[modal_it];
+    } else if (g_editing_choice && modal_it >= 0) {
+        g_last_modal_kind = 2;
+        g_last_modal_item = &pg->items[modal_it];
+    } else if (g_switch_open) {
+        g_last_modal_kind = 3;
+        g_last_modal_item = NULL;
+    }
+    if (g_modal_anim > 0.02f) {
+        uint8_t dim_a = (uint8_t)roundf(g_modal_anim * 100.0f);
+        gfx_fill_rect(0, 0, UI_W, UI_H, ((uint32_t)dim_a << 24));
+        if (g_last_modal_kind == 1 && g_last_modal_item)
+            render_slider_modal(g_last_modal_item, g_modal_anim);
+        else if (g_last_modal_kind == 2 && g_last_modal_item)
+            render_choice_modal(g_last_modal_item, g_modal_anim);
+        else if (g_last_modal_kind == 3)
+            render_switch_modal(g_modal_anim);
+    }
 }
 
 /* =========================================================================
  * On-Screen Keyboard (Wi-Fi Passphrase Entry)
  * ========================================================================= */
 static bool g_osk_active = false;
+static bool g_osk_for_mod = false;
 static char g_osk_ssid[64] = "";
-static char g_osk_buf[96] = "";
+static char g_osk_buf[256] = "";
 static int  g_osk_len = 0;
-static int  g_osk_mode = 0; /* 0 = lower, 1 = upper, 2 = symbols, 3 = hangul, 4 = hangul shift */
-static int  g_osk_sel = 0;  /* 0..39 (4 rows x 10 cols) */
+static int  g_osk_cursor = 0;
+static int  g_osk_lang = Y1_KBD_LANG_ID_EN;
+static int  g_osk_page = 0;      /* 0 = typing, 1 = symbols/numbers */
+static int  g_osk_shift = 0;     /* page 0: 0=off, 1=one-shot, 2=lock; page 1: 0=nums, 1=more syms */
+static int  g_osk_row = 0;       /* 0..3 */
+static int  g_osk_col = 0;
+static float g_osk_anim = 0.0f;
 static struct hangul_ime g_osk_ime = { -1, -1, -1, 0 };
 
-static const char *const osk_keys[5][40] = {
-    {
-        "1","2","3","4","5","6","7","8","9","0",
-        "q","w","e","r","t","y","u","i","o","p",
-        "a","s","d","f","g","h","j","k","l","DEL",
-        "ABC","z","x","c","v","b","n","m","SPC","OK"
-    },
-    {
-        "!","@","#","$","%","^","&","*","(",")",
-        "Q","W","E","R","T","Y","U","I","O","P",
-        "A","S","D","F","G","H","J","K","L","DEL",
-        "SYM","Z","X","C","V","B","N","M","SPC","OK"
-    },
-    {
-        "-","_","=","+","[","]","{","}","\\","|",
-        ";",":","'","\"",",",".","<",">","/","?",
-        "`","~","!","@","#","$","%","^","&","DEL",
-        "한글","(",")","*","+","-","_",".","SPC","OK"
-    },
-    {
-        "1","2","3","4","5","6","7","8","9","0",
-        "ㅂ","ㅈ","ㄷ","ㄱ","ㅅ","ㅛ","ㅕ","ㅑ","ㅐ","ㅔ",
-        "ㅁ","ㄴ","ㅇ","ㄹ","ㅎ","ㅗ","ㅓ","ㅏ","ㅣ","DEL",
-        "쌍자","ㅋ","ㅌ","ㅊ","ㅍ","ㅠ","ㅜ","ㅡ","SPC","OK"
-    },
-    {
-        "1","2","3","4","5","6","7","8","9","0",
-        "ㅃ","ㅉ","ㄸ","ㄲ","ㅆ","ㅛ","ㅕ","ㅑ","ㅒ","ㅖ",
-        "ㅁ","ㄴ","ㅇ","ㄹ","ㅎ","ㅗ","ㅓ","ㅏ","ㅣ","DEL",
-        "abc","ㅋ","ㅌ","ㅊ","ㅍ","ㅠ","ㅜ","ㅡ","SPC","OK"
-    }
-};
-
-static bool cfg_is_osk_fn(const char *lbl)
+static void osk_init_mode_from_cfg(void)
 {
-    return (strcmp(lbl, "DEL") == 0 || strcmp(lbl, "SPC") == 0 || strcmp(lbl, "OK") == 0 ||
-            strcmp(lbl, "ABC") == 0 || strcmp(lbl, "SYM") == 0 || strcmp(lbl, "abc") == 0 ||
-            strcmp(lbl, "한글") == 0 || strcmp(lbl, "쌍자") == 0);
+    struct y1_kbd_config kcfg;
+    y1_kbd_get(&kcfg);
+    g_osk_lang = y1_kbd_first_enabled_lang(kcfg.enabled_langs_mask);
+    g_osk_page = 0;
+    g_osk_shift = 0;
+    g_osk_row = 0;
+    g_osk_col = 0;
 }
 
 static void open_wifi_osk(const char *ssid)
 {
+    g_osk_for_mod = false;
     snprintf(g_osk_ssid, sizeof(g_osk_ssid), "%s", ssid);
     g_osk_buf[0] = '\0';
     g_osk_len = 0;
-    g_osk_mode = 0;
-    g_osk_sel = 10; /* 'q' */
+    g_osk_cursor = 0;
+    osk_init_mode_from_cfg();
     hime_reset(&g_osk_ime);
+    g_osk_anim = y1_a11y_reduce_motion() ? 1.0f : 0.0f;
     g_osk_active = true;
+}
+
+static void open_mod_osk(const char *title, const char *initial)
+{
+    g_osk_for_mod = true;
+    snprintf(g_osk_ssid, sizeof(g_osk_ssid), "%s", title ? title : "");
+    snprintf(g_osk_buf, sizeof(g_osk_buf), "%s", initial ? initial : "");
+    g_osk_len = (int)strlen(g_osk_buf);
+    g_osk_cursor = g_osk_len;
+    osk_init_mode_from_cfg();
+    hime_reset(&g_osk_ime);
+    g_osk_anim = y1_a11y_reduce_motion() ? 1.0f : 0.0f;
+    g_osk_active = true;
+}
+
+static void osk_draw_key(int x, int y, int w, int h, bool sel,
+                         const char *lbl, const char *icon, uint32_t icon_col)
+{
+    uint32_t bg = sel ? COL_SEL_BG : COL_KEY_BG;
+    gfx_fill_round_rect(x, y, w, h, 10, bg);
+    if (sel)
+        gfx_stroke_round_rect(x, y, w, h, 10, 3, COL_BORDER_HI);
+    if (icon) {
+        gfx_draw_icon(icon, x + (w - 20) / 2, y + (h - 20) / 2, 20,
+                      sel ? COL_SEL_TEXT : icon_col);
+    } else if (lbl && lbl[0]) {
+        float fsz = (strlen(lbl) > 2) ? 18.0f : 25.0f;
+        int tw = gfx_text_width(lbl, fsz, UI_FONT_REGULAR);
+        int ty = y + ((fsz < 20.0f) ? 11 : 7);
+        gfx_draw_text(x + (w - tw) / 2, ty, lbl, fsz, UI_FONT_REGULAR,
+                      sel ? COL_SEL_TEXT : COL_TEXT);
+    }
+}
+
+static void osk_draw_wrapped_text(int tx, int y0, int line0_w, int full_w,
+                                  const char *buf, int len, int cursor,
+                                  const char *placeholder)
+{
+    if (len <= 0) {
+        gfx_draw_text(tx, y0, placeholder, 25.0f, UI_FONT_REGULAR, COL_TEXT_MUTED);
+        gfx_fill_rect(tx, y0, 2, 28, COL_TEXT);
+        return;
+    }
+
+    int line_start[32], line_end[32];
+    int nlines = 0;
+    int pos = 0;
+    while (pos < len && nlines < 32) {
+        int max_w = (nlines == 0) ? line0_w : full_w;
+        int ls = pos;
+        int le = pos;
+        int cur_w = 0;
+        while (pos < len) {
+            int next = pos + 1;
+            while (next < len && ((unsigned char)buf[next] & 0xC0) == 0x80) next++;
+            char ch[8];
+            int cl = next - pos;
+            if (cl > 7) cl = 7;
+            memcpy(ch, buf + pos, (size_t)cl);
+            ch[cl] = '\0';
+            int cw = gfx_text_width(ch, 25.0f, UI_FONT_REGULAR);
+            if (cur_w + cw > max_w && le > ls) break;
+            cur_w += cw;
+            pos = next;
+            le = pos;
+        }
+        if (le == ls) { /* safety */
+            int next = pos + 1;
+            while (next < len && ((unsigned char)buf[next] & 0xC0) == 0x80) next++;
+            le = pos = next;
+        }
+        line_start[nlines] = ls;
+        line_end[nlines] = le;
+        nlines++;
+    }
+
+    int cur_line = nlines - 1;
+    for (int i = 0; i < nlines; i++) {
+        if (cursor <= line_end[i]) {
+            cur_line = i;
+            break;
+        }
+    }
+    int vis_start = (cur_line >= 3) ? (cur_line - 2) : 0;
+    static const int k_line_y[3] = { 20, 56, 90 };
+
+    for (int vr = 0; vr < 3; vr++) {
+        int li = vis_start + vr;
+        if (li >= nlines) break;
+        char lbuf[256];
+        int ll = line_end[li] - line_start[li];
+        if (ll >= (int)sizeof(lbuf)) ll = (int)sizeof(lbuf) - 1;
+        memcpy(lbuf, buf + line_start[li], (size_t)ll);
+        lbuf[ll] = '\0';
+        gfx_draw_text(tx, k_line_y[vr], lbuf, 25.0f, UI_FONT_REGULAR, COL_TEXT);
+
+        if (li == cur_line) {
+            int c_off = cursor - line_start[li];
+            if (c_off < 0) c_off = 0;
+            if (c_off > ll) c_off = ll;
+            lbuf[c_off] = '\0';
+            int cx = gfx_text_width(lbuf, 25.0f, UI_FONT_REGULAR);
+            gfx_fill_rect(tx + cx + 1, k_line_y[vr], 2, 28, COL_TEXT);
+        }
+    }
 }
 
 static void render_osk_modal(void)
 {
     gfx_set_text_shadow(false);
-    int mx = 12, my = 14, mw = UI_W - 24, mh = UI_H - 28;
-    gfx_fill_round_rect(mx, my, mw, mh, 36, COL_MODAL_BG);
-    gfx_stroke_round_rect(mx, my, mw, mh, 36, 2, COL_BORDER_HI);
+    gfx_fill_rect(0, 0, UI_W, UI_H, COL_BG);
 
-    char title[84];
-    snprintf(title, sizeof(title), "%s: %s", TR_ID(STR_PASSWORD), g_osk_ssid);
-    gfx_draw_text_ellipsize(mx + 18, my + 12, mw - 36, title, 21.0f, UI_FONT_SEMIBOLD, COL_TEXT);
+    /* Compute status pill bounds matching ConfigApp draw_header exact top-right */
+    char clk[24];
+    format_12h_clock(clk, sizeof(clk));
+    int cw = gfx_text_width(clk, 22.0f, UI_FONT_SEMIBOLD);
+    int pill_w = 14 + 58 + 10 + cw + 14;
+    int px = UI_W - 8 - pill_w;
 
-    int bx = mx + 16, by = my + 46, bw = mw - 32, bh = 44;
-    gfx_fill_round_rect(bx, by, bw, bh, 22, COL_MODAL_HI);
-    const char *disp = g_osk_len > 0 ? g_osk_buf : TR_ID(STR_ENTER_WI_FI_PASSWORD);
-    uint32_t dcol = g_osk_len > 0 ? COL_TEXT : COL_TEXT_MUTED;
-    gfx_draw_text_ellipsize(bx + 16, by + 10, bw - 32, disp, 21.0f, UI_FONT_SEMIBOLD, dcol);
+    const char *placeholder = g_osk_for_mod
+        ? (g_osk_ssid[0] ? g_osk_ssid : TR("Enter text...", "텍스트 입력..."))
+        : (g_osk_ssid[0] ? g_osk_ssid : TR_ID(STR_ENTER_WI_FI_PASSWORD));
+    osk_draw_wrapped_text(24, 20, px - 38, UI_W - 48, g_osk_buf, g_osk_len, g_osk_cursor, placeholder);
 
-    int gx = mx + 14, gy = my + 102;
-    int key_w = (mw - 28 - 9 * 4) / 10;
-    int key_h = 48;
-    int gap = 4;
+    /* Draw status pill on top */
+    gfx_fill_round_rect(px, 6, pill_w, 48, 24, COL_SURFACE);
+    gfx_draw_battery_icon(px + 14, 14, g_cached_bat_pct, g_cached_bat_chg, 0);
+    gfx_draw_text(px + 82, 17, clk, 22.0f, UI_FONT_SEMIBOLD, COL_TEXT);
 
-    for (int r = 0; r < 4; r++) {
-        for (int c = 0; c < 10; c++) {
-            int idx = r * 10 + c;
-            int kx = gx + c * (key_w + gap);
-            int ky = gy + r * (key_h + gap);
-            bool sel = (idx == g_osk_sel);
-            const char *lbl = osk_keys[g_osk_mode][idx];
-            bool is_ok = (strcmp(lbl, "OK") == 0);
-            bool is_fn = cfg_is_osk_fn(lbl);
+    float ease = 1.0f - (1.0f - g_osk_anim) * (1.0f - g_osk_anim) * (1.0f - g_osk_anim);
+    int y_slide = y1_a11y_reduce_motion() ? 0 : (int)roundf((1.0f - ease) * 232.0f);
+    int sy = 128 + y_slide;
+    gfx_fill_round_rect_corners(0, sy, UI_W, 232, 30, 30, 0, 0, COL_SURFACE);
 
-            uint32_t bg = sel ? COL_SEL_BG : (is_ok ? COL_SUCCESS : (is_fn ? COL_MODAL_HI : COL_KEY_BG));
-            uint32_t fg = sel ? COL_SEL_TEXT : COL_TEXT;
-            int rad = (sel || is_ok) ? 18 : 14;
-            gfx_fill_round_rect(kx, ky, key_w, key_h, rad, bg);
-            if (sel)
-                gfx_stroke_round_rect(kx, ky, key_w, key_h, rad, 2, COL_BORDER_HI);
+    struct y1_kbd_config kcfg;
+    y1_kbd_get(&kcfg);
+    bool has_globe = (y1_kbd_enabled_count(kcfg.enabled_langs_mask) > 1);
 
-            float fsz = (is_fn && !is_ok) ? 14.5f : 21.0f;
-            int tw = gfx_text_width(lbl, fsz, UI_FONT_SEMIBOLD);
-            int tx = kx + (key_w - tw) / 2;
-            int ty = ky + ((is_fn && !is_ok) ? 16 : 12);
-            gfx_draw_text(tx, ty, lbl, fsz, UI_FONT_SEMIBOLD, fg);
+    int kw = 39, gap = 6, kh = 42;
+    int n0 = 0;
+    const char *const *r0 = y1_kbd_row_keys_lang(kcfg.layout, g_osk_lang, g_osk_page, g_osk_shift, 0, &n0);
+    int x0 = (UI_W - (n0 * kw + (n0 - 1) * gap)) / 2;
+    int y0 = sy + 16;
+    for (int c = 0; c < n0; c++)
+        osk_draw_key(x0 + c * (kw + gap), y0, kw, kh, (g_osk_row == 0 && g_osk_col == c), r0[c], NULL, COL_TEXT);
+
+    int n1 = 0;
+    const char *const *r1 = y1_kbd_row_keys_lang(kcfg.layout, g_osk_lang, g_osk_page, g_osk_shift, 1, &n1);
+    int x1 = (UI_W - (n1 * kw + (n1 - 1) * gap)) / 2;
+    int y1 = y0 + kh + 10;
+    for (int c = 0; c < n1; c++)
+        osk_draw_key(x1 + c * (kw + gap), y1, kw, kh, (g_osk_row == 1 && g_osk_col == c), r1[c], NULL, COL_TEXT);
+
+    int n2 = 0;
+    const char *const *r2 = y1_kbd_row_keys_lang(kcfg.layout, g_osk_lang, g_osk_page, g_osk_shift, 2, &n2);
+    int x2 = x0;
+    int y2 = y1 + kh + 10;
+    /* Shift key ALWAYS keeps the Shift icon */
+    {
+        bool sh_sel = (g_osk_row == 2 && g_osk_col == 0);
+        uint32_t sh_bg = sh_sel ? COL_SEL_BG : (g_osk_shift > 0 ? COL_ACCENT : COL_KEY_BG);
+        gfx_fill_round_rect(x2, y2, 50, kh, 10, sh_bg);
+        if (sh_sel) gfx_stroke_round_rect(x2, y2, 50, kh, 10, 3, COL_BORDER_HI);
+        uint32_t sh_fg = sh_sel ? COL_SEL_TEXT : (g_osk_shift > 0 ? COL_ACCENT_TEXT : COL_TEXT);
+        bool locked = (g_osk_page == 0 && g_osk_shift == 2);
+        gfx_draw_icon("arrow-big-up", x2 + (50 - 20) / 2, y2 + (locked ? 7 : 11), 20, sh_fg);
+        if (locked)
+            gfx_fill_rect(x2 + 17, y2 + 31, 16, 2, sh_fg);
+    }
+    int r2_mid_w = n2 * kw + (n2 - 1) * gap;
+    int cx = (UI_W - r2_mid_w) / 2;
+    for (int c = 0; c < n2; c++) {
+        osk_draw_key(cx, y2, kw, kh, (g_osk_row == 2 && g_osk_col == c + 1), r2[c], NULL, COL_TEXT);
+        cx += kw + gap;
+    }
+    osk_draw_key(x0 + (n0 * kw + (n0 - 1) * gap) - 50, y2, 50, kh, (g_osk_row == 2 && g_osk_col == n2 + 1), NULL, "delete", COL_TEXT);
+
+    int y3 = y2 + kh + 10;
+    int x3 = 20;
+    const char *mode_lbl = (g_osk_page == 1) ? y1_kbd_lang_short(g_osk_lang) : "123";
+    if (has_globe) {
+        int r3_w[6]          = { 42, 50, 30, 30, 177, 81 };
+        const char *r3_ic[6] = { "globe", NULL, "chevron-left", "chevron-right", NULL, "corner-down-left" };
+        const char *r3_lb[6] = { NULL, mode_lbl, NULL, NULL, " ", NULL };
+        for (int c = 0; c < 6; c++) {
+            osk_draw_key(x3, y3, r3_w[c], kh, (g_osk_row == 3 && g_osk_col == c), r3_lb[c], r3_ic[c], COL_TEXT);
+            x3 += r3_w[c] + gap;
         }
+    } else {
+        int r3_w[5]          = { 50, 30, 30, 225, 81 };
+        const char *r3_ic[5] = { NULL, "chevron-left", "chevron-right", NULL, "corner-down-left" };
+        const char *r3_lb[5] = { mode_lbl, NULL, NULL, " ", NULL };
+        for (int c = 0; c < 5; c++) {
+            osk_draw_key(x3, y3, r3_w[c], kh, (g_osk_row == 3 && g_osk_col == c), r3_lb[c], r3_ic[c], COL_TEXT);
+            x3 += r3_w[c] + gap;
+        }
+    }
+}
+
+static int osk_row_len(int row)
+{
+    struct y1_kbd_config kcfg;
+    y1_kbd_get(&kcfg);
+    int n = 0;
+    if (row == 0 || row == 1) {
+        y1_kbd_row_keys_lang(kcfg.layout, g_osk_lang, g_osk_page, g_osk_shift, row, &n);
+        return n;
+    }
+    if (row == 2) {
+        y1_kbd_row_keys_lang(kcfg.layout, g_osk_lang, g_osk_page, g_osk_shift, 2, &n);
+        return n + 2;
+    }
+    return (y1_kbd_enabled_count(kcfg.enabled_langs_mask) > 1) ? 6 : 5;
+}
+
+static void osk_commit_and_close(void)
+{
+    hime_commit(&g_osk_ime, g_osk_buf);
+    g_osk_len = (int)strlen(g_osk_buf);
+    g_osk_active = false;
+    if (g_osk_for_mod) {
+        mod_ui_on_osk_commit(g_osk_buf);
+    } else {
+        y1_wifi_connect(g_osk_ssid, g_osk_buf);
+        show_toast(TR_ID(STR_CONNECTING), 1500);
+    }
+}
+
+static void osk_insert_text(const char *s)
+{
+    if (!s || !s[0]) return;
+    if (g_osk_cursor == g_osk_len) {
+        hime_input_key(&g_osk_ime, s, g_osk_buf, sizeof(g_osk_buf));
+        g_osk_len = (int)strlen(g_osk_buf);
+        g_osk_cursor = g_osk_len;
+    } else {
+        hime_commit(&g_osk_ime, g_osk_buf);
+        g_osk_len = (int)strlen(g_osk_buf);
+        int sl = (int)strlen(s);
+        if (g_osk_len + sl < (int)sizeof(g_osk_buf)) {
+            memmove(g_osk_buf + g_osk_cursor + sl, g_osk_buf + g_osk_cursor, (size_t)(g_osk_len - g_osk_cursor + 1));
+            memcpy(g_osk_buf + g_osk_cursor, s, (size_t)sl);
+            g_osk_cursor += sl;
+            g_osk_len += sl;
+        }
+    }
+}
+
+static void osk_backspace_at_cursor(void)
+{
+    if (g_osk_cursor == g_osk_len) {
+        hime_backspace(&g_osk_ime, g_osk_buf);
+        g_osk_len = (int)strlen(g_osk_buf);
+        g_osk_cursor = g_osk_len;
+    } else if (g_osk_cursor > 0) {
+        hime_commit(&g_osk_ime, g_osk_buf);
+        g_osk_len = (int)strlen(g_osk_buf);
+        int prev = g_osk_cursor - 1;
+        while (prev > 0 && ((unsigned char)g_osk_buf[prev] & 0xC0) == 0x80) prev--;
+        memmove(g_osk_buf + prev, g_osk_buf + g_osk_cursor, (size_t)(g_osk_len - g_osk_cursor + 1));
+        g_osk_len -= (g_osk_cursor - prev);
+        g_osk_cursor = prev;
     }
 }
 
 static void handle_osk_button(uint32_t btn)
 {
-    int row = g_osk_sel / 10;
-    int col = g_osk_sel % 10;
-
     if (btn == Y1_BTN_MENU) {
         g_osk_active = false;
         return;
     }
     if (btn == Y1_BTN_PLAY) {
-        hime_commit(&g_osk_ime, g_osk_buf);
-        g_osk_len = (int)strlen(g_osk_buf);
-        g_osk_active = false;
-        y1_wifi_connect(g_osk_ssid, g_osk_buf);
-        show_toast(TR_ID(STR_CONNECTING), 1500);
+        osk_commit_and_close();
         return;
     }
+    int rlen = osk_row_len(g_osk_row);
     if (btn == Y1_BTN_SCROLL_FWD) {
-        row = (row + 1) % 4;
-        g_osk_sel = row * 10 + col;
+        g_osk_row = (g_osk_row + 1) % 4;
+        int nl = osk_row_len(g_osk_row);
+        if (g_osk_col >= nl) g_osk_col = nl - 1;
     } else if (btn == Y1_BTN_SCROLL_BACK) {
-        row = (row + 3) % 4;
-        g_osk_sel = row * 10 + col;
+        g_osk_row = (g_osk_row + 3) % 4;
+        int nl = osk_row_len(g_osk_row);
+        if (g_osk_col >= nl) g_osk_col = nl - 1;
     } else if (btn == Y1_BTN_RIGHT) {
-        col = (col + 1) % 10;
-        g_osk_sel = row * 10 + col;
+        g_osk_col = (g_osk_col + 1) % rlen;
     } else if (btn == Y1_BTN_LEFT) {
-        col = (col + 9) % 10;
-        g_osk_sel = row * 10 + col;
+        g_osk_col = (g_osk_col + rlen - 1) % rlen;
     } else if (btn == Y1_BTN_SELECT) {
-        const char *lbl = osk_keys[g_osk_mode][g_osk_sel];
-        if (strcmp(lbl, "ABC") == 0 || strcmp(lbl, "SYM") == 0 || strcmp(lbl, "abc") == 0 ||
-            strcmp(lbl, "한글") == 0 || strcmp(lbl, "쌍자") == 0) {
-            hime_commit(&g_osk_ime, g_osk_buf);
-            g_osk_mode = (g_osk_mode + 1) % 5;
-        } else if (strcmp(lbl, "DEL") == 0) {
-            hime_backspace(&g_osk_ime, g_osk_buf);
-            g_osk_len = (int)strlen(g_osk_buf);
-        } else if (strcmp(lbl, "SPC") == 0) {
-            hime_commit(&g_osk_ime, g_osk_buf);
-            if (g_osk_len < (int)sizeof(g_osk_buf) - 1) {
-                g_osk_buf[g_osk_len++] = ' ';
-                g_osk_buf[g_osk_len] = '\0';
-                hime_commit(&g_osk_ime, g_osk_buf);
+        struct y1_kbd_config kcfg;
+        y1_kbd_get(&kcfg);
+        bool has_globe = (y1_kbd_enabled_count(kcfg.enabled_langs_mask) > 1);
+        if (g_osk_row == 0 || g_osk_row == 1) {
+            int n = 0;
+            const char *const *rk = y1_kbd_row_keys_lang(kcfg.layout, g_osk_lang, g_osk_page, g_osk_shift, g_osk_row, &n);
+            if (g_osk_col >= 0 && g_osk_col < n) {
+                osk_insert_text(rk[g_osk_col]);
+                if (g_osk_page == 0 && g_osk_shift == 1) g_osk_shift = 0;
             }
-        } else if (strcmp(lbl, "OK") == 0) {
-            hime_commit(&g_osk_ime, g_osk_buf);
-            g_osk_len = (int)strlen(g_osk_buf);
-            g_osk_active = false;
-            y1_wifi_connect(g_osk_ssid, g_osk_buf);
-            show_toast(TR_ID(STR_CONNECTING), 1500);
-        } else {
-            hime_input_key(&g_osk_ime, lbl, g_osk_buf, sizeof(g_osk_buf));
-            g_osk_len = (int)strlen(g_osk_buf);
+        } else if (g_osk_row == 2) {
+            int n = 0;
+            const char *const *rk = y1_kbd_row_keys_lang(kcfg.layout, g_osk_lang, g_osk_page, g_osk_shift, 2, &n);
+            if (g_osk_col == 0) {
+                hime_commit(&g_osk_ime, g_osk_buf);
+                g_osk_len = (int)strlen(g_osk_buf);
+                if (g_osk_cursor > g_osk_len) g_osk_cursor = g_osk_len;
+                if (g_osk_page == 1)
+                    g_osk_shift = g_osk_shift ? 0 : 1;
+                else
+                    g_osk_shift = (g_osk_shift + 1) % 3; /* 0 -> one-shot -> lock -> 0 */
+            } else if (g_osk_col == n + 1) {
+                osk_backspace_at_cursor();
+            } else if (g_osk_col >= 1 && g_osk_col <= n) {
+                osk_insert_text(rk[g_osk_col - 1]);
+                if (g_osk_page == 0 && g_osk_shift == 1) g_osk_shift = 0;
+            }
+        } else if (g_osk_row == 3) {
+            int adj_col = has_globe ? g_osk_col : (g_osk_col + 1);
+            if (adj_col == 0) { /* Globe: cycle enabled languages */
+                hime_commit(&g_osk_ime, g_osk_buf);
+                g_osk_len = (int)strlen(g_osk_buf);
+                g_osk_cursor = g_osk_len;
+                g_osk_lang = y1_kbd_next_enabled_lang(kcfg.enabled_langs_mask, g_osk_lang);
+                g_osk_page = 0;
+                g_osk_shift = 0;
+            } else if (adj_col == 1) { /* 123 / ABC: ONLY toggle typing <-> symbols */
+                hime_commit(&g_osk_ime, g_osk_buf);
+                g_osk_len = (int)strlen(g_osk_buf);
+                g_osk_page = g_osk_page ? 0 : 1;
+                g_osk_shift = 0;
+            } else if (adj_col == 2) { /* Cursor left */
+                hime_commit(&g_osk_ime, g_osk_buf);
+                g_osk_len = (int)strlen(g_osk_buf);
+                if (g_osk_cursor > 0) {
+                    g_osk_cursor--;
+                    while (g_osk_cursor > 0 && ((unsigned char)g_osk_buf[g_osk_cursor] & 0xC0) == 0x80)
+                        g_osk_cursor--;
+                }
+            } else if (adj_col == 3) { /* Cursor right */
+                hime_commit(&g_osk_ime, g_osk_buf);
+                g_osk_len = (int)strlen(g_osk_buf);
+                if (g_osk_cursor < g_osk_len) {
+                    g_osk_cursor++;
+                    while (g_osk_cursor < g_osk_len && ((unsigned char)g_osk_buf[g_osk_cursor] & 0xC0) == 0x80)
+                        g_osk_cursor++;
+                }
+            } else if (adj_col == 4) { /* Space */
+                osk_insert_text(" ");
+            } else if (adj_col == 5) { /* Return */
+                osk_commit_and_close();
+            }
         }
     }
 }
@@ -3308,7 +3717,10 @@ static void render_wp_picker(void)
         uint32_t bg = cfg_lerp_argb(COL_SURFACE, COL_SEL_BG, t);
         gfx_fill_round_rect(x, y, w, row_h, r, bg);
         if (sel)
-            gfx_stroke_round_rect(x, y, w, row_h, r, 2, COL_BORDER_HI);
+            gfx_stroke_round_rect(x, y, w, row_h, r, (y1_a11y_high_contrast() || y1_a11y_button_shapes()) ? 3 : 2, COL_BORDER_HI);
+        else if (y1_a11y_high_contrast())
+            gfx_stroke_round_rect(x, y, w, row_h, r, 1, COL_BORDER);
+        gfx_set_marquee_active(sel);
 
         const struct cfg_wp_entry *we = &g_wp_items[idx];
         const char *wic = we->is_clear ? "trash-2" : (we->is_dir ? "folder" : ((g_picker_mode == 1) ? "sliders" : "image"));
@@ -3425,7 +3837,10 @@ static void sa_host_list_draw(struct sa_list *list, const struct sa_row *rows, i
         uint32_t bg = cfg_lerp_argb(COL_SURFACE, COL_SEL_BG, t);
         gfx_fill_round_rect(x, y, w, row_h, r, bg);
         if (sel)
-            gfx_stroke_round_rect(x, y, w, row_h, r, 2, COL_BORDER_HI);
+            gfx_stroke_round_rect(x, y, w, row_h, r, (y1_a11y_high_contrast() || y1_a11y_button_shapes()) ? 3 : 2, COL_BORDER_HI);
+        else if (y1_a11y_high_contrast())
+            gfx_stroke_round_rect(x, y, w, row_h, r, 1, COL_BORDER);
+        gfx_set_marquee_active(sel);
 
         const struct sa_row *row = &rows[i];
         gfx_draw_icon(row->icon ? row->icon : "file", x + 14, y + 20, 28, COL_TEXT);
@@ -3713,6 +4128,8 @@ static uint32_t y1_btn_to_sa_btn(uint32_t btn)
 
 static void render_frame(void)
 {
+    gfx_refresh_a11y_palette();
+    gfx_marquee_begin_frame();
     int ox = (int)roundf(g_trans_x);
     gfx_draw_wallpaper(g_bg_blur_anim);
     if (g_plugin_desc) {
@@ -3722,6 +4139,8 @@ static void render_frame(void)
             g_plugin_desc->on_render(ox);
     } else if (g_wp_open)
         render_wp_picker();
+    else if (mod_ui_is_open())
+        mod_ui_render();
     else if (g_active_page < 0)
         render_home(ox);
     else
@@ -3735,6 +4154,7 @@ static void render_frame(void)
 
 static void handle_button(uint32_t btn)
 {
+    gfx_marquee_reset();
     if (g_plugin_desc) {
         if (g_plugin_desc->on_button)
             g_plugin_desc->on_button(y1_btn_to_sa_btn(btn));
@@ -3796,6 +4216,10 @@ static void handle_button(uint32_t btn)
         handle_osk_button(btn);
         return;
     }
+    if (mod_ui_is_open()) {
+        mod_ui_handle_btn(btn);
+        return;
+    }
     if (g_active_page < 0) {
         int vis_n = visible_page_count();
         if (btn == Y1_BTN_SCROLL_FWD) {
@@ -3811,7 +4235,8 @@ static void handle_button(uint32_t btn)
         } else if (btn == Y1_BTN_SELECT) {
             g_return_page = -1;
             g_active_page = visible_page_at(g_home_sel);
-            g_trans_x = 90.0f;
+            if (y1_a11y_reduce_motion()) { g_trans_x = 0.0f; gfx_crossfade_start(); }
+            else g_trans_x = 90.0f;
             g_item_sel = 0;
             g_item_scroll = 0;
             g_item_scroll_anim = 0.0f;
@@ -3836,6 +4261,8 @@ static void handle_button(uint32_t btn)
                 scan_launch_apps();
             if (g_pages[g_active_page].is_applet_page)
                 scan_applets();
+            if (g_pages[g_active_page].is_modules_page)
+                mod_ui_scan();
             if (g_pages[g_active_page].is_debug_page)
                 refresh_debug_info();
         } else if (btn == Y1_BTN_MENU) {
@@ -3934,6 +4361,7 @@ static void handle_button(uint32_t btn)
     else if (pg->is_wifi_page && !page_locked) extra_rows = g_wifi_net_count;
     else if (pg->is_launch_page) extra_rows = g_launch_count;
     else if (pg->is_applet_page) extra_rows = g_applet_count;
+    else if (pg->is_modules_page) extra_rows = mod_ui_count();
     else if (pg->is_settings_hub) extra_rows = settings_list_count();
     else if (pg->is_debug_page) extra_rows = g_dbg_count;
     int total_rows = pg->num_items + extra_rows;
@@ -4022,7 +4450,8 @@ static void handle_button(uint32_t btn)
         } else {
             g_active_page = -1;
         }
-        g_trans_x = -90.0f;
+        if (y1_a11y_reduce_motion()) { g_trans_x = 0.0f; gfx_crossfade_start(); }
+        else g_trans_x = -90.0f;
     } else if (btn == Y1_BTN_SELECT) {
         if (page_locked) {
             const char *owner = pg->is_bt_page ? g_bt_ext_owner : g_wifi_ext_owner;
@@ -4058,7 +4487,8 @@ static void handle_button(uint32_t btn)
                 g_return_sel = g_item_sel;
                 g_return_scroll = g_item_scroll;
                 g_active_page = target_pg;
-                g_trans_x = 90.0f;
+                if (y1_a11y_reduce_motion()) { g_trans_x = 0.0f; gfx_crossfade_start(); }
+                else g_trans_x = 90.0f;
                 g_item_sel = 0;
                 g_item_scroll = 0;
                 g_item_scroll_anim = 0.0f;
@@ -4086,6 +4516,11 @@ static void handle_button(uint32_t btn)
             int a_idx = g_item_sel;
             if (a_idx >= 0 && a_idx < g_applet_count) {
                 launch_applet(&g_applets[a_idx]);
+            }
+        } else if (pg->is_modules_page && btn == Y1_BTN_SELECT) {
+            int m_idx = g_item_sel;
+            if (m_idx >= 0 && m_idx < mod_ui_count()) {
+                mod_ui_open(m_idx);
             }
         } else if (pg->is_launch_page && btn == Y1_BTN_SELECT) {
             int l_idx = g_item_sel;
@@ -4622,6 +5057,11 @@ static int run_configapp_cli(int argc, char **argv)
     return 1;
 }
 
+static bool mod_host_is_korean(void) { return g_cfg.lang != 0; }
+static void mod_host_show_toast(const char *msg, int ms) { show_toast(msg, ms); }
+static void mod_host_open_osk(const char *title, const char *initial) { open_mod_osk(title, initial); }
+static void mod_host_draw_header(const char *title, const char *icon) { draw_header(title, icon); }
+
 int main(int argc, char **argv)
 {
     for (int i = 1; i < argc; i++) {
@@ -4646,6 +5086,17 @@ int main(int argc, char **argv)
         y1_wheel_pads_set_enabled(true);
 
     gfx_init();
+    {
+        struct mod_ui_host mh = {
+            .is_korean = mod_host_is_korean,
+            .show_toast = mod_host_show_toast,
+            .open_osk = mod_host_open_osk,
+            .draw_header = mod_host_draw_header,
+        };
+        mod_ui_init(&mh);
+        y1_mod_ensure_daemon();
+        y1_mod_init("configapp");
+    }
     g_cached_cpu_mhz = y1_cpu_get_freq_mhz();
     g_cached_bat_pct = y1_battery_percent();
     g_cached_bat_chg = y1_battery_is_charging();
@@ -4659,6 +5110,15 @@ int main(int argc, char **argv)
     bool dirty = true;
 
     while (!g_should_exit) {
+        if (y1_mod_is_screen_taken()) {
+            y1_mod_ack_takeover();
+            while (y1_mod_is_screen_taken() && !g_should_exit)
+                usleep(40000);
+            struct y1_input_event fl;
+            while (y1_input_poll(&fl, 0) > 0) {}
+            dirty = true;
+            continue;
+        }
         uint64_t tnow = cfg_now_ms();
         if (y1_usb_is_storage_attached() && (tnow - last_usb_keep_ms >= 500)) {
             last_usb_keep_ms = tnow;
@@ -4678,13 +5138,26 @@ int main(int argc, char **argv)
         }
 
         float target_blur = (g_active_page < 0 && !g_wp_open) ? 0.0f : 1.0f;
+        float modal_target = (g_editing_slider || g_editing_choice || g_switch_open) ? 1.0f : 0.0f;
+        float slider_target = g_slider_anim_ratio;
+        if (g_editing_slider && g_slider_anim_item && g_slider_anim_item->get_int) {
+            int range = g_slider_anim_item->max_val - g_slider_anim_item->min_val;
+            if (range > 0)
+                slider_target = (float)(g_slider_anim_item->get_int() - g_slider_anim_item->min_val) / (float)range;
+        }
         bool anim_pending = (fabsf(g_trans_x) > 0.5f ||
                              fabsf(g_bg_blur_anim - target_blur) > 0.02f ||
                              fabsf(g_wp_scroll_anim - (float)g_wp_scroll) > 0.02f ||
                              fabsf(g_home_row_scroll_anim - (float)g_home_row_scroll) > 0.02f ||
                              fabsf(g_item_scroll_anim - (float)g_item_scroll) > 0.02f ||
+                             fabsf(g_modal_anim - modal_target) > 0.02f ||
+                             fabsf(g_slider_anim_ratio - slider_target) > 0.01f ||
+                             (g_osk_active && g_osk_anim < 0.99f) ||
+                             toast_anim_active() ||
                              cfg_item_pill_any_active() ||
-                             cfg_sw_any_active());
+                             cfg_sw_any_active() ||
+                             gfx_marquee_needs_redraw() ||
+                             gfx_crossfade_active());
         int wait_ms = (dirty || anim_pending)
             ? ((last_render_dur_ms < 15) ? (16 - (int)last_render_dur_ms) : 1)
             : (y1_usb_is_storage_attached() ? 500 : 2000);
@@ -4715,41 +5188,75 @@ int main(int argc, char **argv)
             }
         }
         bool animating = false;
+        /* Always update toggle switches & pills so controls visually respond even in Reduce Motion */
         if (cfg_item_pill_update_all(tnow)) animating = true;
         if (cfg_sw_update_all(tnow)) animating = true;
-        if (fabsf(g_trans_x) > 0.5f) {
-            g_trans_x *= 0.62f;
-            if (fabsf(g_trans_x) < 1.0f) g_trans_x = 0.0f;
-            animating = true;
-        }
-        float hdiff = (float)g_home_row_scroll - g_home_row_scroll_anim;
-        if (fabsf(hdiff) > 0.015f) {
-            g_home_row_scroll_anim += hdiff * 0.38f;
-            animating = true;
-        } else {
+        if (gfx_crossfade_active()) animating = true;
+        if (y1_a11y_reduce_motion()) {
+            g_trans_x = 0.0f;
             g_home_row_scroll_anim = (float)g_home_row_scroll;
-        }
-        float bdiff = target_blur - g_bg_blur_anim;
-        if (fabsf(bdiff) > 0.02f) {
-            g_bg_blur_anim += bdiff * 0.30f;
-            animating = true;
-        } else {
             g_bg_blur_anim = target_blur;
-        }
-        float wdiff = (float)g_wp_scroll - g_wp_scroll_anim;
-        if (fabsf(wdiff) > 0.015f) {
-            g_wp_scroll_anim += wdiff * 0.38f;
-            animating = true;
-        } else {
             g_wp_scroll_anim = (float)g_wp_scroll;
-        }
-        float idiff = (float)g_item_scroll - g_item_scroll_anim;
-        if (fabsf(idiff) > 0.015f) {
-            g_item_scroll_anim += idiff * 0.38f;
-            animating = true;
-        } else {
             g_item_scroll_anim = (float)g_item_scroll;
+            g_modal_anim = modal_target;
+            g_slider_anim_ratio = slider_target;
+            if (g_osk_active) g_osk_anim = 1.0f;
+        } else {
+            float mdiff = modal_target - g_modal_anim;
+            if (fabsf(mdiff) > 0.02f) {
+                g_modal_anim += mdiff * 0.35f;
+                animating = true;
+            } else {
+                g_modal_anim = modal_target;
+            }
+            float sdiff = slider_target - g_slider_anim_ratio;
+            if (fabsf(sdiff) > 0.008f) {
+                g_slider_anim_ratio += sdiff * 0.42f;
+                animating = true;
+            } else {
+                g_slider_anim_ratio = slider_target;
+            }
+            if (g_osk_active && g_osk_anim < 0.99f) {
+                g_osk_anim += (1.0f - g_osk_anim) * 0.35f;
+                if (g_osk_anim > 0.985f) g_osk_anim = 1.0f;
+                animating = true;
+            }
+            if (fabsf(g_trans_x) > 0.5f) {
+                g_trans_x *= 0.62f;
+                if (fabsf(g_trans_x) < 1.0f) g_trans_x = 0.0f;
+                animating = true;
+            }
+            float hdiff = (float)g_home_row_scroll - g_home_row_scroll_anim;
+            if (fabsf(hdiff) > 0.015f) {
+                g_home_row_scroll_anim += hdiff * 0.38f;
+                animating = true;
+            } else {
+                g_home_row_scroll_anim = (float)g_home_row_scroll;
+            }
+            float bdiff = target_blur - g_bg_blur_anim;
+            if (fabsf(bdiff) > 0.02f) {
+                g_bg_blur_anim += bdiff * 0.30f;
+                animating = true;
+            } else {
+                g_bg_blur_anim = target_blur;
+            }
+            float wdiff = (float)g_wp_scroll - g_wp_scroll_anim;
+            if (fabsf(wdiff) > 0.015f) {
+                g_wp_scroll_anim += wdiff * 0.38f;
+                animating = true;
+            } else {
+                g_wp_scroll_anim = (float)g_wp_scroll;
+            }
+            float idiff = (float)g_item_scroll - g_item_scroll_anim;
+            if (fabsf(idiff) > 0.015f) {
+                g_item_scroll_anim += idiff * 0.38f;
+                animating = true;
+            } else {
+                g_item_scroll_anim = (float)g_item_scroll;
+            }
         }
+        if (gfx_marquee_needs_redraw() || toast_anim_active())
+            animating = true;
 
         if (dirty || animating) {
             uint64_t rf0 = cfg_now_ms();

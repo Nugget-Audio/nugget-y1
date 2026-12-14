@@ -8,7 +8,7 @@ CFLAGS    := -O2 -Wall -Wextra -D_FILE_OFFSET_BITS=64 -D_TIME_BITS=64 -I$(LIBY1_
 LDFLAGS   := $(LIBY1_DIR)/build/liby1.a $(LIBY1_DIR)/third_party/fdk-aac/lib/libfdk-aac.a -lpthread -lm -ldl
 
 TARGET    := build/configapp
-SRCS      := src/main.c src/ui_gfx.c
+SRCS      := src/main.c src/ui_gfx.c src/modules_ui.c
 OBJS      := $(patsubst src/%.c,build/%.o,$(SRCS))
 
 .PHONY: all clean stage
@@ -21,7 +21,7 @@ build:
 $(LIBY1_DIR)/build/liby1.a:
 	$(MAKE) -C $(LIBY1_DIR) CROSS_COMPILE=$(CROSS_COMPILE)
 
-build/%.o: src/%.c src/ui_gfx.h src/cfg_registry.h src/hangul_ime.h src/lang.h src/zmodem.h $(LIBY1_DIR)/include/liby1.h | build
+build/%.o: src/%.c src/ui_gfx.h src/cfg_registry.h src/modules_ui.h src/hangul_ime.h src/lang.h src/zmodem.h $(LIBY1_DIR)/include/liby1.h | build
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(TARGET): $(OBJS) $(LIBY1_DIR)/build/liby1.a

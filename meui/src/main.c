@@ -461,14 +461,25 @@ static bool g_cached_bt_conn = false;
 /* Search OSK state */
 static char g_search_buf[96] = "";
 static int  g_search_len = 0;
-static int  g_search_mode = 0; /* 0 = lower, 1 = upper, 2 = hangul, 3 = hangul shift */
-static int  g_search_sel = 0;  /* 0..39 (4x10 grid) */
+static int  g_search_cursor = 0;
+static int  g_search_lang = Y1_KBD_LANG_ID_EN;
+static int  g_search_page = 0;  /* 0 = typing, 1 = symbols/numbers */
+static int  g_search_shift = 0; /* page 0: 0=off, 1=one-shot, 2=lock; page 1: 0=nums, 1=more syms */
+static int  g_search_row = 0;   /* 0..3 */
+static int  g_search_col = 0;
+static float g_search_anim = 0.0f;
 static struct hangul_ime g_search_ime = { -1, -1, -1, 0 };
 
 /* Toast & Volume HUD */
 static char     g_toast[96] = "";
+static uint64_t g_toast_start_ms = 0;
 static uint64_t g_toast_until_ms = 0;
+static int      g_toast_dur_ms = 1200;
 static uint64_t g_vol_hud_until_ms = 0;
+
+static float    g_modal_anim = 0.0f;
+static int      g_last_modal_kind = 0; /* 1=ctx, 2=pl_pick, 3=vol_warn, 4=slider, 5=dd */
+static float    g_slider_anim_ratio = 0.0f;
 
 static uint64_t now_ms(void)
 {
@@ -689,7 +700,16 @@ static void update_art_pan(uint64_t tnow)
 static void show_toast(const char *msg, int dur_ms)
 {
     snprintf(g_toast, sizeof(g_toast), "%s", msg ? msg : "");
-    g_toast_until_ms = now_ms() + (uint64_t)dur_ms;
+    g_toast_start_ms = now_ms();
+    g_toast_dur_ms = dur_ms > 0 ? dur_ms : 1200;
+    g_toast_until_ms = g_toast_start_ms + (uint64_t)g_toast_dur_ms;
+}
+
+static bool toast_anim_active(void)
+{
+    uint64_t now = now_ms();
+    if (!g_toast[0] || now >= g_toast_until_ms) return false;
+    return ((now - g_toast_start_ms) < 200ULL || (g_toast_until_ms - now) < 220ULL);
 }
 
 static int g_cur_dual_core = -1;
@@ -1299,6 +1319,7 @@ static void reload_library(void)
 static void enter_screen_off(void)
 {
     if (g_screen_off) return;
+    y1_mod_publish_int("sleep.enter", "sleeping", 1);
     save_resume_state();
     g_screen_off = true;
     g_sel_held = false;
@@ -1332,6 +1353,7 @@ static void render_current_frame(const struct player_status *st);
 static void exit_screen_off(const struct player_status *st)
 {
     if (!g_screen_off) return;
+    y1_mod_publish_int("sleep.exit", "sleeping", 0);
     g_screen_off = false;
     g_last_activity_ms = now_ms();
     y1_power_set_idle_sleep(false);
@@ -1763,14 +1785,17 @@ static void render_home(const struct player_status *st, int ox)
         uint32_t bg = lerp_argb(COL_SURFACE, COL_SEL_BG, t);
 
         gfx_fill_round_rect(lx, y, lw, row_h, r, bg);
-        if (sel) gfx_stroke_round_rect(lx, y, lw, row_h, r, 2, COL_BORDER_HI);
+        if (sel) gfx_stroke_round_rect(lx, y, lw, row_h, r, (y1_a11y_high_contrast() || y1_a11y_button_shapes()) ? 3 : 2, COL_BORDER_HI);
+        else if (y1_a11y_high_contrast()) gfx_stroke_round_rect(lx, y, lw, row_h, r, 1, COL_BORDER);
 
         const char *ic = (i == 0 && st->has_track) ? active_status_icon(st) : k_home_items[i].icon;
         uint32_t fg = sel ? COL_SEL_TEXT : COL_TEXT;
         gfx_draw_icon(ic, lx + 14, y + 20, 28, fg);
+        gfx_set_marquee_active(sel);
         gfx_draw_text_ellipsize(lx + 50, y + 19, lw - 76,
                                 TR(k_home_items[i].en, k_home_items[i].ko),
                                 26.0f, UI_FONT_SEMIBOLD, fg);
+        gfx_set_marquee_active(false);
         if (sel) gfx_draw_icon("chevron-right", lx + lw - 28, y + 22, 24, fg);
     }
     gfx_set_text_shadow(false);
@@ -2007,7 +2032,9 @@ static void render_list_screen(const struct player_status *st, int ox)
         int r = (int)roundf(18.0f + t * (float)(row_h / 2 - 18));
         uint32_t bg = lerp_argb(COL_SURFACE, COL_SEL_BG, t);
         gfx_fill_round_rect(x, y, w, row_h, r, bg);
-        if (sel) gfx_stroke_round_rect(x, y, w, row_h, r, 2, COL_BORDER_HI);
+        if (sel) gfx_stroke_round_rect(x, y, w, row_h, r, (y1_a11y_high_contrast() || y1_a11y_button_shapes()) ? 3 : 2, COL_BORDER_HI);
+        else if (y1_a11y_high_contrast()) gfx_stroke_round_rect(x, y, w, row_h, r, 1, COL_BORDER);
+        gfx_set_marquee_active(sel);
 
         if (g_screen == SCR_SONGS || g_screen == SCR_FILTERED_SONGS || g_screen == SCR_QUEUE) {
             int ti = (g_screen == SCR_SONGS) ? idx :
@@ -2498,16 +2525,16 @@ static void render_now_playing(const struct player_status *st, int ox)
 /* =========================================================================
  * Modals & Full Frame Renderer
  * ========================================================================= */
-static void render_vol_warn_modal(void)
+static void render_vol_warn_modal(float anim)
 {
-    if (!g_vol_warn_open) return;
     gfx_reset_clip();
     gfx_set_text_shadow(false);
 
+    float ease = 1.0f - (1.0f - anim) * (1.0f - anim) * (1.0f - anim);
+    int y_off = y1_a11y_reduce_motion() ? 0 : (int)roundf((1.0f - ease) * 28.0f);
     int mw = 440, mh = 256;
-    int mx = (UI_W - mw) / 2, my = (UI_H - mh) / 2;
+    int mx = (UI_W - mw) / 2, my = (UI_H - mh) / 2 + y_off;
     gfx_fill_round_rect(mx, my, mw, mh, 34, COL_MODAL_BG);
-    gfx_stroke_round_rect(mx, my, mw, mh, 34, 2, COL_DANGER);
 
     gfx_fill_round_rect(mx + 20, my + 18, 52, 52, 18, COL_DANGER);
     gfx_draw_icon("volume-2", mx + 32, my + 30, 28, 0xFFFFFFFFU);
@@ -2670,44 +2697,34 @@ static void apply_dropdown_selection(void)
     }
 }
 
-static void render_settings_modals(const struct player_status *st)
+static void render_settings_modals(const struct player_status *st, int kind, float anim)
 {
-    if (g_slider_open) {
+    float ease = 1.0f - (1.0f - anim) * (1.0f - anim) * (1.0f - anim);
+    int y_off = y1_a11y_reduce_motion() ? 0 : (int)roundf((1.0f - ease) * 28.0f);
+    if (kind == 4) {
         gfx_set_text_shadow(false);
-        int mw = 420, mh = 160;
-        int mx = (UI_W - mw) / 2, my = (UI_H - mh) / 2;
+        int mw = 420, mh = 156;
+        int mx = (UI_W - mw) / 2, my = (UI_H - mh) / 2 + y_off;
         gfx_fill_round_rect(mx, my, mw, mh, 34, COL_MODAL_BG);
-        gfx_stroke_round_rect(mx, my, mw, mh, 34, 2, COL_BORDER_HI);
-        gfx_draw_text(mx + 24, my + 20, TR_ID(STR_BRIGHTNESS), 24.0f, UI_FONT_SEMIBOLD, COL_TEXT);
+        gfx_draw_text(mx + 24, my + 22, TR_ID(STR_BRIGHTNESS), 24.0f, UI_FONT_SEMIBOLD, COL_TEXT);
 
         char vbuf[24];
         snprintf(vbuf, sizeof(vbuf), "%d%%", g_brightness);
         int vw = gfx_text_width(vbuf, 24.0f, UI_FONT_SEMIBOLD);
-        gfx_draw_text(mx + mw - 24 - vw, my + 20, vbuf, 24.0f, UI_FONT_SEMIBOLD, COL_ACCENT);
+        gfx_draw_text(mx + mw - 24 - vw, my + 22, vbuf, 24.0f, UI_FONT_SEMIBOLD, COL_ACCENT);
 
-        int tx = mx + 24, ty = my + 90, tw = mw - 48, th = 14;
-        gfx_fill_round_rect(tx, ty, tw, th, 7, COL_SURFACE_HI);
-        int fill_w = ((g_brightness - 5) * tw) / 95;
-        if (fill_w < 10 && g_brightness > 5) fill_w = 10;
-        if (fill_w > tw) fill_w = tw;
-        if (fill_w > 0) gfx_fill_round_rect(tx, ty, fill_w, th, 7, COL_ACCENT);
-        int kx = tx + fill_w - 10;
-        if (kx < tx) kx = tx;
-        if (kx > tx + tw - 24) kx = tx + tw - 24;
-        gfx_fill_round_rect(kx, ty - 5, 24, 24, 12, COL_SUCCESS);
-        gfx_stroke_round_rect(kx, ty - 5, 24, 24, 12, 1, COL_BORDER_HI);
+        gfx_draw_figma_slider(mx + 24, my + 74, mw - 48, 60, g_slider_anim_ratio, false, false);
     }
 
-    if (g_dd_open) {
+    if (kind == 5) {
         gfx_set_text_shadow(false);
         int n = dd_option_count(g_dd_kind);
         int vis = (n > 4) ? 4 : n;
         int row_h = 46, gap = 6;
         int mw = 360, mh = 72 + vis * (row_h + gap) + 12;
-        int mx = (UI_W - mw) / 2, my = (UI_H - mh) / 2;
+        int mx = (UI_W - mw) / 2, my = (UI_H - mh) / 2 + y_off;
 
         gfx_fill_round_rect(mx, my, mw, mh, 30, COL_MODAL_BG);
-        gfx_stroke_round_rect(mx, my, mw, mh, 30, 2, COL_BORDER_HI);
 
         const char *title = TR_ID(STR_REPEAT);
         if (g_dd_kind == DD_LANG) title = TR_ID(STR_LANGUAGE);
@@ -2742,21 +2759,22 @@ static void render_settings_modals(const struct player_status *st)
     }
 }
 
-static void render_context_menu(const struct player_status *st)
+static void render_context_menu(const struct player_status *st, float anim)
 {
-    if (!g_ctx_open || g_ctx_track_idx < 0 || g_ctx_track_idx >= g_db.track_count) return;
+    if (g_ctx_track_idx < 0 || g_ctx_track_idx >= g_db.track_count) return;
     const struct ipod_track *tr = &g_db.tracks[g_ctx_track_idx];
     bool is_fav = is_track_fav(g_ctx_track_idx);
     int n_items = ctx_item_count();
 
+    float ease = 1.0f - (1.0f - anim) * (1.0f - anim) * (1.0f - anim);
+    int y_off = y1_a11y_reduce_motion() ? 0 : (int)roundf((1.0f - ease) * 28.0f);
     int mw = 432, mh = 344;
     int rh = 44, gap = 4, visible = 6;
     int step = rh + gap;
-    int mx = (UI_W - mw) / 2, my = (UI_H - mh) / 2;
+    int mx = (UI_W - mw) / 2, my = (UI_H - mh) / 2 + y_off;
     gfx_reset_clip();
     gfx_set_text_shadow(false);
     gfx_fill_round_rect(mx, my, mw, mh, 34, COL_MODAL_BG);
-    gfx_stroke_round_rect(mx, my, mw, mh, 34, 2, COL_BORDER_HI);
 
     gfx_draw_text_ellipsize(mx + 22, my + 12, mw - 44, tr->title, 25.0f, UI_FONT_SEMIBOLD, COL_TEXT);
 
@@ -2838,50 +2856,30 @@ static void render_context_menu(const struct player_status *st)
 
 static void render_toast(void)
 {
-    if (!g_toast[0] || now_ms() >= g_toast_until_ms) return;
+    uint64_t now = now_ms();
+    if (!g_toast[0] || now >= g_toast_until_ms) return;
     gfx_reset_clip();
     gfx_set_text_shadow(false);
+
+    uint64_t el = now - g_toast_start_ms;
+    uint64_t total = (uint64_t)g_toast_dur_ms;
+    float t = 1.0f;
+    if (el < 180ULL) t = (float)el / 180.0f;
+    else if (total > 180ULL && el > total - 180ULL) t = (float)(total - el) / 180.0f;
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    float ease = 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t);
+
     int tw = gfx_text_width(g_toast, 23.0f, UI_FONT_SEMIBOLD);
     int pw = tw + 44;
     if (pw > UI_W - 24) pw = UI_W - 24;
-    int px = (UI_W - pw) / 2, py = UI_H - 60;
-    gfx_fill_round_rect(px, py, pw, 48, 24, COL_MODAL_BG);
-    gfx_stroke_round_rect(px, py, pw, 48, 24, 2, COL_MODAL_BORDER);
-    gfx_draw_text_ellipsize(px + 22, py + 11, pw - 44, g_toast, 23.0f, UI_FONT_SEMIBOLD, COL_TEXT);
-}
-
-static const char *const k_search_keys[4][40] = {
-    {
-        "1","2","3","4","5","6","7","8","9","0",
-        "q","w","e","r","t","y","u","i","o","p",
-        "a","s","d","f","g","h","j","k","l","DEL",
-        "ABC","z","x","c","v","b","n","m","SPC","GO"
-    },
-    {
-        "1","2","3","4","5","6","7","8","9","0",
-        "Q","W","E","R","T","Y","U","I","O","P",
-        "A","S","D","F","G","H","J","K","L","DEL",
-        "한글","Z","X","C","V","B","N","M","SPC","GO"
-    },
-    {
-        "1","2","3","4","5","6","7","8","9","0",
-        "ㅂ","ㅈ","ㄷ","ㄱ","ㅅ","ㅛ","ㅕ","ㅑ","ㅐ","ㅔ",
-        "ㅁ","ㄴ","ㅇ","ㄹ","ㅎ","ㅗ","ㅓ","ㅏ","ㅣ","DEL",
-        "쌍자","ㅋ","ㅌ","ㅊ","ㅍ","ㅠ","ㅜ","ㅡ","SPC","GO"
-    },
-    {
-        "1","2","3","4","5","6","7","8","9","0",
-        "ㅃ","ㅉ","ㄸ","ㄲ","ㅆ","ㅛ","ㅕ","ㅑ","ㅒ","ㅖ",
-        "ㅁ","ㄴ","ㅇ","ㄹ","ㅎ","ㅗ","ㅓ","ㅏ","ㅣ","DEL",
-        "abc","ㅋ","ㅌ","ㅊ","ㅍ","ㅠ","ㅜ","ㅡ","SPC","GO"
-    }
-};
-
-static bool is_search_fn_key(const char *lbl)
-{
-    return (strcmp(lbl, "DEL") == 0 || strcmp(lbl, "SPC") == 0 || strcmp(lbl, "GO") == 0 ||
-            strcmp(lbl, "ABC") == 0 || strcmp(lbl, "abc") == 0 ||
-            strcmp(lbl, "한글") == 0 || strcmp(lbl, "쌍자") == 0);
+    int px = (UI_W - pw) / 2;
+    int slide = y1_a11y_reduce_motion() ? 0 : (int)roundf((1.0f - ease) * 32.0f);
+    int py = UI_H - 60 + slide;
+    uint32_t bg = (COL_MODAL_BG & 0x00FFFFFFU) | ((uint32_t)roundf(ease * 245.0f) << 24);
+    uint32_t fg = (COL_TEXT & 0x00FFFFFFU) | ((uint32_t)roundf(ease * 255.0f) << 24);
+    gfx_fill_round_rect(px, py, pw, 48, 24, bg);
+    gfx_draw_text_ellipsize(px + 22, py + 11, pw - 44, g_toast, 23.0f, UI_FONT_SEMIBOLD, fg);
 }
 
 static bool ci_contains(const char *hay, const char *needle)
@@ -2927,44 +2925,205 @@ static void execute_search_query(void)
     push_screen(SCR_FILTERED_SONGS);
 }
 
-static void render_search_screen(const struct player_status *st, int ox)
+static void meui_osk_draw_key(int x, int y, int w, int h, bool sel,
+                              const char *lbl, const char *icon, uint32_t icon_col)
 {
-    draw_header(TR_ID(STR_SEARCH), "search", st);
+    uint32_t bg = sel ? COL_SEL_BG : COL_KEY_BG;
+    gfx_fill_round_rect(x, y, w, h, 10, bg);
+    if (sel)
+        gfx_stroke_round_rect(x, y, w, h, 10, 3, COL_BORDER_HI);
+    if (icon) {
+        gfx_draw_icon(icon, x + (w - 20) / 2, y + (h - 20) / 2, 20,
+                      sel ? COL_SEL_TEXT : icon_col);
+    } else if (lbl && lbl[0]) {
+        float fsz = (strlen(lbl) > 2) ? 18.0f : 25.0f;
+        int tw = gfx_text_width(lbl, fsz, UI_FONT_REGULAR);
+        int ty = y + ((fsz < 20.0f) ? 11 : 7);
+        gfx_draw_text(x + (w - tw) / 2, ty, lbl, fsz, UI_FONT_REGULAR,
+                      sel ? COL_SEL_TEXT : COL_TEXT);
+    }
+}
 
-    gfx_fill_round_rect(12 + ox, 62, UI_W - 24, 288, 32, COL_MODAL_BG);
-    gfx_stroke_round_rect(12 + ox, 62, UI_W - 24, 288, 32, 2, COL_MODAL_BORDER);
+static int meui_search_row_len(int row)
+{
+    struct y1_kbd_config kcfg;
+    y1_kbd_get(&kcfg);
+    int n = 0;
+    if (row == 0 || row == 1) {
+        y1_kbd_row_keys_lang(kcfg.layout, g_search_lang, g_search_page, g_search_shift, row, &n);
+        return n;
+    }
+    if (row == 2) {
+        y1_kbd_row_keys_lang(kcfg.layout, g_search_lang, g_search_page, g_search_shift, 2, &n);
+        return n + 2;
+    }
+    return (y1_kbd_enabled_count(kcfg.enabled_langs_mask) > 1) ? 6 : 5;
+}
 
-    gfx_fill_round_rect(24 + ox, 76, UI_W - 48, 48, 18, COL_MODAL_HI);
-    if (g_search_len > 0) {
-        gfx_draw_text_ellipsize(38 + ox, 86, UI_W - 76, g_search_buf, 24.0f, UI_FONT_SEMIBOLD, COL_TEXT);
-    } else {
-        gfx_draw_text_ellipsize(38 + ox, 88, UI_W - 76,
-                                TR_ID(STR_SCROLL_ARROWS_SELECT_GO_TO_SEARCH),
-                                20.0f, UI_FONT_REGULAR, COL_TEXT_MUTED);
+static void meui_draw_wrapped_text(int tx, int y0, int line0_w, int full_w,
+                                   const char *buf, int len, int cursor,
+                                   const char *placeholder)
+{
+    if (len <= 0) {
+        gfx_draw_text(tx, y0, placeholder, 25.0f, UI_FONT_REGULAR, COL_TEXT_MUTED);
+        gfx_fill_rect(tx, y0, 2, 28, COL_TEXT);
+        return;
     }
 
-    int gx = 22 + ox, gy = 136, key_w = 40, key_h = 46, gap = 4;
-    for (int r = 0; r < 4; r++) {
-        for (int c = 0; c < 10; c++) {
-            int idx = r * 10 + c;
-            int kx = gx + c * (key_w + gap);
-            int ky = gy + r * (key_h + gap);
-            bool sel = (idx == g_search_sel);
-            const char *lbl = k_search_keys[g_search_mode][idx];
-            bool is_go = (strcmp(lbl, "GO") == 0);
-            bool is_fn = is_search_fn_key(lbl);
+    int line_start[32], line_end[32];
+    int nlines = 0;
+    int pos = 0;
+    while (pos < len && nlines < 32) {
+        int max_w = (nlines == 0) ? line0_w : full_w;
+        int ls = pos, le = pos, cur_w = 0;
+        while (pos < len) {
+            int next = pos + 1;
+            while (next < len && ((unsigned char)buf[next] & 0xC0) == 0x80) next++;
+            char ch[8];
+            int cl = next - pos;
+            if (cl > 7) cl = 7;
+            memcpy(ch, buf + pos, (size_t)cl);
+            ch[cl] = '\0';
+            int cw = gfx_text_width(ch, 25.0f, UI_FONT_REGULAR);
+            if (cur_w + cw > max_w && le > ls) break;
+            cur_w += cw;
+            pos = next;
+            le = pos;
+        }
+        if (le == ls) {
+            int next = pos + 1;
+            while (next < len && ((unsigned char)buf[next] & 0xC0) == 0x80) next++;
+            le = pos = next;
+        }
+        line_start[nlines] = ls;
+        line_end[nlines] = le;
+        nlines++;
+    }
 
-            uint32_t bg = sel ? COL_SEL_BG : (is_go ? COL_SUCCESS : (is_fn ? COL_MODAL_HI : COL_KEY_BG));
-            uint32_t fg = sel ? COL_SEL_TEXT : (is_go ? COL_SWITCH_ICON : COL_TEXT);
-            int rad = (sel || is_go) ? 16 : 12;
-            gfx_fill_round_rect(kx, ky, key_w, key_h, rad, bg);
-            if (sel) gfx_stroke_round_rect(kx, ky, key_w, key_h, rad, 2, COL_BORDER_HI);
+    int cur_line = nlines - 1;
+    for (int i = 0; i < nlines; i++) {
+        if (cursor <= line_end[i]) { cur_line = i; break; }
+    }
+    int vis_start = (cur_line >= 3) ? (cur_line - 2) : 0;
+    static const int k_line_y[3] = { 20, 56, 90 };
 
-            float fsz = (is_fn && !is_go) ? 14.5f : (is_go ? 17.5f : 22.0f);
-            int tw = gfx_text_width(lbl, fsz, UI_FONT_SEMIBOLD);
-            int tx = kx + (key_w - tw) / 2;
-            int ty = ky + ((is_fn && !is_go) ? 15 : (is_go ? 13 : 11));
-            gfx_draw_text(tx, ty, lbl, fsz, UI_FONT_SEMIBOLD, fg);
+    for (int vr = 0; vr < 3; vr++) {
+        int li = vis_start + vr;
+        if (li >= nlines) break;
+        char lbuf[128];
+        int ll = line_end[li] - line_start[li];
+        if (ll >= (int)sizeof(lbuf)) ll = (int)sizeof(lbuf) - 1;
+        memcpy(lbuf, buf + line_start[li], (size_t)ll);
+        lbuf[ll] = '\0';
+        gfx_draw_text(tx, k_line_y[vr], lbuf, 25.0f, UI_FONT_REGULAR, COL_TEXT);
+
+        if (li == cur_line) {
+            int c_off = cursor - line_start[li];
+            if (c_off < 0) c_off = 0;
+            if (c_off > ll) c_off = ll;
+            lbuf[c_off] = '\0';
+            int cx = gfx_text_width(lbuf, 25.0f, UI_FONT_REGULAR);
+            gfx_fill_rect(tx + cx + 1, k_line_y[vr], 2, 28, COL_TEXT);
+        }
+    }
+}
+
+static void render_search_screen(const struct player_status *st, int ox)
+{
+    gfx_set_text_shadow(false);
+    gfx_fill_rect(0, 0, UI_W, UI_H, COL_BG);
+
+    /* Compute status pill bounds first so line 0 wraps before it */
+    char clk[24];
+    time_t now = (time_t)y1_rtc_get_time();
+    struct tm *tm = localtime(&now);
+    if (tm) {
+        int h12 = tm->tm_hour % 12; if (h12 == 0) h12 = 12;
+        snprintf(clk, sizeof(clk), "%d:%02d %s", h12, tm->tm_min, tm->tm_hour >= 12 ? "PM" : "AM");
+    } else {
+        snprintf(clk, sizeof(clk), "--:--");
+    }
+    int cw = gfx_text_width(clk, 22.0f, UI_FONT_SEMIBOLD);
+    int pill_w = 14 + 58 + 10 + cw + 14;
+    int px = UI_W - 8 - pill_w + ox;
+    (void)st;
+
+    meui_draw_wrapped_text(24 + ox, 20, (UI_W - 8 - pill_w) - 38, UI_W - 48,
+                           g_search_buf, g_search_len, g_search_cursor,
+                           TR("Search...", "검색..."));
+
+    /* Draw status pill on top */
+    gfx_fill_round_rect(px, 6, pill_w, 48, 24, COL_SURFACE);
+    gfx_draw_battery_icon(px + 14, 14, y1_battery_percent(), y1_battery_is_charging(), 0);
+    gfx_draw_text(px + 82, 17, clk, 22.0f, UI_FONT_SEMIBOLD, COL_TEXT);
+
+    /* Bottom sheet (borderless, topLeft/topRight radius 30) */
+    float ease = 1.0f - (1.0f - g_search_anim) * (1.0f - g_search_anim) * (1.0f - g_search_anim);
+    int y_slide = y1_a11y_reduce_motion() ? 0 : (int)roundf((1.0f - ease) * 232.0f);
+    int sy = 128 + y_slide;
+    gfx_fill_round_rect_corners(ox, sy, UI_W, 232, 30, 30, 0, 0, COL_SURFACE);
+
+    struct y1_kbd_config kcfg;
+    y1_kbd_get(&kcfg);
+    bool has_globe = (y1_kbd_enabled_count(kcfg.enabled_langs_mask) > 1);
+
+    int kw = 39, gap = 6, kh = 42;
+    int n0 = 0;
+    const char *const *r0 = y1_kbd_row_keys_lang(kcfg.layout, g_search_lang, g_search_page, g_search_shift, 0, &n0);
+    int x0 = ox + (UI_W - (n0 * kw + (n0 - 1) * gap)) / 2;
+    int y0 = sy + 16;
+    for (int c = 0; c < n0; c++)
+        meui_osk_draw_key(x0 + c * (kw + gap), y0, kw, kh, (g_search_row == 0 && g_search_col == c), r0[c], NULL, COL_TEXT);
+
+    int n1 = 0;
+    const char *const *r1 = y1_kbd_row_keys_lang(kcfg.layout, g_search_lang, g_search_page, g_search_shift, 1, &n1);
+    int x1 = ox + (UI_W - (n1 * kw + (n1 - 1) * gap)) / 2;
+    int y1 = y0 + kh + 10;
+    for (int c = 0; c < n1; c++)
+        meui_osk_draw_key(x1 + c * (kw + gap), y1, kw, kh, (g_search_row == 1 && g_search_col == c), r1[c], NULL, COL_TEXT);
+
+    int n2 = 0;
+    const char *const *r2 = y1_kbd_row_keys_lang(kcfg.layout, g_search_lang, g_search_page, g_search_shift, 2, &n2);
+    int x2 = x0;
+    int y2 = y1 + kh + 10;
+    /* Shift key ALWAYS keeps the Shift icon */
+    {
+        bool sh_sel = (g_search_row == 2 && g_search_col == 0);
+        uint32_t sh_bg = sh_sel ? COL_SEL_BG : (g_search_shift > 0 ? COL_ACCENT : COL_KEY_BG);
+        gfx_fill_round_rect(x2, y2, 50, kh, 10, sh_bg);
+        if (sh_sel) gfx_stroke_round_rect(x2, y2, 50, kh, 10, 3, COL_BORDER_HI);
+        uint32_t sh_fg = sh_sel ? COL_SEL_TEXT : (g_search_shift > 0 ? COL_ACCENT_TEXT : COL_TEXT);
+        bool locked = (g_search_page == 0 && g_search_shift == 2);
+        gfx_draw_icon("arrow-big-up", x2 + (50 - 20) / 2, y2 + (locked ? 7 : 11), 20, sh_fg);
+        if (locked)
+            gfx_fill_rect(x2 + 17, y2 + 31, 16, 2, sh_fg);
+    }
+    int r2_mid_w = n2 * kw + (n2 - 1) * gap;
+    int cx = ox + (UI_W - r2_mid_w) / 2;
+    for (int c = 0; c < n2; c++) {
+        meui_osk_draw_key(cx, y2, kw, kh, (g_search_row == 2 && g_search_col == c + 1), r2[c], NULL, COL_TEXT);
+        cx += kw + gap;
+    }
+    meui_osk_draw_key(x0 + (n0 * kw + (n0 - 1) * gap) - 50, y2, 50, kh, (g_search_row == 2 && g_search_col == n2 + 1), NULL, "delete", COL_TEXT);
+
+    int y3 = y2 + kh + 10;
+    int x3 = ox + 20;
+    const char *mode_lbl = (g_search_page == 1) ? y1_kbd_lang_short(g_search_lang) : "123";
+    if (has_globe) {
+        int r3_w[6]          = { 42, 50, 30, 30, 177, 81 };
+        const char *r3_ic[6] = { "globe", NULL, "chevron-left", "chevron-right", NULL, "corner-down-left" };
+        const char *r3_lb[6] = { NULL, mode_lbl, NULL, NULL, " ", NULL };
+        for (int c = 0; c < 6; c++) {
+            meui_osk_draw_key(x3, y3, r3_w[c], kh, (g_search_row == 3 && g_search_col == c), r3_lb[c], r3_ic[c], COL_TEXT);
+            x3 += r3_w[c] + gap;
+        }
+    } else {
+        int r3_w[5]          = { 50, 30, 30, 225, 81 };
+        const char *r3_ic[5] = { NULL, "chevron-left", "chevron-right", NULL, "corner-down-left" };
+        const char *r3_lb[5] = { mode_lbl, NULL, NULL, " ", NULL };
+        for (int c = 0; c < 5; c++) {
+            meui_osk_draw_key(x3, y3, r3_w[c], kh, (g_search_row == 3 && g_search_col == c), r3_lb[c], r3_ic[c], COL_TEXT);
+            x3 += r3_w[c] + gap;
         }
     }
 }
@@ -3005,15 +3164,16 @@ static void open_playlist_picker(int track_idx)
     g_pl_pick_open = (g_pl_pick_count > 0);
 }
 
-static void render_playlist_picker(void)
+static void render_playlist_picker(float anim)
 {
-    if (!g_pl_pick_open || g_pl_pick_count <= 0) return;
+    if (g_pl_pick_count <= 0) return;
+    float ease = 1.0f - (1.0f - anim) * (1.0f - anim) * (1.0f - anim);
+    int y_off = y1_a11y_reduce_motion() ? 0 : (int)roundf((1.0f - ease) * 28.0f);
     int mw = 420, mh = 304;
-    int mx = (UI_W - mw) / 2, my = (UI_H - mh) / 2;
+    int mx = (UI_W - mw) / 2, my = (UI_H - mh) / 2 + y_off;
     gfx_reset_clip();
     gfx_set_text_shadow(false);
     gfx_fill_round_rect(mx, my, mw, mh, 34, COL_MODAL_BG);
-    gfx_stroke_round_rect(mx, my, mw, mh, 34, 2, COL_BORDER_HI);
     gfx_draw_text_ellipsize(mx + 22, my + 12, mw - 44,
                             TR_ID(STR_ADD_TO_PLAYLIST), 25.0f, UI_FONT_SEMIBOLD, COL_TEXT);
 
@@ -3325,6 +3485,8 @@ static void render_voice_rec(const struct player_status *st, int ox)
 
 static void render_current_frame(const struct player_status *st)
 {
+    gfx_refresh_a11y_palette();
+    gfx_marquee_begin_frame();
     if (g_screen == SCR_VIDEO_PLAY && !g_usb_active) {
         render_video_play(st);
         render_toast();
@@ -3352,10 +3514,19 @@ static void render_current_frame(const struct player_status *st)
         else render_list_screen(st, ox);
 
         render_abc_badge();
-        render_context_menu(st);
-        render_playlist_picker();
-        render_vol_warn_modal();
-        render_settings_modals(st);
+        if (g_ctx_open) g_last_modal_kind = 1;
+        else if (g_pl_pick_open) g_last_modal_kind = 2;
+        else if (g_vol_warn_open) g_last_modal_kind = 3;
+        else if (g_slider_open) g_last_modal_kind = 4;
+        else if (g_dd_open) g_last_modal_kind = 5;
+        if (g_modal_anim > 0.02f) {
+            uint8_t dim_a = (uint8_t)roundf(g_modal_anim * 100.0f);
+            gfx_fill_rect(0, 0, UI_W, UI_H, ((uint32_t)dim_a << 24));
+            if (g_last_modal_kind == 1) render_context_menu(st, g_modal_anim);
+            else if (g_last_modal_kind == 2) render_playlist_picker(g_modal_anim);
+            else if (g_last_modal_kind == 3) render_vol_warn_modal(g_modal_anim);
+            else if (g_last_modal_kind == 4 || g_last_modal_kind == 5) render_settings_modals(st, g_last_modal_kind, g_modal_anim);
+        }
     }
     render_toast();
     gfx_present();
@@ -3499,26 +3670,116 @@ static void handle_short_select(const struct player_status *st)
     }
 
     if (g_screen == SCR_SEARCH) {
-        const char *lbl = k_search_keys[g_search_mode][g_search_sel];
-        if (strcmp(lbl, "ABC") == 0 || strcmp(lbl, "abc") == 0 ||
-            strcmp(lbl, "한글") == 0 || strcmp(lbl, "쌍자") == 0) {
-            hime_commit(&g_search_ime, g_search_buf);
-            g_search_mode = (g_search_mode + 1) % 4;
-        } else if (strcmp(lbl, "DEL") == 0) {
-            hime_backspace(&g_search_ime, g_search_buf);
-            g_search_len = (int)strlen(g_search_buf);
-        } else if (strcmp(lbl, "SPC") == 0) {
-            hime_commit(&g_search_ime, g_search_buf);
-            if (g_search_len < (int)sizeof(g_search_buf) - 1) {
-                g_search_buf[g_search_len++] = ' ';
-                g_search_buf[g_search_len] = '\0';
-                hime_commit(&g_search_ime, g_search_buf);
+        struct y1_kbd_config kcfg;
+        y1_kbd_get(&kcfg);
+        bool has_globe = (y1_kbd_enabled_count(kcfg.enabled_langs_mask) > 1);
+        if (g_search_row == 0 || g_search_row == 1) {
+            int n = 0;
+            const char *const *rk = y1_kbd_row_keys_lang(kcfg.layout, g_search_lang, g_search_page, g_search_shift, g_search_row, &n);
+            if (g_search_col >= 0 && g_search_col < n) {
+                const char *s = rk[g_search_col];
+                if (g_search_cursor == g_search_len) {
+                    hime_input_key(&g_search_ime, s, g_search_buf, sizeof(g_search_buf));
+                    g_search_len = (int)strlen(g_search_buf);
+                    g_search_cursor = g_search_len;
+                } else {
+                    hime_commit(&g_search_ime, g_search_buf);
+                    g_search_len = (int)strlen(g_search_buf);
+                    int sl = (int)strlen(s);
+                    if (g_search_len + sl < (int)sizeof(g_search_buf)) {
+                        memmove(g_search_buf + g_search_cursor + sl, g_search_buf + g_search_cursor, (size_t)(g_search_len - g_search_cursor + 1));
+                        memcpy(g_search_buf + g_search_cursor, s, (size_t)sl);
+                        g_search_cursor += sl;
+                        g_search_len += sl;
+                    }
+                }
+                if (g_search_page == 0 && g_search_shift == 1) g_search_shift = 0;
             }
-        } else if (strcmp(lbl, "GO") == 0) {
-            execute_search_query();
-        } else {
-            hime_input_key(&g_search_ime, lbl, g_search_buf, sizeof(g_search_buf));
-            g_search_len = (int)strlen(g_search_buf);
+        } else if (g_search_row == 2) {
+            int n = 0;
+            const char *const *rk = y1_kbd_row_keys_lang(kcfg.layout, g_search_lang, g_search_page, g_search_shift, 2, &n);
+            if (g_search_col == 0) {
+                hime_commit(&g_search_ime, g_search_buf);
+                g_search_len = (int)strlen(g_search_buf);
+                if (g_search_cursor > g_search_len) g_search_cursor = g_search_len;
+                if (g_search_page == 1)
+                    g_search_shift = g_search_shift ? 0 : 1;
+                else
+                    g_search_shift = (g_search_shift + 1) % 3;
+            } else if (g_search_col == n + 1) {
+                if (g_search_cursor == g_search_len) {
+                    hime_backspace(&g_search_ime, g_search_buf);
+                    g_search_len = (int)strlen(g_search_buf);
+                    g_search_cursor = g_search_len;
+                } else if (g_search_cursor > 0) {
+                    hime_commit(&g_search_ime, g_search_buf);
+                    g_search_len = (int)strlen(g_search_buf);
+                    int prev = g_search_cursor - 1;
+                    while (prev > 0 && ((unsigned char)g_search_buf[prev] & 0xC0) == 0x80) prev--;
+                    memmove(g_search_buf + prev, g_search_buf + g_search_cursor, (size_t)(g_search_len - g_search_cursor + 1));
+                    g_search_len -= (g_search_cursor - prev);
+                    g_search_cursor = prev;
+                }
+            } else if (g_search_col >= 1 && g_search_col <= n) {
+                const char *s = rk[g_search_col - 1];
+                if (g_search_cursor == g_search_len) {
+                    hime_input_key(&g_search_ime, s, g_search_buf, sizeof(g_search_buf));
+                    g_search_len = (int)strlen(g_search_buf);
+                    g_search_cursor = g_search_len;
+                } else {
+                    hime_commit(&g_search_ime, g_search_buf);
+                    g_search_len = (int)strlen(g_search_buf);
+                    int sl = (int)strlen(s);
+                    if (g_search_len + sl < (int)sizeof(g_search_buf)) {
+                        memmove(g_search_buf + g_search_cursor + sl, g_search_buf + g_search_cursor, (size_t)(g_search_len - g_search_cursor + 1));
+                        memcpy(g_search_buf + g_search_cursor, s, (size_t)sl);
+                        g_search_cursor += sl;
+                        g_search_len += sl;
+                    }
+                }
+                if (g_search_page == 0 && g_search_shift == 1) g_search_shift = 0;
+            }
+        } else if (g_search_row == 3) {
+            int adj_col = has_globe ? g_search_col : (g_search_col + 1);
+            if (adj_col == 0) {
+                hime_commit(&g_search_ime, g_search_buf);
+                g_search_len = (int)strlen(g_search_buf);
+                g_search_cursor = g_search_len;
+                g_search_lang = y1_kbd_next_enabled_lang(kcfg.enabled_langs_mask, g_search_lang);
+                g_search_page = 0;
+                g_search_shift = 0;
+            } else if (adj_col == 1) {
+                hime_commit(&g_search_ime, g_search_buf);
+                g_search_len = (int)strlen(g_search_buf);
+                g_search_page = g_search_page ? 0 : 1;
+                g_search_shift = 0;
+            } else if (adj_col == 2) {
+                hime_commit(&g_search_ime, g_search_buf);
+                g_search_len = (int)strlen(g_search_buf);
+                if (g_search_cursor > 0) {
+                    g_search_cursor--;
+                    while (g_search_cursor > 0 && ((unsigned char)g_search_buf[g_search_cursor] & 0xC0) == 0x80)
+                        g_search_cursor--;
+                }
+            } else if (adj_col == 3) {
+                hime_commit(&g_search_ime, g_search_buf);
+                g_search_len = (int)strlen(g_search_buf);
+                if (g_search_cursor < g_search_len) {
+                    g_search_cursor++;
+                    while (g_search_cursor < g_search_len && ((unsigned char)g_search_buf[g_search_cursor] & 0xC0) == 0x80)
+                        g_search_cursor++;
+                }
+            } else if (adj_col == 4) {
+                hime_commit(&g_search_ime, g_search_buf);
+                g_search_len = (int)strlen(g_search_buf);
+                if (g_search_len < (int)sizeof(g_search_buf) - 1) {
+                    memmove(g_search_buf + g_search_cursor + 1, g_search_buf + g_search_cursor, (size_t)(g_search_len - g_search_cursor + 1));
+                    g_search_buf[g_search_cursor++] = ' ';
+                    g_search_len++;
+                }
+            } else if (adj_col == 5) {
+                execute_search_query();
+            }
         }
         return;
     }
@@ -3540,7 +3801,14 @@ static void handle_short_select(const struct player_status *st)
             push_screen(SCR_VIDEOS);
         }
         else if (g_home_sel == 9) {
-            g_search_len = 0; g_search_buf[0] = '\0'; g_search_sel = 10;
+            struct y1_kbd_config kcfg;
+            y1_kbd_get(&kcfg);
+            g_search_len = 0; g_search_cursor = 0; g_search_buf[0] = '\0';
+            g_search_lang = y1_kbd_first_enabled_lang(kcfg.enabled_langs_mask);
+            g_search_page = 0;
+            g_search_shift = 0;
+            g_search_row = 0; g_search_col = 0;
+            g_search_anim = y1_a11y_reduce_motion() ? 1.0f : 0.0f;
             hime_reset(&g_search_ime);
             push_screen(SCR_SEARCH);
         }
@@ -3836,29 +4104,28 @@ static void handle_non_select_button(uint32_t btn, int ev_value)
         return;
     }
 
-    /* Search Keyboard: follow ConfigApp OSK control scheme (arrows = col, scroll = row, Play = GO) */
+    /* Search Keyboard: Figma keyboard navigation */
     if (g_screen == SCR_SEARCH && !g_ctx_open && !g_vol_warn_open) {
         if (ev_value < 1) return;
-        int row = g_search_sel / 10;
-        int col = g_search_sel % 10;
         if (btn == Y1_BTN_SELECT || btn == Y1_BTN_MENU)
-        g_abc_active = false;
-    if (btn == Y1_BTN_MENU) {
+            g_abc_active = false;
+        int rlen = meui_search_row_len(g_search_row);
+        if (btn == Y1_BTN_MENU) {
             pop_screen();
         } else if (btn == Y1_BTN_PLAY) {
             execute_search_query();
         } else if (btn == Y1_BTN_SCROLL_FWD) {
-            row = (row + 1) % 4;
-            g_search_sel = row * 10 + col;
+            g_search_row = (g_search_row + 1) % 4;
+            int nl = meui_search_row_len(g_search_row);
+            if (g_search_col >= nl) g_search_col = nl - 1;
         } else if (btn == Y1_BTN_SCROLL_BACK) {
-            row = (row + 3) % 4;
-            g_search_sel = row * 10 + col;
+            g_search_row = (g_search_row + 3) % 4;
+            int nl = meui_search_row_len(g_search_row);
+            if (g_search_col >= nl) g_search_col = nl - 1;
         } else if (btn == Y1_BTN_RIGHT) {
-            col = (col + 1) % 10;
-            g_search_sel = row * 10 + col;
+            g_search_col = (g_search_col + 1) % rlen;
         } else if (btn == Y1_BTN_LEFT) {
-            col = (col + 9) % 10;
-            g_search_sel = row * 10 + col;
+            g_search_col = (g_search_col + rlen - 1) % rlen;
         }
         return;
     }
@@ -4155,6 +4422,22 @@ static bool meui_wheel_allow_wrap(int cur, int total, int dir, int tag)
 
 static void on_signal(int sig) { (void)sig; g_should_exit = true; }
 
+static void meui_publish_mod_track(const char *ev, const struct ipod_track *t, uint32_t pos_ms, bool playing)
+{
+    if (!t) return;
+    struct y1_mod_track mt;
+    memset(&mt, 0, sizeof(mt));
+    snprintf(mt.title, sizeof(mt.title), "%s", t->title ? t->title : "");
+    snprintf(mt.artist, sizeof(mt.artist), "%s", t->artist ? t->artist : "");
+    snprintf(mt.album, sizeof(mt.album), "%s", t->album ? t->album : "");
+    snprintf(mt.path, sizeof(mt.path), "%s", t->fs_path ? t->fs_path : "");
+    mt.duration_ms = t->duration_ms;
+    mt.position_ms = pos_ms;
+    mt.track_num = t->track_num;
+    mt.playing = playing;
+    y1_mod_publish_track(ev, &mt);
+}
+
 int main(void)
 {
     signal(SIGINT, on_signal);
@@ -4182,6 +4465,8 @@ int main(void)
     load_library_with_ui(true);
     player_init(&g_db);
     load_resume_state();
+    y1_mod_ensure_daemon();
+    y1_mod_init("meui");
 
     bool dirty = true;
     uint32_t last_sec = 0xFFFFFFFFU;
@@ -4194,6 +4479,10 @@ int main(void)
     bool last_bt_conn = false;
     bool last_bt_en = false;
     int  last_bt_cnt = -1;
+    int  last_mod_vol = -1;
+    uint32_t mod_played_ms = 0;
+    uint64_t mod_last_acc_ms = now_ms();
+    bool mod_scrobbled = false;
 
     uint64_t last_hw_poll_ms = 0;
     uint64_t last_resume_save_ms = now_ms();
@@ -4205,6 +4494,15 @@ int main(void)
     g_cached_bt_conn = y1_bt_is_connected();
 
     while (!g_should_exit) {
+        if (y1_mod_is_screen_taken()) {
+            y1_mod_ack_takeover();
+            while (y1_mod_is_screen_taken() && !g_should_exit)
+                usleep(40000);
+            struct y1_input_event fl;
+            while (y1_input_poll(&fl, 0) > 0) {}
+            dirty = true;
+            continue;
+        }
         uint64_t tnow = now_ms();
 
         /* 0. Monitor USB, Headphone Jack, Battery & Bluetooth Status (every 1000ms for low power) */
@@ -4352,10 +4650,34 @@ int main(void)
 
         /* Detect Play/Pause or Track changes immediately */
         if (st.playing != last_playing || st.has_track != last_has_track || st.track_idx != last_track_idx) {
+            bool prev_playing = last_playing;
+            int  prev_track_idx = last_track_idx;
             last_playing = st.playing;
             last_has_track = st.has_track;
             last_track_idx = st.track_idx;
             dirty = true;
+
+            /* Publish track lifecycle events to Nugget Modules daemon */
+            if (st.track_idx != prev_track_idx) {
+                if (prev_track_idx >= 0 && prev_track_idx < g_db.track_count && !mod_scrobbled) {
+                    const struct ipod_track *pt = &g_db.tracks[prev_track_idx];
+                    uint32_t pdur = pt->duration_ms / 1000;
+                    uint32_t pplay = mod_played_ms / 1000;
+                    if (pdur >= 30 && (pplay >= pdur / 2 || pplay >= 240)) {
+                        meui_publish_mod_track("track.complete", pt, mod_played_ms, false);
+                    }
+                }
+                mod_played_ms = 0;
+                mod_scrobbled = false;
+                mod_last_acc_ms = tnow;
+                if (st.has_track && st.track_idx >= 0 && st.track_idx < g_db.track_count && st.playing) {
+                    meui_publish_mod_track("track.start", &g_db.tracks[st.track_idx], st.pos_ms, true);
+                }
+            } else if (st.has_track && st.track_idx >= 0 && st.track_idx < g_db.track_count && st.playing != prev_playing) {
+                meui_publish_mod_track(st.playing ? "track.resume" : "track.pause",
+                                       &g_db.tracks[st.track_idx], st.pos_ms, st.playing);
+                mod_last_acc_ms = tnow;
+            }
             if (g_wp_album_art) {
                 if (g_screen_off)
                     g_wp_art_deferred = true;
@@ -4389,15 +4711,114 @@ int main(void)
             save_resume_state();
         }
 
+        /* Module bus: accumulate played time for track.complete & poll incoming module commands */
+        if (st.playing && st.has_track && st.track_idx >= 0 && st.track_idx < g_db.track_count) {
+            if (tnow - mod_last_acc_ms >= 1000) {
+                uint32_t dt = (uint32_t)(tnow - mod_last_acc_ms);
+                if (dt > 5000) dt = 1000;
+                mod_played_ms += dt;
+                mod_last_acc_ms = tnow;
+                if (!mod_scrobbled) {
+                    const struct ipod_track *ct = &g_db.tracks[st.track_idx];
+                    uint32_t dur_s = ct->duration_ms / 1000;
+                    uint32_t play_s = mod_played_ms / 1000;
+                    if (dur_s >= 30 && (play_s >= dur_s / 2 || play_s >= 240)) {
+                        mod_scrobbled = true;
+                        meui_publish_mod_track("track.complete", ct, mod_played_ms, true);
+                    }
+                }
+            }
+        } else {
+            mod_last_acc_ms = tnow;
+        }
+        if (st.volume_pct != last_mod_vol) {
+            if (last_mod_vol >= 0)
+                y1_mod_publish_int("volume.change", "value", st.volume_pct);
+            last_mod_vol = st.volume_pct;
+        }
+        {
+            struct y1_mod_cmd mcmd;
+            while (y1_mod_poll_cmd(&mcmd)) {
+                if (strcmp(mcmd.cmd, "play") == 0)         { player_play(); dirty = true; }
+                else if (strcmp(mcmd.cmd, "pause") == 0)   { player_pause(); dirty = true; }
+                else if (strcmp(mcmd.cmd, "toggle") == 0)  { player_toggle_pause(); dirty = true; }
+                else if (strcmp(mcmd.cmd, "next") == 0)    { player_next(); dirty = true; }
+                else if (strcmp(mcmd.cmd, "prev") == 0)    { player_prev(); dirty = true; }
+                else if (strcmp(mcmd.cmd, "seek") == 0)    { player_seek_delta_ms(mcmd.ival); dirty = true; }
+                else if (strcmp(mcmd.cmd, "volume") == 0)  { player_set_volume(mcmd.ival); dirty = true; }
+                else if (strcmp(mcmd.cmd, "set_shuffle") == 0) { player_set_shuffle(mcmd.ival != 0); dirty = true; }
+                else if (strcmp(mcmd.cmd, "set_repeat") == 0 && mcmd.ival >= 0 && mcmd.ival <= 2) {
+                    player_set_repeat((enum repeat_mode)mcmd.ival); dirty = true;
+                }
+                else if (strcmp(mcmd.cmd, "set_theme") == 0) {
+                    bool want_dark = (strcasecmp(mcmd.arg, "dark") == 0 ||
+                                      strcasecmp(mcmd.arg, "night") == 0 ||
+                                      strcmp(mcmd.arg, "1") == 0 || mcmd.ival != 0);
+                    g_dark_mode = want_dark ? 1 : 0;
+                    gfx_set_dark_mode(want_dark);
+                    y1_mod_publish_kv("theme.change", "theme", want_dark ? "dark" : "light");
+                    dirty = true;
+                }
+                else if (strcmp(mcmd.cmd, "set_wallpaper") == 0) {
+                    if (!mcmd.arg[0] || strcasecmp(mcmd.arg, "clear") == 0)
+                        gfx_clear_wallpaper();
+                    else
+                        gfx_set_wallpaper_from_image(mcmd.arg);
+                    dirty = true;
+                }
+                else if (strcmp(mcmd.cmd, "set_font") == 0) {
+                    if (!mcmd.arg[0] || strcasecmp(mcmd.arg, "default") == 0)
+                        gfx_reset_default_font();
+                    else
+                        gfx_set_custom_font(mcmd.arg);
+                    dirty = true;
+                }
+                else if (strcmp(mcmd.cmd, "set_brightness") == 0) {
+                    int b = mcmd.ival;
+                    if (b < 5) b = 5;
+                    if (b > 100) b = 100;
+                    g_brightness = b;
+                    if (!g_screen_off) y1_backlight_set_percent(g_brightness);
+                    y1_mod_publish_int("brightness.change", "value", g_brightness);
+                    dirty = true;
+                }
+                else if (strcmp(mcmd.cmd, "sleep") == 0)   { enter_screen_off(); dirty = true; }
+                else if (strcmp(mcmd.cmd, "wake") == 0)    { exit_screen_off(&st); dirty = true; }
+                else if (strcmp(mcmd.cmd, "play_playlist") == 0 && mcmd.arg[0]) {
+                    for (int pi = 0; pi < g_db.playlist_count; pi++) {
+                        if (strcasecmp(g_db.playlists[pi].name, mcmd.arg) == 0 &&
+                            g_db.playlists[pi].track_count > 0) {
+                            player_play_queue(g_db.playlists[pi].track_indices,
+                                              g_db.playlists[pi].track_count, 0);
+                            dirty = true;
+                            break;
+                        }
+                    }
+                }
+                else if (strcmp(mcmd.cmd, "takeover.acquire") == 0 && strcmp(mcmd.arg, "audio") == 0) {
+                    player_pause();
+                    player_wait_audio_closed(200);
+                    dirty = true;
+                }
+                else if (strcmp(mcmd.cmd, "toast") == 0 && mcmd.arg[0]) { show_toast(mcmd.arg, 1800); dirty = true; }
+            }
+        }
+
         float target_blur = (g_screen == SCR_HOME || g_screen == SCR_NOW_PLAYING) ? 0.0f : 1.0f;
         bool home_art_anim = (!g_screen_off && !g_usb_active && !g_wp_album_art &&
                               g_screen == SCR_HOME && st.playing && st.has_track);
+        float modal_target = (g_ctx_open || g_pl_pick_open || g_vol_warn_open || g_slider_open || g_dd_open) ? 1.0f : 0.0f;
+        float slider_target = (float)(g_brightness - 5) / 95.0f;
         bool anim_pending = (fabsf(g_trans_x) > 0.5f ||
                              fabsf(g_bg_blur_anim - target_blur) > 0.02f ||
                              fabsf(g_home_scroll_anim - (float)g_home_scroll) > 0.02f ||
                              fabsf(g_list_scroll_anim - (float)g_list_scroll) > 0.02f ||
+                             fabsf(g_modal_anim - modal_target) > 0.02f ||
+                             (g_slider_open && fabsf(g_slider_anim_ratio - slider_target) > 0.01f) ||
+                             (g_screen == SCR_SEARCH && g_search_anim < 0.99f) ||
+                             toast_anim_active() ||
                              (g_ctx_open && fabsf(g_ctx_scroll_anim - (float)g_ctx_scroll) > 0.02f) ||
-                             item_pill_any_active() || sw_anim_any_active() || gfx_wallpaper_is_fading());
+                             item_pill_any_active() || sw_anim_any_active() || gfx_wallpaper_is_fading() || gfx_marquee_needs_redraw());
 
         bool ui_burst = (!g_screen_off && (anim_pending || (tnow - g_last_activity_ms) < 1200));
         if (!g_screen_off || (y1_bt_a2dp_is_streaming() && (st.playing || player_is_rx_active())))
@@ -4599,9 +5020,9 @@ int main(void)
             }
         }
 
-        /* 3. Press-and-hold (>= 450ms) on Select in Song Lists & Queue */
+        /* 3. Press-and-hold (system Accessibility long_press_ms) on Select in Song Lists & Queue */
         if (!g_usb_active && !g_vol_warn_open && g_sel_held && !g_sel_long_fired && !g_ctx_open &&
-            tnow >= g_sel_press_ms && (tnow - g_sel_press_ms >= 450)) {
+            tnow >= g_sel_press_ms && (tnow - g_sel_press_ms >= (uint64_t)y1_a11y_long_press_ms())) {
             if (g_screen == SCR_SONGS || g_screen == SCR_FILTERED_SONGS || g_screen == SCR_QUEUE) {
                 int total = current_list_count();
                 if (g_list_sel >= 0 && g_list_sel < total) {
@@ -4637,45 +5058,80 @@ int main(void)
 
         /* 4. Advance smooth scroll, 0.4s pill corner-radius morph & screen transition animations */
         bool animating = false;
+        /* Always update toggle switches & pills so controls visually respond in Reduce Motion */
         if (item_pill_update_all(tnow)) animating = true;
         if (sw_anim_update_all(tnow)) animating = true;
-        if (home_art_anim) {
-            update_art_pan(tnow);
-            animating = true;
-        }
-        if (fabsf(g_trans_x) > 0.5f) {
-            g_trans_x *= 0.62f;
-            if (fabsf(g_trans_x) < 1.0f) g_trans_x = 0.0f;
-            animating = true;
-        }
-        float hdiff = (float)g_home_scroll - g_home_scroll_anim;
-        if (fabsf(hdiff) > 0.015f) {
-            g_home_scroll_anim += hdiff * 0.38f;
-            animating = true;
-        } else {
+        if (y1_a11y_reduce_motion()) {
+            g_trans_x = 0.0f;
             g_home_scroll_anim = (float)g_home_scroll;
-        }
-        float bdiff = target_blur - g_bg_blur_anim;
-        if (fabsf(bdiff) > 0.02f) {
-            g_bg_blur_anim += bdiff * 0.30f;
-            animating = true;
-        } else {
             g_bg_blur_anim = target_blur;
-        }
-        float ldiff = (float)g_list_scroll - g_list_scroll_anim;
-        if (fabsf(ldiff) > 0.015f) {
-            g_list_scroll_anim += ldiff * 0.38f;
-            animating = true;
-        } else {
             g_list_scroll_anim = (float)g_list_scroll;
-        }
-        float cdiff = (float)g_ctx_scroll - g_ctx_scroll_anim;
-        if (g_ctx_open && fabsf(cdiff) > 0.015f) {
-            g_ctx_scroll_anim += cdiff * 0.38f;
-            animating = true;
-        } else {
             g_ctx_scroll_anim = (float)g_ctx_scroll;
+        } else {
+            if (home_art_anim) {
+                update_art_pan(tnow);
+                animating = true;
+            }
+            if (fabsf(g_trans_x) > 0.5f) {
+                g_trans_x *= 0.62f;
+                if (fabsf(g_trans_x) < 1.0f) g_trans_x = 0.0f;
+                animating = true;
+            }
+            float hdiff = (float)g_home_scroll - g_home_scroll_anim;
+            if (fabsf(hdiff) > 0.015f) {
+                g_home_scroll_anim += hdiff * 0.38f;
+                animating = true;
+            } else {
+                g_home_scroll_anim = (float)g_home_scroll;
+            }
+            float bdiff = target_blur - g_bg_blur_anim;
+            if (fabsf(bdiff) > 0.02f) {
+                g_bg_blur_anim += bdiff * 0.30f;
+                animating = true;
+            } else {
+                g_bg_blur_anim = target_blur;
+            }
+            float ldiff = (float)g_list_scroll - g_list_scroll_anim;
+            if (fabsf(ldiff) > 0.015f) {
+                g_list_scroll_anim += ldiff * 0.38f;
+                animating = true;
+            } else {
+                g_list_scroll_anim = (float)g_list_scroll;
+            }
+            float cdiff = (float)g_ctx_scroll - g_ctx_scroll_anim;
+            if (g_ctx_open && fabsf(cdiff) > 0.015f) {
+                g_ctx_scroll_anim += cdiff * 0.38f;
+                animating = true;
+            } else {
+                g_ctx_scroll_anim = (float)g_ctx_scroll;
+            }
+            float mdiff = modal_target - g_modal_anim;
+            if (fabsf(mdiff) > 0.02f) {
+                g_modal_anim += mdiff * 0.35f;
+                animating = true;
+            } else {
+                g_modal_anim = modal_target;
+            }
+            float sdiff = slider_target - g_slider_anim_ratio;
+            if (fabsf(sdiff) > 0.008f) {
+                g_slider_anim_ratio += sdiff * 0.42f;
+                animating = true;
+            } else {
+                g_slider_anim_ratio = slider_target;
+            }
+            if (g_screen == SCR_SEARCH && g_search_anim < 0.99f) {
+                g_search_anim += (1.0f - g_search_anim) * 0.35f;
+                if (g_search_anim > 0.985f) g_search_anim = 1.0f;
+                animating = true;
+            }
         }
+        if (y1_a11y_reduce_motion()) {
+            g_modal_anim = modal_target;
+            g_slider_anim_ratio = slider_target;
+            if (g_screen == SCR_SEARCH) g_search_anim = 1.0f;
+        }
+        if (gfx_marquee_needs_redraw() || toast_anim_active())
+            animating = true;
 
         /* Photo Slideshow 1-minute (60000 ms) auto-advance */
         if (g_screen == SCR_PHOTO_VIEW && g_photo_slideshow && !g_screen_off && !g_usb_active) {
@@ -4764,6 +5220,7 @@ int main(void)
     photos_shutdown();
     videos_shutdown();
     player_shutdown();
+    y1_mod_shutdown();
     ipod_db_free(&g_db);
     free(g_filter_indices);
     free(g_artist_album_groups);

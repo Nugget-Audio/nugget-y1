@@ -49,6 +49,7 @@ struct cfg_page {
     bool             is_wifi_page;  /* Enables live Wi-Fi network manager view */
     bool             is_launch_page;/* Software: scans apps with APP_MANIFEST.NUG */
     bool             is_applet_page;/* Applets: scans /mnt/sdcard/.applet/[name] with APPLET_MANIFEST.NUG */
+    bool             is_modules_page;/* Modules: scans /mnt/sdcard/.modules/[name] with MODULE_MANIFEST.NUG */
     bool             is_settings_hub;/* Settings hub: displays list of all settings pages */
     bool             in_settings_list;/* Appears inside Settings list instead of top-level Home */
     bool             is_debug_page; /* Live scrollable debug info lines */

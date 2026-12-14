@@ -826,7 +826,24 @@ ssize_t y1_audio_write_pcm(const void *pcm_stereo_s16, size_t bytes)
     if (fd < 0)
         return -1;
 
-    ssize_t written = write(fd, pcm_stereo_s16, bytes);
+    ssize_t written = 0;
+    if (y1_a11y_audio_dsp_active() && bytes >= 4) {
+        int16_t chunk[512]; /* 256 stereo frames = 1024 bytes */
+        const uint8_t *src = (const uint8_t *)pcm_stereo_s16;
+        size_t rem = bytes;
+        while (rem >= 4) {
+            size_t n = rem > sizeof(chunk) ? sizeof(chunk) : (rem & ~(size_t)3);
+            memcpy(chunk, src, n);
+            y1_a11y_process_pcm(chunk, n >> 2);
+            ssize_t w = write(fd, chunk, n);
+            if (w <= 0) { if (written == 0) written = w; break; }
+            written += w;
+            src += w;
+            rem -= (size_t)w;
+        }
+    } else {
+        written = write(fd, pcm_stereo_s16, bytes);
+    }
     if (written > 0) {
         size_t unaligned = (size_t)written & 3;
         if (unaligned != 0) {

@@ -4823,6 +4823,12 @@ void y1_bt_a2dp_write_pcm(const void *buf, size_t bytes, unsigned long sampr)
 
     const int16_t *src = (const int16_t *)buf;
     size_t in_frames = bytes >> 2;
+    int16_t a11y_tmp[2048];
+    if (y1_a11y_audio_dsp_active() && in_frames > 0 && in_frames <= 1024) {
+        memcpy(a11y_tmp, src, in_frames * 4);
+        y1_a11y_process_pcm(a11y_tmp, in_frames);
+        src = a11y_tmp;
+    }
     size_t w = pcm_ring_w;
     size_t r = pcm_ring_r;
 

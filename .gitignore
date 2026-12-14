@@ -33,6 +33,30 @@ logo.bin
 Thumbs.db
 *.swp
 *.bak
+.cache/
+
+# Local build configuration overrides
+build.conf
+dist.conf
+
+# App build directories & object artifacts
+configapp/build/
+meui/build/
+browser/build/
+applets/*/build/
+modules/build/
+modules/third_party/lua-*/
+modules/third_party/*.tar.gz
+*.o
+*.d
+
+# Module runtime state & logs
+modules/builtins/*/config.ini
+modules/builtins/*/status.txt
+modules/builtins/*/module.log
+modules/builtins/*/queue.json
+modules/builtins/*/history.csv
+modules/builtins/*/stats.json
 
 
 # Y2 repack staging & separated dist outputs

@@ -1,0 +1,22 @@
+name=Day/Night Auto Theme
+name_ko=주간/야간 자동 테마
+description=Auto-switch Rockbox, MeUI & Browser themes by time
+description_ko=시간에 따라 Rockbox, MeUI, 브라우저 테마 자동 전환
+version=1.0.0
+author=Nugget
+entry=main.lua
+targets=*
+tick_sec=60
+enabled=0
+
+setting.day_hour=int|Day Start Hour|주간 시작 시각|7|0|23|1
+setting.night_hour=int|Night Start Hour|야간 시작 시각|19|0|23|1
+setting.rb_day_theme=text|Rockbox Day Theme|Rockbox 주간 테마|/.rockbox/themes/day.cfg|
+setting.rb_night_theme=text|Rockbox Night Theme|Rockbox 야간 테마|/.rockbox/themes/night.cfg|
+setting.auto_brightness=bool|Auto Brightness|자동 밝기 조절|0|
+setting.day_brightness=int|Day Brightness (%)|주간 밝기 (%)|80|10|100|5
+setting.night_brightness=int|Night Brightness (%)|야간 밝기 (%)|25|10|100|5
+
+action.apply_now=Apply Theme Now|지금 테마 적용
+action.force_day=Switch to Day Mode|주간 모드로 전환
+action.force_night=Switch to Night Mode|야간 모드로 전환

@@ -88,7 +88,9 @@ bool y1_wpe_backend_init(void)
 void y1_wpe_backend_shutdown(void)
 {
     /* Exportable backend is owned and freed by WebKitWebViewBackend's destroy notify */
+#ifdef HAVE_WPE_WEBKIT
     g_exportable = NULL;
+#endif
 }
 
 void *y1_wpe_backend_get_exportable(void)

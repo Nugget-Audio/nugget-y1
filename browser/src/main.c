@@ -644,49 +644,13 @@ static enum osk_purpose g_osk_purpose = OSK_URL;
 static char g_osk_target_ssid[64] = "";
 static char g_osk_buf[256] = "";
 static int  g_osk_len = 0;
-static int  g_osk_mode = 0;
-static int  g_osk_sel = 10;
+static int  g_osk_cursor = 0;
+static int  g_osk_lang = Y1_KBD_LANG_ID_EN;
+static int  g_osk_page = 0;
+static int  g_osk_shift = 0;
+static int  g_osk_row = 0;
+static int  g_osk_col = 0;
 static struct hangul_ime g_osk_ime = { -1, -1, -1, 0 };
-
-static const char *const osk_keys[5][40] = {
-    {
-        "1","2","3","4","5","6","7","8","9","0",
-        "q","w","e","r","t","y","u","i","o","p",
-        "a","s","d","f","g","h","j","k","l","DEL",
-        "ABC","z","x","c","v","b","n","m","SPC","OK"
-    },
-    {
-        "!","@","#","$","%","^","&","*","(",")",
-        "Q","W","E","R","T","Y","U","I","O","P",
-        "A","S","D","F","G","H","J","K","L","DEL",
-        "SYM","Z","X","C","V","B","N","M","SPC","OK"
-    },
-    {
-        "-","_","=","+","[","]","{","}","\\","|",
-        ";",":","'","\"",",",".","<",">","/","?",
-        "`","~","!","@","#","$","%","^","&","DEL",
-        "한글","(",")","*","+","-","_",".","SPC","OK"
-    },
-    {
-        "1","2","3","4","5","6","7","8","9","0",
-        "ㅂ","ㅈ","ㄷ","ㄱ","ㅅ","ㅛ","ㅕ","ㅑ","ㅐ","ㅔ",
-        "ㅁ","ㄴ","ㅇ","ㄹ","ㅎ","ㅗ","ㅓ","ㅏ","ㅣ","DEL",
-        "쌍자","ㅋ","ㅌ","ㅊ","ㅍ","ㅠ","ㅜ","ㅡ","SPC","OK"
-    },
-    {
-        "1","2","3","4","5","6","7","8","9","0",
-        "ㅃ","ㅉ","ㄸ","ㄲ","ㅆ","ㅛ","ㅕ","ㅑ","ㅒ","ㅖ",
-        "ㅁ","ㄴ","ㅇ","ㄹ","ㅎ","ㅗ","ㅓ","ㅏ","ㅣ","DEL",
-        "abc","ㅋ","ㅌ","ㅊ","ㅍ","ㅠ","ㅜ","ㅡ","SPC","OK"
-    }
-};
-
-static bool is_osk_fn(const char *lbl)
-{
-    return (strcmp(lbl, "DEL") == 0 || strcmp(lbl, "SPC") == 0 || strcmp(lbl, "OK") == 0 ||
-            strcmp(lbl, "ABC") == 0 || strcmp(lbl, "SYM") == 0 || strcmp(lbl, "abc") == 0 ||
-            strcmp(lbl, "한글") == 0 || strcmp(lbl, "쌍자") == 0);
-}
 
 static void open_osk(enum osk_purpose purpose, const char *initial, const char *ssid)
 {
@@ -696,8 +660,14 @@ static void open_osk(enum osk_purpose purpose, const char *initial, const char *
     snprintf(g_osk_buf, sizeof(g_osk_buf), "%.*s",
              (int)sizeof(g_osk_buf) - 1, initial ? initial : "");
     g_osk_len = (int)strlen(g_osk_buf);
-    g_osk_mode = (g_lang == 1 && purpose == OSK_WEB_INPUT) ? 3 : 0;
-    g_osk_sel = 10;
+    g_osk_cursor = g_osk_len;
+    struct y1_kbd_config kcfg;
+    y1_kbd_get(&kcfg);
+    g_osk_lang = y1_kbd_first_enabled_lang(kcfg.enabled_langs_mask);
+    g_osk_page = 0;
+    g_osk_shift = 0;
+    g_osk_row = 0;
+    g_osk_col = 0;
     hime_reset(&g_osk_ime);
 }
 
@@ -794,62 +764,200 @@ static void submit_osk(void)
         y1_wpe_host_load_url(final_url);
 }
 
+static void br_osk_draw_key(int x, int y, int w, int h, bool sel,
+                            const char *lbl, const char *icon, uint32_t icon_col)
+{
+    uint32_t bg = sel ? COL_SEL_BG : COL_KEY_BG;
+    gfx_fill_round_rect(x, y, w, h, 10, bg);
+    if (sel)
+        gfx_stroke_round_rect(x, y, w, h, 10, 3, COL_BORDER_HI);
+    if (icon) {
+        gfx_draw_icon(icon, x + (w - 20) / 2, y + (h - 20) / 2, 20,
+                      sel ? COL_SEL_TEXT : icon_col);
+    } else if (lbl && lbl[0]) {
+        float fsz = (strlen(lbl) > 2) ? 18.0f : 25.0f;
+        int tw = gfx_text_width(lbl, fsz, UI_FONT_REGULAR);
+        int ty = y + ((fsz < 20.0f) ? 11 : 7);
+        gfx_draw_text(x + (w - tw) / 2, ty, lbl, fsz, UI_FONT_REGULAR,
+                      sel ? COL_SEL_TEXT : COL_TEXT);
+    }
+}
+
+static int br_osk_row_len(int row)
+{
+    struct y1_kbd_config kcfg;
+    y1_kbd_get(&kcfg);
+    int n = 0;
+    if (row == 0 || row == 1) {
+        y1_kbd_row_keys_lang(kcfg.layout, g_osk_lang, g_osk_page, g_osk_shift, row, &n);
+        return n;
+    }
+    if (row == 2) {
+        y1_kbd_row_keys_lang(kcfg.layout, g_osk_lang, g_osk_page, g_osk_shift, 2, &n);
+        return n + 2;
+    }
+    return (y1_kbd_enabled_count(kcfg.enabled_langs_mask) > 1) ? 6 : 5;
+}
+
+static void br_osk_draw_wrapped_text(int tx, int y0, int line0_w, int full_w,
+                                     const char *buf, int len, int cursor,
+                                     const char *placeholder)
+{
+    if (len <= 0) {
+        gfx_draw_text(tx, y0, placeholder, 25.0f, UI_FONT_REGULAR, COL_TEXT_MUTED);
+        gfx_fill_rect(tx, y0, 2, 28, COL_TEXT);
+        return;
+    }
+
+    int line_start[32], line_end[32];
+    int nlines = 0;
+    int pos = 0;
+    while (pos < len && nlines < 32) {
+        int max_w = (nlines == 0) ? line0_w : full_w;
+        int ls = pos, le = pos, cur_w = 0;
+        while (pos < len) {
+            int next = pos + 1;
+            while (next < len && ((unsigned char)buf[next] & 0xC0) == 0x80) next++;
+            char ch[8];
+            int cl = next - pos;
+            if (cl > 7) cl = 7;
+            memcpy(ch, buf + pos, (size_t)cl);
+            ch[cl] = '\0';
+            int cw = gfx_text_width(ch, 25.0f, UI_FONT_REGULAR);
+            if (cur_w + cw > max_w && le > ls) break;
+            cur_w += cw;
+            pos = next;
+            le = pos;
+        }
+        if (le == ls) {
+            int next = pos + 1;
+            while (next < len && ((unsigned char)buf[next] & 0xC0) == 0x80) next++;
+            le = pos = next;
+        }
+        line_start[nlines] = ls;
+        line_end[nlines] = le;
+        nlines++;
+    }
+
+    int cur_line = nlines - 1;
+    for (int i = 0; i < nlines; i++) {
+        if (cursor <= line_end[i]) { cur_line = i; break; }
+    }
+    int vis_start = (cur_line >= 3) ? (cur_line - 2) : 0;
+    static const int k_line_y[3] = { 20, 56, 90 };
+
+    for (int vr = 0; vr < 3; vr++) {
+        int li = vis_start + vr;
+        if (li >= nlines) break;
+        char lbuf[256];
+        int ll = line_end[li] - line_start[li];
+        if (ll >= (int)sizeof(lbuf)) ll = (int)sizeof(lbuf) - 1;
+        memcpy(lbuf, buf + line_start[li], (size_t)ll);
+        lbuf[ll] = '\0';
+        gfx_draw_text(tx, k_line_y[vr], lbuf, 25.0f, UI_FONT_REGULAR, COL_TEXT);
+
+        if (li == cur_line) {
+            int c_off = cursor - line_start[li];
+            if (c_off < 0) c_off = 0;
+            if (c_off > ll) c_off = ll;
+            lbuf[c_off] = '\0';
+            int cx = gfx_text_width(lbuf, 25.0f, UI_FONT_REGULAR);
+            gfx_fill_rect(tx + cx + 1, k_line_y[vr], 2, 28, COL_TEXT);
+        }
+    }
+}
+
 static void render_meui_osk(void)
 {
     gfx_set_text_shadow(false);
-    int mx = 12, my = 14, mw = UI_W - 24, mh = UI_H - 28;
-    gfx_fill_round_rect(mx, my, mw, mh, 36, COL_MODAL_BG);
-    gfx_stroke_round_rect(mx, my, mw, mh, 36, 2, COL_BORDER_HI);
+    gfx_fill_rect(0, 0, UI_W, UI_H, COL_BG);
 
-    char hdr[96];
-    int se = (g_search_engine >= 0 && g_search_engine < SE_COUNT) ? g_search_engine : SE_GOOGLE;
-    if (g_osk_purpose == OSK_WIFI_PSK)
-        snprintf(hdr, sizeof(hdr), "%s: %s", TR("Password", "비밀번호"), g_osk_target_ssid);
-    else if (g_osk_purpose == OSK_WEB_INPUT)
-        snprintf(hdr, sizeof(hdr), "%s", TR("Text Input", "텍스트 입력"));
-    else if (g_osk_purpose == OSK_HOMEPAGE)
-        snprintf(hdr, sizeof(hdr), "%s", TR("Home Page URL", "홈페이지 URL"));
-    else
-        snprintf(hdr, sizeof(hdr), "%s %s", (g_lang == 1) ? k_se_names_ko[se] : k_se_names_en[se],
-                 TR("Search or URL", "검색 또는 URL"));
-    gfx_draw_text_ellipsize(mx + 18, my + 12, mw - 36, hdr, 21.0f, UI_FONT_SEMIBOLD, COL_TEXT);
+    char clk[24];
+    time_t now = (time_t)y1_rtc_get_time();
+    struct tm *tm = localtime(&now);
+    if (tm) {
+        int h12 = tm->tm_hour % 12; if (h12 == 0) h12 = 12;
+        snprintf(clk, sizeof(clk), "%d:%02d %s", h12, tm->tm_min, tm->tm_hour >= 12 ? "PM" : "AM");
+    } else {
+        snprintf(clk, sizeof(clk), "--:--");
+    }
+    int cw = gfx_text_width(clk, 22.0f, UI_FONT_SEMIBOLD);
+    int pill_w = 14 + 58 + 10 + cw + 14;
+    int px = UI_W - 8 - pill_w;
 
-    int bx = mx + 16, by = my + 46, bw = mw - 32, bh = 44;
-    gfx_fill_round_rect(bx, by, bw, bh, 22, COL_MODAL_HI);
-    const char *placeholder = (g_osk_purpose == OSK_WIFI_PSK) ? TR("Enter Wi-Fi Password", "Wi-Fi 비밀번호 입력")
+    const char *placeholder = (g_osk_purpose == OSK_WIFI_PSK) ? TR("Password...", "비밀번호...")
                             : (g_osk_purpose == OSK_WEB_INPUT) ? TR("Type text...", "텍스트 입력...")
-                            : TR("Search or enter URL", "검색어 또는 URL 입력");
-    const char *disp = g_osk_len > 0 ? g_osk_buf : placeholder;
-    uint32_t dcol = g_osk_len > 0 ? COL_TEXT : COL_TEXT_MUTED;
-    gfx_draw_text_ellipsize(bx + 16, by + 10, bw - 32, disp, 21.0f, UI_FONT_SEMIBOLD, dcol);
+                            : TR("Search or URL...", "검색어 또는 URL...");
+    br_osk_draw_wrapped_text(24, 20, px - 38, UI_W - 48, g_osk_buf, g_osk_len, g_osk_cursor, placeholder);
 
-    int gx = mx + 14, gy = my + 102;
-    int key_w = (mw - 28 - 9 * 4) / 10;
-    int key_h = 48;
-    int gap = 4;
+    gfx_fill_round_rect(px, 6, pill_w, 48, 24, COL_SURFACE);
+    gfx_draw_battery_icon(px + 14, 14, y1_battery_percent(), y1_battery_is_charging(), 0);
+    gfx_draw_text(px + 82, 17, clk, 22.0f, UI_FONT_SEMIBOLD, COL_TEXT);
 
-    for (int r = 0; r < 4; r++) {
-        for (int c = 0; c < 10; c++) {
-            int idx = r * 10 + c;
-            int kx = gx + c * (key_w + gap);
-            int ky = gy + r * (key_h + gap);
-            bool sel = (idx == g_osk_sel);
-            const char *lbl = osk_keys[g_osk_mode][idx];
-            bool is_ok = (strcmp(lbl, "OK") == 0);
-            bool is_fn = is_osk_fn(lbl);
+    int sy = 128;
+    gfx_fill_round_rect_corners(0, sy, UI_W, 232, 30, 30, 0, 0, COL_SURFACE);
 
-            uint32_t bg = sel ? COL_SEL_BG : (is_ok ? COL_ACCENT : (is_fn ? COL_MODAL_HI : COL_KEY_BG));
-            uint32_t fg = sel ? COL_SEL_TEXT : (is_ok ? COL_ACCENT_TEXT : COL_TEXT);
-            int rad = (sel || is_ok) ? 18 : 14;
-            gfx_fill_round_rect(kx, ky, key_w, key_h, rad, bg);
-            if (sel)
-                gfx_stroke_round_rect(kx, ky, key_w, key_h, rad, 2, COL_BORDER_HI);
+    struct y1_kbd_config kcfg;
+    y1_kbd_get(&kcfg);
+    bool has_globe = (y1_kbd_enabled_count(kcfg.enabled_langs_mask) > 1);
 
-            float fsz = (is_fn && !is_ok) ? 14.5f : 21.0f;
-            int tw = gfx_text_width(lbl, fsz, UI_FONT_SEMIBOLD);
-            int tx = kx + (key_w - tw) / 2;
-            int ty = ky + ((is_fn && !is_ok) ? 16 : 12);
-            gfx_draw_text(tx, ty, lbl, fsz, UI_FONT_SEMIBOLD, fg);
+    int kw = 39, gap = 6, kh = 42;
+    int n0 = 0;
+    const char *const *r0 = y1_kbd_row_keys_lang(kcfg.layout, g_osk_lang, g_osk_page, g_osk_shift, 0, &n0);
+    int x0 = (UI_W - (n0 * kw + (n0 - 1) * gap)) / 2;
+    int y0 = sy + 16;
+    for (int c = 0; c < n0; c++)
+        br_osk_draw_key(x0 + c * (kw + gap), y0, kw, kh, (g_osk_row == 0 && g_osk_col == c), r0[c], NULL, COL_TEXT);
+
+    int n1 = 0;
+    const char *const *r1 = y1_kbd_row_keys_lang(kcfg.layout, g_osk_lang, g_osk_page, g_osk_shift, 1, &n1);
+    int x1 = (UI_W - (n1 * kw + (n1 - 1) * gap)) / 2;
+    int y1 = y0 + kh + 10;
+    for (int c = 0; c < n1; c++)
+        br_osk_draw_key(x1 + c * (kw + gap), y1, kw, kh, (g_osk_row == 1 && g_osk_col == c), r1[c], NULL, COL_TEXT);
+
+    int n2 = 0;
+    const char *const *r2 = y1_kbd_row_keys_lang(kcfg.layout, g_osk_lang, g_osk_page, g_osk_shift, 2, &n2);
+    int x2 = x0;
+    int y2 = y1 + kh + 10;
+    /* Shift key ALWAYS keeps the Shift icon */
+    {
+        bool sh_sel = (g_osk_row == 2 && g_osk_col == 0);
+        uint32_t sh_bg = sh_sel ? COL_SEL_BG : (g_osk_shift > 0 ? COL_ACCENT : COL_KEY_BG);
+        gfx_fill_round_rect(x2, y2, 50, kh, 10, sh_bg);
+        if (sh_sel) gfx_stroke_round_rect(x2, y2, 50, kh, 10, 3, COL_BORDER_HI);
+        uint32_t sh_fg = sh_sel ? COL_SEL_TEXT : (g_osk_shift > 0 ? COL_ACCENT_TEXT : COL_TEXT);
+        bool locked = (g_osk_page == 0 && g_osk_shift == 2);
+        gfx_draw_icon("arrow-big-up", x2 + (50 - 20) / 2, y2 + (locked ? 7 : 11), 20, sh_fg);
+        if (locked)
+            gfx_fill_rect(x2 + 17, y2 + 31, 16, 2, sh_fg);
+    }
+    int r2_mid_w = n2 * kw + (n2 - 1) * gap;
+    int cx = (UI_W - r2_mid_w) / 2;
+    for (int c = 0; c < n2; c++) {
+        br_osk_draw_key(cx, y2, kw, kh, (g_osk_row == 2 && g_osk_col == c + 1), r2[c], NULL, COL_TEXT);
+        cx += kw + gap;
+    }
+    br_osk_draw_key(x0 + (n0 * kw + (n0 - 1) * gap) - 50, y2, 50, kh, (g_osk_row == 2 && g_osk_col == n2 + 1), NULL, "delete", COL_TEXT);
+
+    int y3 = y2 + kh + 10;
+    int x3 = 20;
+    const char *mode_lbl = (g_osk_page == 1) ? y1_kbd_lang_short(g_osk_lang) : "123";
+    if (has_globe) {
+        int r3_w[6]          = { 42, 50, 30, 30, 177, 81 };
+        const char *r3_ic[6] = { "globe", NULL, "chevron-left", "chevron-right", NULL, "corner-down-left" };
+        const char *r3_lb[6] = { NULL, mode_lbl, NULL, NULL, " ", NULL };
+        for (int c = 0; c < 6; c++) {
+            br_osk_draw_key(x3, y3, r3_w[c], kh, (g_osk_row == 3 && g_osk_col == c), r3_lb[c], r3_ic[c], COL_TEXT);
+            x3 += r3_w[c] + gap;
+        }
+    } else {
+        int r3_w[5]          = { 50, 30, 30, 225, 81 };
+        const char *r3_ic[5] = { NULL, "chevron-left", "chevron-right", NULL, "corner-down-left" };
+        const char *r3_lb[5] = { mode_lbl, NULL, NULL, " ", NULL };
+        for (int c = 0; c < 5; c++) {
+            br_osk_draw_key(x3, y3, r3_w[c], kh, (g_osk_row == 3 && g_osk_col == c), r3_lb[c], r3_ic[c], COL_TEXT);
+            x3 += r3_w[c] + gap;
         }
     }
 }
@@ -1205,34 +1313,22 @@ static void render_meui_slider_modal(const char *label, int val, int min_v, int 
 {
     gfx_dim_screen(100);
     gfx_set_text_shadow(false);
-    int mw = 420, mh = 160;
+    int mw = 420, mh = 156;
     int mx = (UI_W - mw) / 2;
     int my = (UI_H - mh) / 2;
 
     gfx_fill_round_rect(mx, my, mw, mh, 36, COL_MODAL_BG);
-    gfx_stroke_round_rect(mx, my, mw, mh, 36, 2, COL_BORDER_HI);
 
-    gfx_draw_text(mx + 24, my + 20, label, 24.0f, UI_FONT_SEMIBOLD, COL_TEXT);
+    gfx_draw_text(mx + 24, my + 22, label, 24.0f, UI_FONT_SEMIBOLD, COL_TEXT);
 
     char vbuf[32];
     snprintf(vbuf, sizeof(vbuf), "%d%s", val, unit ? unit : "");
     int vw = gfx_text_width(vbuf, 24.0f, UI_FONT_SEMIBOLD);
-    gfx_draw_text(mx + mw - 24 - vw, my + 20, vbuf, 24.0f, UI_FONT_SEMIBOLD, COL_TEXT);
+    gfx_draw_text(mx + mw - 24 - vw, my + 22, vbuf, 24.0f, UI_FONT_SEMIBOLD, COL_TEXT);
 
-    int tx = mx + 24, ty = my + 90, tw = mw - 48, th = 14;
-    gfx_fill_round_rect(tx, ty, tw, th, 7, COL_SURFACE_HI);
     int range = max_v - min_v;
-    int fill_w = (range > 0) ? ((val - min_v) * tw) / range : 0;
-    if (fill_w < 10 && val > min_v) fill_w = 10;
-    if (fill_w > tw) fill_w = tw;
-    if (fill_w > 0)
-        gfx_fill_round_rect(tx, ty, fill_w, th, 7, COL_ACCENT);
-
-    int kx = tx + fill_w - 12;
-    if (kx < tx) kx = tx;
-    if (kx > tx + tw - 24) kx = tx + tw - 24;
-    gfx_fill_round_rect(kx, ty - 5, 24, 24, 12, COL_SURFACE);
-    gfx_stroke_round_rect(kx, ty - 5, 24, 24, 12, 2, COL_BORDER_HI);
+    float ratio = (range > 0) ? (float)(val - min_v) / (float)range : 0.0f;
+    gfx_draw_figma_slider(mx + 24, my + 74, mw - 48, 60, ratio, (min_v < 0), false);
 }
 
 static void render_meui_choice_modal(const char *label, int cur_idx, int n,
@@ -1248,7 +1344,6 @@ static void render_meui_choice_modal(const char *label, int cur_idx, int n,
     int my = (UI_H - mh) / 2;
 
     gfx_fill_round_rect(mx, my, mw, mh, 30, COL_MODAL_BG);
-    gfx_stroke_round_rect(mx, my, mw, mh, 30, 2, COL_BORDER_HI);
     gfx_draw_text_ellipsize(mx + 22, my + 18, mw - 44, label, 23.0f, UI_FONT_SEMIBOLD, COL_TEXT);
 
     int scroll = 0;
@@ -1279,7 +1374,6 @@ static void render_meui_confirm_modal(const char *title, const char *body)
     int my = (UI_H - mh) / 2;
 
     gfx_fill_round_rect(mx, my, mw, mh, 30, COL_MODAL_BG);
-    gfx_stroke_round_rect(mx, my, mw, mh, 30, 2, COL_BORDER_HI);
     gfx_draw_text_ellipsize(mx + 24, my + 22, mw - 48, title, 24.0f, UI_FONT_SEMIBOLD, COL_TEXT);
     gfx_draw_text_ellipsize(mx + 24, my + 66, mw - 48, body, 20.0f, UI_FONT_REGULAR, COL_TEXT_DIM);
 
@@ -1313,7 +1407,6 @@ static void draw_meui_toast_overlay(void)
     int px = (UI_W - pw) / 2;
     int py = UI_H - 58;
     gfx_fill_round_rect(px, py, pw, 44, 22, COL_MODAL_BG);
-    gfx_stroke_round_rect(px, py, pw, 44, 22, 2, COL_MODAL_BORDER);
     gfx_draw_text_ellipsize(px + 20, py + 11, pw - 40, g_toast_msg,
                             19.5f, UI_FONT_SEMIBOLD, COL_TEXT);
 }
@@ -2015,6 +2108,9 @@ static void render_meui_a11y_page(void)
 
 static void render_browser_screen(void)
 {
+    gfx_refresh_a11y_palette();
+    gfx_marquee_begin_frame();
+    gfx_set_marquee_active(true);
     const struct y1_browser_state *st = y1_wpe_host_get_state();
 
     if (g_mode == MODE_HISTORY) render_meui_history_page();
@@ -2150,11 +2246,45 @@ static void handle_select_long_press(void)
     }
 }
 
+static void br_osk_insert_text(const char *s)
+{
+    if (!s || !s[0]) return;
+    if (g_osk_cursor == g_osk_len) {
+        hime_input_key(&g_osk_ime, s, g_osk_buf, sizeof(g_osk_buf));
+        g_osk_len = (int)strlen(g_osk_buf);
+        g_osk_cursor = g_osk_len;
+    } else {
+        hime_commit(&g_osk_ime, g_osk_buf);
+        g_osk_len = (int)strlen(g_osk_buf);
+        int sl = (int)strlen(s);
+        if (g_osk_len + sl < (int)sizeof(g_osk_buf)) {
+            memmove(g_osk_buf + g_osk_cursor + sl, g_osk_buf + g_osk_cursor, (size_t)(g_osk_len - g_osk_cursor + 1));
+            memcpy(g_osk_buf + g_osk_cursor, s, (size_t)sl);
+            g_osk_cursor += sl;
+            g_osk_len += sl;
+        }
+    }
+}
+
+static void br_osk_backspace_at_cursor(void)
+{
+    if (g_osk_cursor == g_osk_len) {
+        hime_backspace(&g_osk_ime, g_osk_buf);
+        g_osk_len = (int)strlen(g_osk_buf);
+        g_osk_cursor = g_osk_len;
+    } else if (g_osk_cursor > 0) {
+        hime_commit(&g_osk_ime, g_osk_buf);
+        g_osk_len = (int)strlen(g_osk_buf);
+        int prev = g_osk_cursor - 1;
+        while (prev > 0 && ((unsigned char)g_osk_buf[prev] & 0xC0) == 0x80) prev--;
+        memmove(g_osk_buf + prev, g_osk_buf + g_osk_cursor, (size_t)(g_osk_len - g_osk_cursor + 1));
+        g_osk_len -= (g_osk_cursor - prev);
+        g_osk_cursor = prev;
+    }
+}
+
 static void handle_osk_button(uint32_t btn)
 {
-    int row = g_osk_sel / 10;
-    int col = g_osk_sel % 10;
-
     if (btn == Y1_BTN_MENU) {
         g_mode = (g_osk_purpose == OSK_WIFI_PSK) ? MODE_WIFI
                : (g_osk_purpose == OSK_HOMEPAGE) ? MODE_SETTINGS
@@ -2167,41 +2297,84 @@ static void handle_osk_button(uint32_t btn)
                : (g_osk_purpose == OSK_HOMEPAGE) ? MODE_SETTINGS : MODE_PAGE;
         return;
     }
+    int rlen = br_osk_row_len(g_osk_row);
     if (btn == Y1_BTN_SCROLL_FWD) {
-        row = (row + 1) % 4;
-        g_osk_sel = row * 10 + col;
+        g_osk_row = (g_osk_row + 1) % 4;
+        int nl = br_osk_row_len(g_osk_row);
+        if (g_osk_col >= nl) g_osk_col = nl - 1;
     } else if (btn == Y1_BTN_SCROLL_BACK) {
-        row = (row + 3) % 4;
-        g_osk_sel = row * 10 + col;
+        g_osk_row = (g_osk_row + 3) % 4;
+        int nl = br_osk_row_len(g_osk_row);
+        if (g_osk_col >= nl) g_osk_col = nl - 1;
     } else if (btn == Y1_BTN_RIGHT) {
-        col = (col + 1) % 10;
-        g_osk_sel = row * 10 + col;
+        g_osk_col = (g_osk_col + 1) % rlen;
     } else if (btn == Y1_BTN_LEFT) {
-        col = (col + 9) % 10;
-        g_osk_sel = row * 10 + col;
+        g_osk_col = (g_osk_col + rlen - 1) % rlen;
     } else if (btn == Y1_BTN_SELECT) {
-        const char *lbl = osk_keys[g_osk_mode][g_osk_sel];
-        if (strcmp(lbl, "ABC") == 0 || strcmp(lbl, "SYM") == 0 || strcmp(lbl, "abc") == 0 ||
-            strcmp(lbl, "한글") == 0 || strcmp(lbl, "쌍자") == 0) {
-            hime_commit(&g_osk_ime, g_osk_buf);
-            g_osk_mode = (g_osk_mode + 1) % 5;
-        } else if (strcmp(lbl, "DEL") == 0) {
-            hime_backspace(&g_osk_ime, g_osk_buf);
-            g_osk_len = (int)strlen(g_osk_buf);
-        } else if (strcmp(lbl, "SPC") == 0) {
-            hime_commit(&g_osk_ime, g_osk_buf);
-            if (g_osk_len < (int)sizeof(g_osk_buf) - 1) {
-                g_osk_buf[g_osk_len++] = ' ';
-                g_osk_buf[g_osk_len] = '\0';
-                hime_commit(&g_osk_ime, g_osk_buf);
+        struct y1_kbd_config kcfg;
+        y1_kbd_get(&kcfg);
+        bool has_globe = (y1_kbd_enabled_count(kcfg.enabled_langs_mask) > 1);
+        if (g_osk_row == 0 || g_osk_row == 1) {
+            int n = 0;
+            const char *const *rk = y1_kbd_row_keys_lang(kcfg.layout, g_osk_lang, g_osk_page, g_osk_shift, g_osk_row, &n);
+            if (g_osk_col >= 0 && g_osk_col < n) {
+                br_osk_insert_text(rk[g_osk_col]);
+                if (g_osk_page == 0 && g_osk_shift == 1) g_osk_shift = 0;
             }
-        } else if (strcmp(lbl, "OK") == 0) {
-            submit_osk();
-            g_mode = (g_osk_purpose == OSK_WIFI_PSK) ? MODE_WIFI
-                   : (g_osk_purpose == OSK_HOMEPAGE) ? MODE_SETTINGS : MODE_PAGE;
-        } else {
-            hime_input_key(&g_osk_ime, lbl, g_osk_buf, sizeof(g_osk_buf));
-            g_osk_len = (int)strlen(g_osk_buf);
+        } else if (g_osk_row == 2) {
+            int n = 0;
+            const char *const *rk = y1_kbd_row_keys_lang(kcfg.layout, g_osk_lang, g_osk_page, g_osk_shift, 2, &n);
+            if (g_osk_col == 0) {
+                hime_commit(&g_osk_ime, g_osk_buf);
+                g_osk_len = (int)strlen(g_osk_buf);
+                if (g_osk_cursor > g_osk_len) g_osk_cursor = g_osk_len;
+                if (g_osk_page == 1)
+                    g_osk_shift = g_osk_shift ? 0 : 1;
+                else
+                    g_osk_shift = (g_osk_shift + 1) % 3;
+            } else if (g_osk_col == n + 1) {
+                br_osk_backspace_at_cursor();
+            } else if (g_osk_col >= 1 && g_osk_col <= n) {
+                br_osk_insert_text(rk[g_osk_col - 1]);
+                if (g_osk_page == 0 && g_osk_shift == 1) g_osk_shift = 0;
+            }
+        } else if (g_osk_row == 3) {
+            int adj_col = has_globe ? g_osk_col : (g_osk_col + 1);
+            if (adj_col == 0) {
+                hime_commit(&g_osk_ime, g_osk_buf);
+                g_osk_len = (int)strlen(g_osk_buf);
+                g_osk_cursor = g_osk_len;
+                g_osk_lang = y1_kbd_next_enabled_lang(kcfg.enabled_langs_mask, g_osk_lang);
+                g_osk_page = 0;
+                g_osk_shift = 0;
+            } else if (adj_col == 1) {
+                hime_commit(&g_osk_ime, g_osk_buf);
+                g_osk_len = (int)strlen(g_osk_buf);
+                g_osk_page = g_osk_page ? 0 : 1;
+                g_osk_shift = 0;
+            } else if (adj_col == 2) {
+                hime_commit(&g_osk_ime, g_osk_buf);
+                g_osk_len = (int)strlen(g_osk_buf);
+                if (g_osk_cursor > 0) {
+                    g_osk_cursor--;
+                    while (g_osk_cursor > 0 && ((unsigned char)g_osk_buf[g_osk_cursor] & 0xC0) == 0x80)
+                        g_osk_cursor--;
+                }
+            } else if (adj_col == 3) {
+                hime_commit(&g_osk_ime, g_osk_buf);
+                g_osk_len = (int)strlen(g_osk_buf);
+                if (g_osk_cursor < g_osk_len) {
+                    g_osk_cursor++;
+                    while (g_osk_cursor < g_osk_len && ((unsigned char)g_osk_buf[g_osk_cursor] & 0xC0) == 0x80)
+                        g_osk_cursor++;
+                }
+            } else if (adj_col == 4) {
+                br_osk_insert_text(" ");
+            } else if (adj_col == 5) {
+                submit_osk();
+                g_mode = (g_osk_purpose == OSK_WIFI_PSK) ? MODE_WIFI
+                       : (g_osk_purpose == OSK_HOMEPAGE) ? MODE_SETTINGS : MODE_PAGE;
+            }
         }
     }
 }
@@ -2268,6 +2441,7 @@ static void handle_modal_button(uint32_t btn)
 
 static void handle_button_press(uint32_t btn)
 {
+    gfx_marquee_reset();
     if (g_modal != MODAL_NONE) {
         handle_modal_button(btn);
         return;
@@ -2635,6 +2809,8 @@ int main(int argc, char **argv)
 
     y1_wifi_init();
     y1_bt_init();
+    y1_mod_ensure_daemon();
+    y1_mod_init("browser");
     y1_bt_set_ble_notify_callback(on_ble_hid_notify);
     if (y1_audio_open(44100) == 0)
         apply_audio_volume(g_audio_vol);
@@ -2666,6 +2842,15 @@ int main(int argc, char **argv)
     uint64_t last_refresh_ms = now_ms();
 
     while (g_running) {
+        if (y1_mod_is_screen_taken()) {
+            y1_mod_ack_takeover();
+            while (y1_mod_is_screen_taken() && g_running)
+                usleep(40000);
+            struct y1_input_event fl;
+            while (y1_input_poll(&fl, 0) > 0) {}
+            render_browser_screen();
+            continue;
+        }
         if (g_sleeping) {
             struct y1_input_event sev;
             if (y1_input_poll(&sev, 250) > 0 && sev.button == Y1_BTN_SELECT) {
@@ -2684,11 +2869,11 @@ int main(int argc, char **argv)
         bool hid_active = process_ble_hid_events();
         bool frame_dirty = false;
         (void)y1_wpe_backend_get_frame(&frame_dirty);
-        bool anim_active = step_animations();
-        bool need_redraw = frame_dirty || anim_active || hid_active;
+        bool anim_active = y1_a11y_reduce_motion() ? false : step_animations();
+        bool need_redraw = frame_dirty || anim_active || hid_active || gfx_marquee_needs_redraw();
 
         uint64_t t = now_ms();
-        uint64_t hold_thresh = (g_mode == MODE_PAGE) ? 1000ULL : 650ULL;
+        uint64_t hold_thresh = (g_mode == MODE_PAGE) ? 1000ULL : (uint64_t)y1_a11y_long_press_ms();
         if (g_select_held && !g_select_long_fired && (t - g_select_down_ms) >= hold_thresh) {
             g_select_long_fired = true;
             handle_select_long_press();
@@ -2703,6 +2888,56 @@ int main(int argc, char **argv)
         }
 
         const struct y1_browser_state *st = y1_wpe_host_get_state();
+        {
+            static char s_mod_last_url[256] = "";
+            if (st->url[0] && strcmp(st->url, s_mod_last_url) != 0) {
+                snprintf(s_mod_last_url, sizeof(s_mod_last_url), "%s", st->url);
+                y1_mod_publish_kv("page.load", "url", s_mod_last_url);
+            }
+            struct y1_mod_cmd mcmd;
+            while (y1_mod_poll_cmd(&mcmd)) {
+                if (strcmp(mcmd.cmd, "open_url") == 0 && mcmd.arg[0]) {
+                    y1_wpe_host_load_url(mcmd.arg);
+                    need_redraw = true;
+                } else if (strcmp(mcmd.cmd, "set_theme") == 0) {
+                    bool dark = (strcasecmp(mcmd.arg, "dark") == 0 ||
+                                 strcasecmp(mcmd.arg, "night") == 0 ||
+                                 strcmp(mcmd.arg, "1") == 0 || mcmd.ival != 0);
+                    apply_theme(dark);
+                    browser_conf_save();
+                    y1_mod_publish_kv("theme.change", "theme", dark ? "dark" : "light");
+                    need_redraw = true;
+                } else if (strcmp(mcmd.cmd, "set_zoom") == 0 && mcmd.ival >= 50 && mcmd.ival <= 200) {
+                    g_saved_zoom_pct = mcmd.ival;
+                    y1_wpe_host_set_zoom((float)mcmd.ival / 100.0f);
+                    need_redraw = true;
+                } else if (strcmp(mcmd.cmd, "set_brightness") == 0) {
+                    apply_brightness(mcmd.ival);
+                    need_redraw = true;
+                } else if (strcmp(mcmd.cmd, "volume") == 0) {
+                    apply_audio_volume(mcmd.ival);
+                    need_redraw = true;
+                } else if (strcmp(mcmd.cmd, "reload") == 0) {
+                    y1_wpe_host_reload();
+                    need_redraw = true;
+                } else if (strcmp(mcmd.cmd, "back") == 0) {
+                    y1_wpe_host_go_back();
+                    need_redraw = true;
+                } else if (strcmp(mcmd.cmd, "forward") == 0) {
+                    y1_wpe_host_go_forward();
+                    need_redraw = true;
+                } else if (strcmp(mcmd.cmd, "home") == 0) {
+                    y1_wpe_host_load_url(g_home_url);
+                    need_redraw = true;
+                } else if (strcmp(mcmd.cmd, "clear_cache") == 0) {
+                    y1_wpe_host_clear_cache();
+                    need_redraw = true;
+                } else if (strcmp(mcmd.cmd, "toast") == 0 && mcmd.arg[0]) {
+                    show_toast(mcmd.arg, 1800);
+                    need_redraw = true;
+                }
+            }
+        }
         bool busy = frame_dirty || anim_active || st->is_loading;
         bool had_input = false;
 
@@ -2743,6 +2978,7 @@ int main(int argc, char **argv)
     }
 
     browser_conf_save();
+    y1_mod_shutdown();
     y1_wpe_host_shutdown();
     gfx_shutdown();
     y1_shutdown();

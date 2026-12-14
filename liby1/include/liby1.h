@@ -631,6 +631,127 @@ int  y1_wifi_connect(const char *ssid, const char *psk);
 void y1_wifi_disconnect(void);
 void y1_wifi_forget(const char *ssid);
 
+/* =========================================================================
+ * 11. Nugget Modules IPC Bus (Software <-> Background Lua Modules Daemon)
+ * ========================================================================= */
+
+#define Y1_MOD_EVENT_SOCK_NAME "nugget_mod.sock"
+
+struct y1_mod_track {
+    char     title[160];
+    char     artist[128];
+    char     album[128];
+    char     album_artist[128];
+    char     path[256];      /* File path or video_id / URI */
+    uint32_t duration_ms;
+    uint32_t position_ms;
+    uint32_t track_num;
+    bool     playing;
+    bool     explicit_flag;
+};
+
+struct y1_mod_cmd {
+    char cmd[32];    /* "play","pause","toggle","next","prev","seek","volume","toast","open_url","custom" */
+    char arg[256];   /* String argument (toast text, URL, custom payload) */
+    int  ival;       /* Integer argument (seek_ms, volume_pct, etc.) */
+    char from[48];   /* Source module id */
+};
+
+/* Initialize module bus for a Software app (e.g. "meui", "rockbox", "ytm", "browser") */
+void y1_mod_init(const char *app_id);
+void y1_mod_shutdown(void);
+
+/* Ensure nugget-modd background daemon is running (safe to call from init/ConfigApp/apps) */
+void y1_mod_ensure_daemon(void);
+
+/* Publish arbitrary JSON event to nugget-modd (non-blocking, fire-and-forget) */
+void y1_mod_publish_raw(const char *json_payload);
+
+/* Publish structured playback & lifecycle events */
+void y1_mod_publish_track(const char *event_name, const struct y1_mod_track *tr);
+void y1_mod_publish_kv(const char *event_name, const char *key, const char *val);
+void y1_mod_publish_int(const char *event_name, const char *key, int val);
+
+/* Control commands for ConfigApp -> nugget-modd */
+void y1_mod_send_control(const char *event_name, const char *module_id, const char *action_name);
+
+/* Poll incoming command sent by a Module to this Software app (non-blocking, returns true if cmd received) */
+bool y1_mod_poll_cmd(struct y1_mod_cmd *out_cmd);
+
+/* Clean Screen/Input/Audio Takeover handoff between Software and a Module */
+bool y1_mod_is_screen_taken(void);
+void y1_mod_ack_takeover(void);
+
+/* =========================================================================
+ * 12. System-Wide Accessibility Settings (shared across all software)
+ * ========================================================================= */
+enum y1_hc_mode {
+    Y1_HC_OFF   = 0,
+    Y1_HC_LIGHT = 1,
+    Y1_HC_DARK  = 2,
+    Y1_HC_AMBER = 3,
+    Y1_HC_MONO  = 4
+};
+
+struct y1_a11y_config {
+    int  high_contrast_mode; /* 0=Off, 1=Light HC, 2=Dark HC, 3=Amber HC, 4=Monochrome */
+    bool reduce_motion;      /* Replace sliding animations with subtle crossfades */
+    bool button_shapes;      /* Highlight/underline interactive buttons */
+    int  font_scale_pct;     /* 85..130% global font size scale (default 100) */
+    int  marquee_speed_px;   /* 45..180 px/s marquee scroll speed (default 90) */
+    int  audio_limit_pct;    /* 30..100% max audio output level (default 100) */
+    bool mono_audio;         /* Sum L+R channels to mono */
+    int  audio_balance;      /* -100 (Left) .. 0 (Center) .. +100 (Right) */
+    int  long_press_ms;      /* 300..2000 ms (default 600) */
+};
+
+void  y1_a11y_get(struct y1_a11y_config *out);
+void  y1_a11y_set(const struct y1_a11y_config *cfg);
+void  y1_a11y_reload(void);
+bool  y1_a11y_high_contrast(void);
+int   y1_a11y_high_contrast_mode(void);
+bool  y1_a11y_reduce_motion(void);
+bool  y1_a11y_button_shapes(void);
+int   y1_a11y_font_scale_pct(void);
+float y1_a11y_font_scale(void);
+int   y1_a11y_marquee_speed_px(void);
+int   y1_a11y_long_press_ms(void);
+bool  y1_a11y_audio_dsp_active(void);
+void  y1_a11y_process_pcm(int16_t *stereo_s16, size_t frames);
+
+/* =========================================================================
+ * 13. System-Wide Keyboard Configuration (shared across all software)
+ * ========================================================================= */
+enum y1_kbd_layout {
+    Y1_KBD_QWERTY = 0,
+    Y1_KBD_AZERTY = 1,
+    Y1_KBD_QWERTZ = 2,
+    Y1_KBD_DVORAK = 3
+};
+
+enum y1_kbd_lang_id {
+    Y1_KBD_LANG_ID_EN = 0,
+    Y1_KBD_LANG_ID_KO = 1,
+    Y1_KBD_LANG_ID_COUNT
+};
+
+struct y1_kbd_config {
+    int      layout;             /* enum y1_kbd_layout */
+    uint32_t enabled_langs_mask; /* Bitmask of (1u << enum y1_kbd_lang_id) */
+};
+
+void        y1_kbd_get(struct y1_kbd_config *out);
+void        y1_kbd_set(const struct y1_kbd_config *cfg);
+int         y1_kbd_lang_count(void);
+const char *y1_kbd_lang_name(int lang_id);
+const char *y1_kbd_lang_short(int lang_id);
+int         y1_kbd_enabled_count(uint32_t mask);
+int         y1_kbd_first_enabled_lang(uint32_t mask);
+int         y1_kbd_next_enabled_lang(uint32_t mask, int cur_lang);
+/* page: 0 = typing (letters), 1 = symbols/numbers. shift_state: 0 = normal, 1/2 = shifted */
+const char *const *y1_kbd_row_keys_lang(int layout, int lang_id, int page, int shift_state,
+                                        int row, int *out_count);
+
 #ifdef __cplusplus
 }
 #endif

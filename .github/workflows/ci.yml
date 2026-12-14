@@ -1,0 +1,30 @@
+name: Nugget CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  build-and-check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install ARM cross-toolchain & lint tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf \
+            make curl ca-certificates lua5.4 shellcheck
+
+      - name: Run repository & script checks
+        run: |
+          make check
+          shellcheck -S warning build.sh tools/qemu_emu/run_emu.sh || true
+
+      - name: Cross-compile liby1, ConfigApp, MeUI, Browser & Applets
+        run: |
+          make -j"$(nproc)" liby1 configapp meui browser applets

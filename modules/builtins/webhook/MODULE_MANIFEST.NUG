@@ -1,0 +1,17 @@
+name=Webhook Now Playing
+name_ko=웹훅 현재 재생 알림
+description=POST now playing to Discord or custom webhook
+description_ko=Discord 또는 사용자 웹훅으로 현재 곡 전송
+version=1.0.0
+author=Nugget
+entry=main.lua
+targets=rockbox,meui,ytm
+tick_sec=0
+enabled=0
+
+setting.url=text|Webhook URL|웹훅 URL||
+setting.format=select|Payload Format|전송 형식|discord|discord,generic
+setting.on_start=bool|Send on Track Start|곡 시작 시 전송|1|
+setting.on_complete=bool|Send on Track Complete|곡 완료 시 전송|0|
+
+action.test=Send Test Webhook|테스트 웹훅 전송

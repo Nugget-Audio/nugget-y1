@@ -20,6 +20,8 @@ BUILD_ROCKBOX=1
 BUILD_MEUI=1
 BUILD_CONFIGAPP=1
 BUILD_BROWSER=1
+BUILD_MODULES=1
+CLEAN_BUILD=0
 DEFAULT_PLAYER="${DEFAULT_PLAYER:-}"
 PACKAGE_SDCARD=1
 BUILD_DIST=0
@@ -95,6 +97,7 @@ Options:
   --only-meui                        Build only liby1 + MeUI standalone player
   --only-configapp                   Build only liby1 + ConfigApp
   --only-browser                     Build only liby1 + Y1 Web Browser
+  --only-modules                     Build only Nugget Modules daemon & built-ins
   --no-liby1                         Skip building liby1
   --no-rootfs                        Skip building initramfs rootfs
   --no-bootimg                       Skip packaging boot_nugget.img
@@ -103,6 +106,8 @@ Options:
   --no-meui                          Skip building/staging MeUI
   --no-configapp                     Skip building/staging ConfigApp
   --no-browser                       Skip building/staging Y1 Web Browser
+  --no-modules                       Skip building/staging Nugget Modules
+  --clean                            Force clean rebuild of C/C++ targets
   --no-sdcard                        Skip packaging SD card zip
   --no-sdk                           Exclude liby1-sdk.zip from dist/
   --no-logo                          Exclude logo.bin from dist/
@@ -244,7 +249,25 @@ while [[ $# -gt 0 ]]; do
             BUILD_MEUI=0
             BUILD_CONFIGAPP=0
             BUILD_BROWSER=1
+            BUILD_MODULES=0
             PACKAGE_SDCARD=0
+            shift
+            ;;
+        --only-modules)
+            BUILD_LIBY1=0
+            BUILD_ROOTFS=0
+            BUILD_BOOTIMG=0
+            BUILD_VIDEO_LIB=0
+            BUILD_ROCKBOX=0
+            BUILD_MEUI=0
+            BUILD_CONFIGAPP=0
+            BUILD_BROWSER=0
+            BUILD_MODULES=1
+            PACKAGE_SDCARD=0
+            shift
+            ;;
+        --clean)
+            CLEAN_BUILD=1
             shift
             ;;
         --no-liby1)
@@ -277,6 +300,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --no-browser)
             BUILD_BROWSER=0
+            shift
+            ;;
+        --no-modules)
+            BUILD_MODULES=0
             shift
             ;;
         --no-sdcard)
@@ -1179,15 +1206,26 @@ EOF_SD_VER
         fi
     fi
 
+    local _j="${JOBS:-0}"
+    if [[ "$_j" -le 0 ]] 2>/dev/null; then _j="$(nproc)"; fi
+    local _clean=""
+    if [[ "${CLEAN_BUILD:-0}" -eq 1 ]]; then _clean="clean"; fi
+
     # Build and stage standalone Pick 9 System Settings app into /.system/configapp/
     if [[ "$BUILD_CONFIGAPP" -eq 1 && -f "$SCRIPT_DIR/configapp/Makefile" ]]; then
-        make -C "$SCRIPT_DIR/configapp" CROSS_COMPILE="$CROSS_COMPILE" STAGE_DIR="$SD_STAGE" clean stage
+        make -C "$SCRIPT_DIR/configapp" -j"$_j" CROSS_COMPILE="$CROSS_COMPILE" STAGE_DIR="$SD_STAGE" $_clean stage
         chmod +x "$SD_STAGE/.system/configapp/configapp"
+    fi
+
+    # Build and stage Nugget Modules daemon (nugget-modd) and built-in Lua modules into /.modules/
+    if [[ "${BUILD_MODULES:-1}" -eq 1 && -f "$SCRIPT_DIR/modules/Makefile" ]]; then
+        make -C "$SCRIPT_DIR/modules" -j"$_j" STAGE_DIR="$SD_STAGE" $_clean stage
+        chmod +x "$SD_STAGE/.system/nugget-modd" 2>/dev/null || true
     fi
 
     # Build and stage standalone MeUI media player into /.meui/
     if [[ "$BUILD_MEUI" -eq 1 && -f "$SCRIPT_DIR/meui/Makefile" ]]; then
-        make -C "$SCRIPT_DIR/meui" CROSS_COMPILE="$CROSS_COMPILE" STAGE_DIR="$SD_STAGE" clean stage
+        make -C "$SCRIPT_DIR/meui" -j"$_j" CROSS_COMPILE="$CROSS_COMPILE" STAGE_DIR="$SD_STAGE" $_clean stage
         chmod +x "$SD_STAGE/.meui/meui"
     fi
 

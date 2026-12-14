@@ -1,0 +1,16 @@
+name=Listening Stats
+name_ko=재생 통계
+description=Log listening history & stats across all players
+description_ko=모든 플레이어의 재생 기록 및 통계 저장
+version=1.0.0
+author=Nugget
+entry=main.lua
+targets=*
+tick_sec=0
+enabled=1
+
+setting.log_csv=bool|Save history.csv|history.csv 저장|1|
+setting.toast_milestone=bool|Milestone Toasts|마일스톤 알림 표시|1|
+
+action.show_top=Show Top Artist|인기 아티스트 보기
+action.clear_history=Clear History & Stats|기록 및 통계 초기화

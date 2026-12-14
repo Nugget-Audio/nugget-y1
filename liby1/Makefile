@@ -19,6 +19,9 @@ SRCS      := src/y1_core.c \
              src/y1_ipod_sync.c \
              src/y1_bt.c \
              src/y1_wifi.c \
+             src/y1_modules.c \
+             src/y1_a11y.c \
+             src/y1_kbd.c \
              src/sbc/sbc.c \
              src/sbc/sbc_primitives.c \
              src/sbc/sbc_primitives_armv6.c

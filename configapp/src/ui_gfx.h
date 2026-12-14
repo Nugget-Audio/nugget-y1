@@ -79,9 +79,18 @@ bool gfx_has_custom_font(void);
 void gfx_present(void);
 void gfx_set_clip_y(int y0, int y1);
 void gfx_reset_clip(void);
+void gfx_marquee_begin_frame(void);
+void gfx_marquee_reset(void);
+void gfx_set_marquee_active(bool active);
+bool gfx_marquee_needs_redraw(void);
+void gfx_refresh_a11y_palette(void);
+void gfx_crossfade_start(void);
+bool gfx_crossfade_active(void);
 
 void gfx_fill_rect(int x, int y, int w, int h, uint32_t color);
 void gfx_fill_round_rect(int x, int y, int w, int h, int r, uint32_t color);
+void gfx_fill_round_rect_corners(int x, int y, int w, int h, int rtl, int rtr, int rbl, int rbr, uint32_t color);
+void gfx_draw_figma_slider(int x, int y, int w, int h, float ratio, bool neutral, bool slim);
 void gfx_stroke_round_rect(int x, int y, int w, int h, int r, int thickness, uint32_t color);
 void gfx_draw_battery_icon(int x, int y, int pct, bool charging, uint32_t color);
 void gfx_draw_scrollbar(int x, int y, int h, float scroll_pos, int visible_items, int total_items);

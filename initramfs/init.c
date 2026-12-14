@@ -5094,6 +5094,23 @@ int main(int argc, char *argv[])
             continue;
         }
 
+        /* Start Nugget Modules background daemon if present on MicroSD */
+        if (access("/mnt/sdcard/.system/nugget-modd", X_OK) == 0 &&
+            access("/tmp/nugget_modd.pid", F_OK) != 0) {
+            pid_t mpid = fork();
+            if (mpid == 0) {
+                setsid();
+                int dn = open("/dev/null", O_RDWR);
+                if (dn >= 0) {
+                    dup2(dn, 0); dup2(dn, 1); dup2(dn, 2);
+                    if (dn > 2) close(dn);
+                }
+                char *const m_argv[] = { "/mnt/sdcard/.system/nugget-modd", NULL };
+                execv("/mnt/sdcard/.system/nugget-modd", m_argv);
+                _exit(127);
+            }
+        }
+
         log_line("Launching application from the MicroSD card...\n");
 
         sigset_t chld_set, old_set;

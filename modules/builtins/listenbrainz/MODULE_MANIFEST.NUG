@@ -1,0 +1,19 @@
+name=ListenBrainz Scrobbler
+name_ko=ListenBrainz 스크로블러
+description=Auto-submit listens from Rockbox, MeUI & YTm
+description_ko=Rockbox, MeUI, YTm 재생 기록 자동 전송
+version=1.0.0
+author=Nugget
+entry=main.lua
+targets=rockbox,meui,ytm
+tick_sec=60
+enabled=0
+
+setting.user_token=password|User Token|사용자 토큰||
+setting.api_url=text|Server URL|서버 URL|https://api.listenbrainz.org|
+setting.playing_now=bool|Send Playing Now|현재 재생 중 전송|1|
+setting.auto_sync=bool|Auto-sync on Wi-Fi|Wi-Fi 연결 시 자동 동기화|1|
+
+action.validate_token=Validate User Token|사용자 토큰 확인
+action.sync_now=Sync Offline Queue Now|오프라인 대기열 지금 전송
+action.clear_queue=Clear Offline Queue|오프라인 대기열 비우기
