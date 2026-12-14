@@ -507,6 +507,7 @@ BUILD_ROCKBOX=$BUILD_ROCKBOX
 BUILD_MEUI=$BUILD_MEUI
 BUILD_CONFIGAPP=$BUILD_CONFIGAPP
 BUILD_BROWSER=$BUILD_BROWSER
+BUILD_MODULES=$BUILD_MODULES
 PACKAGE_SDCARD=$PACKAGE_SDCARD
 
 # --- 2. Distribution & Packaging Options ---
@@ -533,7 +534,7 @@ print_dist_summary() {
     echo "=========================================================="
     echo "  Build components:"
     echo "    liby1=$BUILD_LIBY1  rootfs=$BUILD_ROOTFS  bootimg=$BUILD_BOOTIMG  video=$BUILD_VIDEO_LIB"
-    echo "    rockbox=$BUILD_ROCKBOX  meui=$BUILD_MEUI  configapp=$BUILD_CONFIGAPP  browser=$BUILD_BROWSER  sdcard=$PACKAGE_SDCARD"
+    echo "    rockbox=$BUILD_ROCKBOX  meui=$BUILD_MEUI  configapp=$BUILD_CONFIGAPP  browser=$BUILD_BROWSER  modules=$BUILD_MODULES  sdcard=$PACKAGE_SDCARD"
     echo "  Other options:"
     echo "    version=${DIST_VERSION:-(prompt)}  iuce_rom_zip=$BUILD_DIST_IUCE  y1y2=$BUILD_Y1Y2"
     echo "    include_sdk=$DIST_INCLUDE_SDK  include_logo=$DIST_INCLUDE_LOGO  sha256=$DIST_SHA256"
@@ -568,6 +569,7 @@ configure_dist_interactive() {
     prompt_toggle "Build MeUI (.meui/)" BUILD_MEUI
     prompt_toggle "Build ConfigApp (.system/configapp/)" BUILD_CONFIGAPP
     prompt_toggle "Build Y1 Web Browser (WPE WebKit)" BUILD_BROWSER
+    prompt_toggle "Build Nugget Modules (nugget-modd & .modules/)" BUILD_MODULES
     prompt_toggle "Package SD card archive (.zip)" PACKAGE_SDCARD
 
     echo
@@ -630,7 +632,7 @@ if [[ "${BUILD_DIST:-0}" -eq 1 ]]; then
         fi
     fi
 fi
-export DIST_VERSION BUILD_DIST_IUCE DIST_INCLUDE_SDK DIST_INCLUDE_LOGO DIST_SHA256 BUILD_BOOTIMG PACKAGE_SDCARD
+export DIST_VERSION BUILD_DIST_IUCE DIST_INCLUDE_SDK DIST_INCLUDE_LOGO DIST_SHA256 BUILD_BOOTIMG BUILD_MODULES PACKAGE_SDCARD
 
 NUGGET_BUILD_DATE="${NUGGET_BUILD_DATE:-$(date -u '+%Y-%m-%d %H:%M:%S UTC')}"
 NUGGET_GIT_REV="$(git -C "$SCRIPT_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
@@ -1206,9 +1208,9 @@ EOF_SD_VER
         fi
     fi
 
-    local _j="${JOBS:-0}"
+    _j="${JOBS:-0}"
     if [[ "$_j" -le 0 ]] 2>/dev/null; then _j="$(nproc)"; fi
-    local _clean=""
+    _clean=""
     if [[ "${CLEAN_BUILD:-0}" -eq 1 ]]; then _clean="clean"; fi
 
     # Build and stage standalone Pick 9 System Settings app into /.system/configapp/
@@ -1313,6 +1315,7 @@ EOF_SYSINFO
         ZIP_EXTRAS=(.system Videos iPod_Control Playlists)
         [[ -d "$SD_STAGE/.meui" ]] && ZIP_EXTRAS+=(.meui)
         [[ -d "$SD_STAGE/.applet" ]] && ZIP_EXTRAS+=(.applet)
+        [[ -d "$SD_STAGE/.modules" ]] && ZIP_EXTRAS+=(.modules)
         zip -u -q -r "$SD_STAGE/rockbox_sdcard.zip" "${ZIP_EXTRAS[@]}"
         mv -f "$SD_STAGE/rockbox_sdcard.zip" "$SCRIPT_DIR/rockbox_sdcard.zip"
         cd "$SCRIPT_DIR"
@@ -1323,6 +1326,7 @@ EOF_SYSINFO
         ZIP_EXTRAS=(.system Videos iPod_Control Playlists)
         [[ -d "$SD_STAGE/.meui" ]] && ZIP_EXTRAS+=(.meui)
         [[ -d "$SD_STAGE/.applet" ]] && ZIP_EXTRAS+=(.applet)
+        [[ -d "$SD_STAGE/.modules" ]] && ZIP_EXTRAS+=(.modules)
         zip -q -r "$SD_STAGE/y1_sdcard.zip" "${ZIP_EXTRAS[@]}"
         mv -f "$SD_STAGE/y1_sdcard.zip" "$SCRIPT_DIR/y1_sdcard.zip"
         cd "$SCRIPT_DIR"
@@ -1334,6 +1338,9 @@ EOF_SYSINFO
     SD_STAGE=""
 else
     echo "[5/6] Skipping SD card packaging (PACKAGE_SDCARD=0)."
+    if [[ "${BUILD_MODULES:-1}" -eq 1 && -f "$SCRIPT_DIR/modules/Makefile" ]]; then
+        make -C "$SCRIPT_DIR/modules" -j"${JOBS:-$(nproc)}" stage
+    fi
     if [[ "$BUILD_BROWSER" -eq 1 && -f "$SCRIPT_DIR/browser/Makefile" ]]; then
         if [[ ! -f "$SCRIPT_DIR/browser/third_party/wpe_arm/lib/libWPEWebKit-2.0.so" ]]; then
             echo "[*] WPE WebKit sysroot not found; building via Buildroot..."

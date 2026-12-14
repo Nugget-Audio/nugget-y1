@@ -38,6 +38,24 @@ if [[ "${PACKAGE_SDCARD:-1}" -eq 1 ]]; then
     fi
 fi
 
+# 3b. Build Nugget Modules (nugget-modd + built-in Lua modules) and ensure they are in SD card zips
+if [[ "${BUILD_MODULES:-1}" -eq 1 && -f "$SCRIPT_DIR/modules/Makefile" ]]; then
+    echo "[*] Building Nugget Modules (nugget-modd & built-ins)..."
+    MOD_STAGE="$(mktemp -d "$DIST_DIR/.mod-stage.XXXXXX")"
+    make -C "$SCRIPT_DIR/modules" -j"${JOBS:-$(nproc)}" STAGE_DIR="$MOD_STAGE" stage
+    if [[ "${PACKAGE_SDCARD:-1}" -eq 1 ]]; then
+        for sd_zip in "$DIST_DIR/rockbox_sdcard.zip" "$DIST_DIR/y1_sdcard.zip"; do
+            if [[ -f "$sd_zip" ]]; then
+                (
+                    cd "$MOD_STAGE"
+                    zip -u -q -r "$sd_zip" .system/nugget-modd .modules
+                )
+            fi
+        done
+    fi
+    rm -rf "$MOD_STAGE"
+fi
+
 # 4. Package standalone liby1 SDK archive
 if [[ "${DIST_INCLUDE_SDK:-1}" -eq 1 ]]; then
     echo "[*] Assembling liby1-sdk.zip for developers..."
