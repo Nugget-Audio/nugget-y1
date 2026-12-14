@@ -1,3 +1,5 @@
+🌐 [한국어](kr/MODULES.md) | **English**
+
 # Nugget Modules Developer Guide
 
 **Modules** are self-contained, **no-compile** background plugins that live on the MicroSD card under `/mnt/sdcard/.modules/<module_id>/`. They run inside the lightweight background daemon `nugget-modd` (embedded **Lua 5.4** + static OpenSSL 3.2 HTTPS + JSON + crypto + IPC) and can observe and control **Rockbox**, **MeUI**, **YTm**, and **Browser** while you use your device.
@@ -29,8 +31,8 @@ No compiler, toolchain, or native binary is needed. Drop a folder into `/.module
 `MODULE_MANIFEST.NUG` uses simple `key=value` pairs:
 
 ```ini
-name=Last.fm Scrobbler
-name_ko=Last.fm 스크로블러
+name=ListenBrainz Scrobbler
+name_ko=ListenBrainz 스크로블러
 description=Auto-scrobble Rockbox, MeUI & YTm over Wi-Fi
 description_ko=Rockbox, MeUI, YTm 재생 기록 자동 전송
 version=1.0.0
@@ -43,13 +45,13 @@ enabled=0
 # Declarative Settings (auto-rendered by ConfigApp!)
 # Format: setting.<key>=<type>|<label>|<label_ko>|<default>|<extra>
 # Types:  bool, text, password, select (extra=opt1,opt2,...), int (extra=min|max|step)
-setting.api_key=text|API Key|API 키||
-setting.api_secret=password|API Secret|API 시크릿||
+setting.user_token=password|User Token|사용자 토큰||
+setting.api_url=text|Server URL|서버 URL|https://api.listenbrainz.org|
 setting.now_playing=bool|Send Now Playing|현재 재생 중 전송|1|
 
 # Declarative Actions (auto-rendered as buttons in ConfigApp!)
 # Format: action.<key>=<label>|<label_ko>
-action.auth_signin=Sign In|로그인
+action.verify_token=Verify Token|토큰 확인
 action.sync_now=Sync Now|지금 동기화
 ```
 

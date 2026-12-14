@@ -72,6 +72,16 @@ The Y1 bootloader features dynamic multi-experience auto-discovery directly from
    - `y1_bt_set_active_device_codec()` (`SBC`, `SBC XQ`, `AAC`), `y1_bt_set_receiver_mode()`
 10. **Wi-Fi (`y1_wifi.c`)**
    - `y1_wifi_init()`, `y1_wifi_set_enabled()`, `y1_wifi_start_scan()`, `y1_wifi_get_networks()`, `y1_wifi_connect()`, `y1_wifi_disconnect()`, `y1_wifi_forget()` (used by ConfigApp; loads `wlan_mt6582.ko` / `mtk_wmt_wifi.ko` and `WIFI_RAM_CODE_MT6582`)
+11. **Modules IPC Bus**
+   - `y1_mod_init()`, `y1_mod_shutdown()`, `y1_mod_ensure_daemon()`
+   - `y1_mod_publish_track()`, `y1_mod_publish_kv()`, `y1_mod_publish_int()`, `y1_mod_publish_raw()`
+   - `y1_mod_poll_cmd()`, `y1_mod_is_screen_taken()`, `y1_mod_ack_takeover()`
+12. **Accessibility**
+   - `y1_a11y_get()`, `y1_a11y_set()`, `y1_a11y_reload()`
+   - `y1_a11y_high_contrast_mode()`, `y1_a11y_reduce_motion()`, `y1_a11y_button_shapes()`, `y1_a11y_font_scale()`, `y1_a11y_marquee_speed_px()`, `y1_a11y_long_press_ms()`
+   - `y1_a11y_process_pcm()`
+13. **Keyboard**
+   - `y1_kbd_get()`, `y1_kbd_set()`, `y1_kbd_lang_count()`, `y1_kbd_next_enabled_lang()`, `y1_kbd_row_keys_lang()`
 
 ---
 
@@ -102,3 +112,9 @@ If your software deadlocks during development, hold **Play/Pause for 10 seconds*
 - [liby1 개발자 매뉴얼 및 포팅 가이드 (한국어)](../docs/kr/LIBY1_GUIDE.md)
 - [Modular Build System Guide (English)](../docs/BUILD_GUIDE.md)
 - [모듈식 빌드 시스템 가이드 (한국어)](../docs/kr/BUILD_GUIDE.md)
+- [Nugget Modules Developer Guide (English)](../docs/MODULES.md)
+- [Nugget 모듈 개발자 가이드 (한국어)](../docs/kr/MODULES.md)
+- [System-Wide Accessibility (English)](../docs/ACCESSIBILITY.md)
+- [시스템 전역 접근성 (한국어)](../docs/kr/ACCESSIBILITY.md)
+- [System-Wide On-Screen Keyboard (English)](../docs/KEYBOARD.md)
+- [시스템 전역 온스크린 키보드 (한국어)](../docs/kr/KEYBOARD.md)

@@ -101,6 +101,10 @@ Located at [`hosted_linux_port/build.conf`](../build.conf):
 | `BUILD_BOOTIMG` | `1` | Packages rootfs into `ramdisk_nugget.img` and MTK kernel boot image `boot_nugget.img`. |
 | `BUILD_VIDEO_LIB` | `1` | Builds hardware video helper `liby1video.so` (NEON H.264/AAC). |
 | `BUILD_ROCKBOX` | `1` | Compiles Rockbox application targeting the Innioasis Y1 (`build_y1/`). |
+| `BUILD_MEUI` | `1` | Builds MeUI (`/.meui/`). |
+| `BUILD_CONFIGAPP` | `1` | Builds ConfigApp (`/.system/configapp/`). |
+| `BUILD_BROWSER` | `1` | Builds Browser applet (`/.applet/browser/`). |
+| `BUILD_MODULES` | `1` | Builds `nugget-modd` and built-in Modules (`/.modules/`). |
 | `PACKAGE_SDCARD` | `1` | Generates the SD card deployment archive (`rockbox_sdcard.zip` or `y1_sdcard.zip`). |
 | `BUNDLE_BT_BLOBS` | `1` | Copies MediaTek MT6572/MT6627 Bluetooth `.ko` modules and firmware into `/.system/bt/`. |
 | `BUNDLE_ANDROID_RAMDISK` | `1` | Copies stock Android ramdisk to `/.system/ramdisk_android.cpio.gz` for Bootloader Menu dual-boot. |
@@ -124,19 +128,27 @@ Located at [`hosted_linux_port/build.conf`](../build.conf):
 ```
 
 ### GitHub Release Distribution Package (dist/)
-To build and package all ready-to-upload assets for a GitHub Release:
+Configured in [`dist.conf`](../dist.conf) or `./build.sh --dist-config`:
 ```bash
-# Run one-step distribution build:
 ./build.sh --dist
-# Or run the packaging tool directly:
+# Or:
 ./tools/make_dist.sh
 ```
-This automatically compiles all components, packages `liby1-sdk.zip`, computes `sha256sums.txt`, and generates `RELEASE_NOTES.md` inside `hosted_linux_port/dist/`:
-* `dist/boot_nugget.img` (Flashable MT6572 boot image)
-* `dist/rockbox_sdcard.zip` (Complete MicroSD package: `.rockbox/` + `.system/`)
-* `dist/liby1-sdk.zip` (C hardware layer headers, static/shared libs, and examples)
-* `dist/sha256sums.txt` (SHA-256 integrity checksums)
-* `dist/RELEASE_NOTES.md` (Release notes template)
+Output in `dist/`:
+* `boot_nugget.img` (Flashable boot image)
+* `rockbox_sdcard.zip` (`.rockbox/`, `.system/`, `.meui/`, `.applet/`, `.modules/`)
+* `liby1-sdk.zip` (Headers, libs, examples)
+* `rom.zip` (Innioasis Updater CE, when `BUILD_DIST_IUCE=1`)
+* `sha256sums.txt`
+
+### Top-Level `Makefile`
+```bash
+make all       # Build liby1, configapp, meui, browser, modules, applets
+make stage     # Stage into dist/rockbox_sdcard/
+make modules   # Build only nugget-modd
+make check     # Check scripts, Module manifests, Lua syntax
+make clean     # Clean build directories
+```
 
 ### Standalone SDK Build (No Rockbox)
 Builds `liby1`, the Linux rootfs, the boot image, and SD card `.system/` SDK package without touching Rockbox:
@@ -160,6 +172,9 @@ Builds `liby1`, the Linux rootfs, the boot image, and SD card `.system/` SDK pac
 
 # Build ONLY Rockbox (rockbox + rockbox.zip)
 ./build.sh --only-rockbox
+
+# Build ONLY Nugget Modules (nugget-modd + built-in Lua modules)
+./build.sh --only-modules
 ```
 
 ### Deploying a Custom C Binary

@@ -34,7 +34,11 @@ Nugget for Y1은 Innioasis Y1 디지털 오디오 플레이어를 위한 오픈 
 - [iPod 5.5G USB 모드 및 iTunes 연동](docs/kr/IPOD_SYNC.md): `ipod_vpd.ko` EVPD 스푸핑, `iTunesDB` TagCache 로드, `.ithmb` 앨범아트 디코딩, `Play Counts`/`OTGPlaylistInfo` 기록 및 USB 가젯 구성.
 - [기술 분석 결과](docs/kr/TECHNICAL_FINDINGS.md): 하드웨어 인터페이스, `/dev/eac` 오디오 드라이버, PMIC 레지스터, 전력 튜닝, 부팅 측정 결과 및 입력 이벤트 동작.
 - [시스템 아키텍처](docs/kr/ARCHITECTURE.md): 아키텍처 블록 다이어그램, 부팅 시퀀스, 스토리지 레이아웃 및 HAL 매핑.
+- [Nugget 모듈](docs/kr/MODULES.md): Lua 백그라운드 플러그인, Takeover API, 자동화, 내장 모듈.
+- [접근성](docs/kr/ACCESSIBILITY.md): 고대비, 동작 줄이기, 글꼴 크기, 오디오 옵션 등.
+- [온스크린 키보드](docs/kr/KEYBOARD.md): 배열, 언어, Shift 동작, 조작법.
 - [애플릿 및 SimpleApplet API](docs/kr/APPLETS.md): `APPLET_MANIFEST.NUG` / `APPLET_ICN.PNG` 사양, 인프로세스 `.so` SimpleApplet 플러그인 ABI 및 내장 애플릿(Browser, File Browser, Wi-Fi Transfer).
+- [빌드 가이드](docs/kr/BUILD_GUIDE.md): `build.sh`, `dist.conf`, `Makefile`, `make_dist.sh`.
 - [오디오 서브시스템](docs/kr/AUDIO_SUBSYSTEM.md): MediaTek EAC 드라이버, 팝 노이즈 완화, 클록 전환 및 게인 스테이징.
 - [전원 관리](docs/kr/POWER_MANAGEMENT.md): 절전/wakelock 처리, CPU 주파수 거버너, 코어 핫플러그 및 Always-On Display (AOD).
 
@@ -75,7 +79,10 @@ sudo apt install -y build-essential gcc-arm-linux-gnueabihf python3 python3-pip 
 
 ### 빌드 명령
 ```bash
+# 전체 펌웨어 + SD 카드 빌드 (유저스페이스 전용은 `make all` / `make stage` / `make check`):
 ./build.sh
+# 릴리즈 배포 빌드 (dist.conf 사용, dist/ 출력):
+./build.sh --dist
 ```
 
 빌드 스크립트 실행 동작:
@@ -98,8 +105,9 @@ sudo apt install -y build-essential gcc-arm-linux-gnueabihf python3 python3-pip 
   - 기존 Bootpick 메뉴를 대체하는 네이티브 C UI(`/.system/configapp/configapp`, 한국어/영어 전환, 12시간제 시계)입니다.
   - **메인 메뉴:**
     - **소프트웨어 (Software)** — `APP_MANIFEST.NUG` 매니페스트와 `APP_ICN.PNG`(`152×152`) 아이콘을 포함한 SD 카드의 소프트웨어 폴더(`.rockbox`, `.meui` 등)를 감지하며 순정 안드로이드 전환을 지원합니다.
-    - **애플릿 (Applets)** — `/mnt/sdcard/.applet/[name]/` 경로에서 `APPLET_MANIFEST.NUG` 매니페스트와 `APPLET_ICN.PNG`(`152×152`) 아이콘을 포함한 애플릿(예: `/mnt/sdcard/.applet/browser` WPE WebKit 브라우저)을 실행합니다. 애플릿은 ConfigApp을 백그라운드에 유지한 채 실행되므로, 기존 소프트웨어(MeUI / Rockbox)가 실행 중인 상태에서도 함께 사용할 수 있습니다.
-    - **설정 (Settings)** — 모든 시스템 및 하드웨어 설정을 목록 형태로 제공합니다: **시스템 상태**, **화면 및 진동**, **클릭휠**, **CPU 및 전력**, **날짜 및 시간**, **블루투스**, **Wi-Fi**, **USB 및 저장소**, **시리얼 터미널**, **디버그 정보**, **시스템 및 전원**.
+    - **애플릿 (Applets)** — `/mnt/sdcard/.applet/[name]/` 경로에서 `APPLET_MANIFEST.NUG` 매니페스트와 `APPLET_ICN.PNG`(`152×152`) 아이콘을 포함한 애플릿(WPE WebKit **Browser**, **File Browser**, **Wi-Fi Transfer** 등)을 실행합니다. 애플릿은 ConfigApp을 백그라운드에 유지한 채 실행되므로, 기존 소프트웨어(MeUI / Rockbox)가 실행 중인 상태에서도 함께 사용할 수 있습니다.
+    - **모듈 (Modules)** — `/mnt/sdcard/.modules/[name]/`의 Lua 백그라운드 플러그인(`MODULE_MANIFEST.NUG` + `main.lua`).
+    - **설정 (Settings)** — 모든 시스템 및 하드웨어 설정을 목록 형태로 제공합니다: **시스템 상태**, **화면 및 진동**, **클릭휠**, **CPU 및 전력**, **날짜 및 시간**, **블루투스**, **Wi-Fi**, **접근성**, **키보드**, **USB 및 저장소**, **시리얼 터미널**, **디버그 정보**, **시스템**.
     - **종료 / 전원 끄기** — 이전 앱 복귀, 실행 중인 앱 종료, 재부팅, 전원 끄기.
   - **SD 카드 미인식 폴백:** 부팅 시 MicroSD 카드가 없으면 PID 1 `/init`이 3가지 항목(**USB**, **Serial Console**, **Shut Down**)의 기본 텍스트 GUI를 표시합니다.
   - **하드웨어 강제 진입:** 부팅 중 **MENU** 버튼을 누르고 있으면 설정과 무관하게 ConfigApp(`--bootmenu`)이 표시됩니다.

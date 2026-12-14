@@ -34,7 +34,11 @@ Subsystem specifications, architecture notes, and reverse-engineering documentat
 - [iPod 5.5G USB Mode & iTunes Integration](docs/IPOD_SYNC.md): `ipod_vpd.ko` EVPD spoofing, `iTunesDB` TagCache loading, `.ithmb` artwork decoding, `Play Counts`/`OTGPlaylistInfo` writing, and USB gadget configuration.
 - [Technical Findings](docs/TECHNICAL_FINDINGS.md): Hardware interfaces, `/dev/eac` audio driver, PMIC registers, power tuning, boot measurements, and input event behavior.
 - [System Architecture](docs/ARCHITECTURE.md): Architecture block diagrams, boot sequence, storage layout, and HAL mapping.
+- [Nugget Modules](docs/MODULES.md): Lua background plugins, Takeover API, Automations, built-in Modules.
+- [Accessibility](docs/ACCESSIBILITY.md): High Contrast, Reduce Motion, Font Size, Audio options, etc.
+- [On-Screen Keyboard](docs/KEYBOARD.md): Layouts, languages, Shift behavior, controls.
 - [Applets & SimpleApplet API](docs/APPLETS.md): `APPLET_MANIFEST.NUG` / `APPLET_ICN.PNG` specification, in-process `.so` SimpleApplet plugin ABI, and built-in Applets (Browser, File Browser, Wi-Fi Transfer).
+- [Build Guide](docs/BUILD_GUIDE.md): `build.sh`, `dist.conf`, `Makefile`, `make_dist.sh`.
 - [Audio Subsystem](docs/AUDIO_SUBSYSTEM.md): MediaTek EAC driver, pop mitigation, clock switching, and gain staging.
 - [Power Management](docs/POWER_MANAGEMENT.md): Suspend/wakelock handling, CPU frequency governors, core hotplugging, and Always-On Display (AOD).
 
@@ -75,7 +79,10 @@ sudo apt install -y build-essential gcc-arm-linux-gnueabihf python3 python3-pip 
 
 ### Build Command
 ```bash
+# Full firmware + SD card build (or use `make all` / `make stage` / `make check` for userspace):
 ./build.sh
+# Release distribution build (uses dist.conf, outputs to dist/):
+./build.sh --dist
 ```
 
 The build script will:
@@ -98,8 +105,9 @@ Android partitions on the internal eMMC (`SYSTEM`, `DATA`, `CACHE`) are left unm
   - Replaces the legacy Bootpick menu with a touch/wheel-friendly C UI (`/.system/configapp/configapp`, English/Korean switcher, 12-hour clock).
   - **Main Menu:**
     - **Software** — Discovers installed Software folders on SD (e.g. `.rockbox`, `.meui`) that provide an `APP_MANIFEST.NUG` manifest and `APP_ICN.PNG` (`152×152`) icon, plus Stock Android handoff.
-    - **Applets** — Discovers Applets in `/mnt/sdcard/.applet/[name]/` that provide an `APPLET_MANIFEST.NUG` manifest and `APPLET_ICN.PNG` (`152×152`) icon (such as the WPE WebKit **Browser** at `/mnt/sdcard/.applet/browser`). Applets launch with ConfigApp kept alive in the background, allowing them to run while Software (MeUI / Rockbox) remains running in the background.
-    - **Settings** — Opens a scrollable list containing all system & hardware settings: **System Status**, **Display & Haptics**, **Clickwheel**, **CPU & Power**, **Date & Time**, **Bluetooth**, **Wi-Fi**, **USB & Storage**, **Serial Terminal**, **Debug Info**, and **System & Power**.
+    - **Applets** — Discovers Applets in `/mnt/sdcard/.applet/[name]/` that provide an `APPLET_MANIFEST.NUG` manifest and `APPLET_ICN.PNG` (`152×152`) icon (such as the WPE WebKit **Browser**, **File Browser**, and **Wi-Fi Transfer**). Applets launch with ConfigApp kept alive in the background, allowing them to run while Software (MeUI / Rockbox) remains running in the background.
+    - **Modules** — Lua background plugins in `/mnt/sdcard/.modules/[name]/` (`MODULE_MANIFEST.NUG` + `main.lua`).
+    - **Settings** — Opens a scrollable list containing all system & hardware settings: **System Status**, **Display & Haptics**, **Clickwheel**, **CPU & Power**, **Date & Time**, **Bluetooth**, **Wi-Fi**, **Accessibility**, **Keyboard**, **USB & Storage**, **Serial Terminal**, **Debug Info**, and **System**.
     - **Exit / Shut Down** — Return to caller, Quit Running App, Reboot, or Shut Down.
   - **Missing SD Card Fallback:** If no MicroSD card is present at boot, PID 1 `/init` displays a basic 3-option Text GUI (**USB**, **Serial Console**, **Shut Down**).
   - **Hardware Override:** Holding **MENU** during boot forces ConfigApp (`--bootmenu`) to appear regardless of settings.

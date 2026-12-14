@@ -101,6 +101,10 @@ python3 tools/build_tui.py build.conf
 | `BUILD_BOOTIMG` | `1` | 루트 파일시스템을 `ramdisk_nugget.img`로 묶고 MTK 커널 부트 이미지(`boot_nugget.img`)를 생성할지 여부. |
 | `BUILD_VIDEO_LIB` | `1` | 하드웨어 비디오 가속 라이브러리 `liby1video.so`(NEON H.264/AAC) 빌드 여부. |
 | `BUILD_ROCKBOX` | `1` | Innioasis Y1 대상 Rockbox 애플리케이션(`build_y1/`) 빌드 여부. |
+| `BUILD_MEUI` | `1` | MeUI(`/.meui/`) 빌드. |
+| `BUILD_CONFIGAPP` | `1` | ConfigApp(`/.system/configapp/`) 빌드. |
+| `BUILD_BROWSER` | `1` | 브라우저 애플릿(`/.applet/browser/`) 빌드. |
+| `BUILD_MODULES` | `1` | `nugget-modd` 및 내장 모듈(`/.modules/`) 빌드. |
 | `PACKAGE_SDCARD` | `1` | SD 카드 배포용 아카이브(`rockbox_sdcard.zip` 또는 `y1_sdcard.zip`) 패키징 여부. |
 | `BUNDLE_BT_BLOBS` | `1` | MediaTek MT6572/MT6627 블루투스 커널 모듈 및 펌웨어를 `/.system/bt/`에 번들링할지 여부. |
 | `BUNDLE_ANDROID_RAMDISK` | `1` | 순정 안드로이드 램디스크를 `/.system/ramdisk_android.cpio.gz`에 복사하여 부트로더 메뉴 듀얼 부팅 지원. |
@@ -121,19 +125,27 @@ python3 tools/build_tui.py build.conf
 ```
 
 ### GitHub 릴리즈 배포 패키지 빌드 (dist/)
-GitHub 릴리즈에 바로 업로드할 수 있는 모든 배포용 파일을 한 번에 빌드하고 패키징합니다:
+[`dist.conf`](../../dist.conf) 또는 `./build.sh --dist-config`로 설정합니다:
 ```bash
-# 원스텝 릴리즈 배포 빌드:
 ./build.sh --dist
-# 또는 패키징 스크립트 직접 실행:
+# 또는:
 ./tools/make_dist.sh
 ```
-이 명령은 모든 구성 요소를 컴파일하고, `liby1-sdk.zip`을 묶고, `sha256sums.txt` 무결성 검증값을 계산하여 `hosted_linux_port/dist/` 디렉터리에 다음 파일들을 생성합니다:
-* `dist/boot_nugget.img` (플래시용 MT6572 커널 부트 이미지)
-* `dist/rockbox_sdcard.zip` (전체 MicroSD 배포 압축 파일: `.rockbox/` + `.system/`)
-* `dist/liby1-sdk.zip` (C 하드웨어 계층 헤더, 정적/공유 라이브러리 및 예제)
-* `dist/sha256sums.txt` (SHA-256 암호화 체크섬)
-* `dist/RELEASE_NOTES.md` (릴리즈 노트 템플릿)
+`dist/` 출력:
+* `boot_nugget.img` (플래시용 부트 이미지)
+* `rockbox_sdcard.zip` (`.rockbox/`, `.system/`, `.meui/`, `.applet/`, `.modules/`)
+* `liby1-sdk.zip` (헤더, 라이브러리, 예제)
+* `rom.zip` (Innioasis Updater CE, `BUILD_DIST_IUCE=1`일 때)
+* `sha256sums.txt`
+
+### 최상위 `Makefile`
+```bash
+make all       # liby1, configapp, meui, browser, modules, applets 빌드
+make stage     # dist/rockbox_sdcard/에 스테이징
+make modules   # nugget-modd만 빌드
+make check     # 스크립트, 모듈 매니페스트, Lua 문법 검사
+make clean     # 빌드 디렉터리 정리
+```
 
 ### 독립형 Linux SDK 빌드 (Rockbox 제외)
 Rockbox를 컴파일하지 않고 `liby1`, 리눅스 rootfs, 부트 이미지, SD 카드 `.system/` SDK 패키지만 빠르게 빌드합니다:
@@ -154,6 +166,9 @@ Rockbox를 컴파일하지 않고 `liby1`, 리눅스 rootfs, 부트 이미지, S
 
 # 비디오 디코더 라이브러리만 빌드 (liby1video.so)
 ./build.sh --only-video
+
+# Nugget 모듈만 빌드 (nugget-modd + 내장 Lua 모듈)
+./build.sh --only-modules
 ```
 
 ### 커스텀 C 애플리케이션 배포
