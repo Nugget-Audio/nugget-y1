@@ -20,6 +20,8 @@ bool y1_wpe_backend_init(void);
 void y1_wpe_backend_shutdown(void);
 
 struct wpe_view_backend *y1_wpe_backend_get_view(void);
+void *y1_wpe_backend_get_exportable(void);
+void y1_wpe_backend_destroy_exportable(void *exp);
 
 /* Returns pointer to the latest 480x360 XRGB8888 webpage framebuffer. */
 const uint32_t *y1_wpe_backend_get_frame(bool *out_dirty);

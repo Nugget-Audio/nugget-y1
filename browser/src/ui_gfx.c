@@ -60,52 +60,139 @@ void gfx_dim_screen(uint8_t alpha)
     }
 }
 
+void gfx_frost_region(int y0, int y1, int radius, uint8_t white_alpha)
+{
+    if (y0 < 0) y0 = 0;
+    if (y1 > UI_H) y1 = UI_H;
+    if (y0 >= y1) return;
+    if (radius < 1) radius = 1;
+    if (radius > 16) radius = 16;
+
+    static uint32_t tmp[UI_W * UI_H];
+    int win = 2 * radius + 1;
+
+    /* Horizontal box blur pass */
+    for (int y = y0; y < y1; y++) {
+        uint32_t *row = &fb[y * UI_W];
+        uint32_t *dst = &tmp[y * UI_W];
+        int sr = 0, sg = 0, sb = 0;
+        for (int dx = -radius; dx <= radius; dx++) {
+            int sx = dx < 0 ? 0 : (dx >= UI_W ? UI_W - 1 : dx);
+            uint32_t p = row[sx];
+            sr += (int)((p >> 16) & 0xFFu);
+            sg += (int)((p >> 8)  & 0xFFu);
+            sb += (int)( p        & 0xFFu);
+        }
+        for (int x = 0; x < UI_W; x++) {
+            dst[x] = 0xFF000000u | ((uint32_t)(sr / win) << 16) |
+                     ((uint32_t)(sg / win) << 8) | (uint32_t)(sb / win);
+            int x_out = x - radius; if (x_out < 0) x_out = 0;
+            int x_in  = x + radius + 1; if (x_in >= UI_W) x_in = UI_W - 1;
+            uint32_t po = row[x_out], pi = row[x_in];
+            sr += (int)((pi >> 16) & 0xFFu) - (int)((po >> 16) & 0xFFu);
+            sg += (int)((pi >> 8)  & 0xFFu) - (int)((po >> 8)  & 0xFFu);
+            sb += (int)( pi        & 0xFFu) - (int)( po        & 0xFFu);
+        }
+    }
+
+    /* Vertical box blur pass + white frosted glass blend */
+    uint32_t wa = (uint32_t)white_alpha;
+    uint32_t inv = 255u - wa;
+    for (int x = 0; x < UI_W; x++) {
+        int sr = 0, sg = 0, sb = 0;
+        for (int dy = -radius; dy <= radius; dy++) {
+            int sy = y0 + dy;
+            if (sy < y0) sy = y0;
+            if (sy >= y1) sy = y1 - 1;
+            uint32_t p = tmp[sy * UI_W + x];
+            sr += (int)((p >> 16) & 0xFFu);
+            sg += (int)((p >> 8)  & 0xFFu);
+            sb += (int)( p        & 0xFFu);
+        }
+        for (int y = y0; y < y1; y++) {
+            uint32_t r = ((uint32_t)(sr / win) * inv + 255u * wa) >> 8;
+            uint32_t g = ((uint32_t)(sg / win) * inv + 255u * wa) >> 8;
+            uint32_t b = ((uint32_t)(sb / win) * inv + 255u * wa) >> 8;
+            fb[y * UI_W + x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+
+            int y_out = y - radius; if (y_out < y0) y_out = y0;
+            int y_in  = y + radius + 1; if (y_in >= y1) y_in = y1 - 1;
+            uint32_t po = tmp[y_out * UI_W + x], pi = tmp[y_in * UI_W + x];
+            sr += (int)((pi >> 16) & 0xFFu) - (int)((po >> 16) & 0xFFu);
+            sg += (int)((pi >> 8)  & 0xFFu) - (int)((po >> 8)  & 0xFFu);
+            sb += (int)( pi        & 0xFFu) - (int)( po        & 0xFFu);
+        }
+    }
+}
+
+static uint32_t g_frost_cache[UI_W * UI_H];
+static bool     g_frost_cache_valid = false;
+
+void gfx_frost_cache_capture(int y0, int y1, int radius, uint8_t white_alpha, uint8_t dim_alpha)
+{
+    gfx_frost_region(y0, y1, radius, white_alpha);
+    if (dim_alpha > 0)
+        gfx_dim_screen(dim_alpha);
+    memcpy(g_frost_cache, fb, sizeof(g_frost_cache));
+    g_frost_cache_valid = true;
+}
+
+void gfx_frost_cache_blit(int y0, int y1)
+{
+    if (!g_frost_cache_valid) return;
+    if (y0 < 0) y0 = 0;
+    if (y1 > UI_H) y1 = UI_H;
+    if (y0 >= y1) return;
+    memcpy(&fb[y0 * UI_W], &g_frost_cache[y0 * UI_W], (size_t)(y1 - y0) * UI_W * sizeof(uint32_t));
+}
+
+/* Colorless MeUI Light & Dark palettes for Y1 Browser */
 static const struct ui_palette k_pal_light = {
-    .bg           = 0xFFB6F1FAU,
-    .surface      = 0xFFEAFAFAU,
-    .surface_hi   = 0xFFCCEBEBU,
-    .border       = 0xFF89B6BCU,
-    .border_hi    = 0xFF303F42U,
-    .accent       = 0xFFE8B6FBU,
-    .accent_text  = 0xFF3E2F42U,
-    .accent_soft  = 0xFFCCEBEBU,
-    .sel_bg       = 0xFFCCEBEBU,
-    .sel_text     = 0xFF303F42U,
-    .modal_bg     = 0xFFEAFAFAU,
-    .modal_hi     = 0xFFCCEBEBU,
-    .modal_border = 0xFF89B6BCU,
-    .text         = 0xFF303F42U,
-    .text_dim     = 0xFF4B6166U,
-    .text_muted   = 0xFF5D767BU,
-    .success      = 0xFF69E484U,
-    .warn         = 0xFFF9D4B7U,
-    .danger       = 0xFFE11D48U,
-    .key_bg       = 0xFFFFFFFFU,
-    .switch_icon  = 0xFF303F42U,
+    .bg           = 0xFFECECECU,
+    .surface      = 0xFFFFFFFFU,
+    .surface_hi   = 0xFFE5E5E7U,
+    .border       = 0xFFD1D1D6U,
+    .border_hi    = 0xFF111111U,
+    .accent       = 0xFF18181BU,
+    .accent_text  = 0xFFFFFFFFU,
+    .accent_soft  = 0xFFE5E5E7U,
+    .sel_bg       = 0xFFE2E2E6U,
+    .sel_text     = 0xFF111111U,
+    .modal_bg     = 0xFFFFFFFFU,
+    .modal_hi     = 0xFFF2F2F5U,
+    .modal_border = 0xFFD1D1D6U,
+    .text         = 0xFF111111U,
+    .text_dim     = 0xFF3A3A3CU,
+    .text_muted   = 0xFF6E6E73U,
+    .success      = 0xFF222226U,
+    .warn         = 0xFFD4D4D8U,
+    .danger       = 0xFFDC2626U,
+    .key_bg       = 0xFFF5F5F7U,
+    .switch_icon  = 0xFFFFFFFFU,
 };
 
 static const struct ui_palette k_pal_dark = {
-    .bg           = 0xFF27484DU,
-    .surface      = 0xFF396565U,
-    .surface_hi   = 0xFF588181U,
-    .border       = 0xFF89B6BCU,
-    .border_hi    = 0xFFDFFAFFU,
-    .accent       = 0xFF9C7BA8U,
-    .accent_text  = 0xFFFADFFFU,
-    .accent_soft  = 0xFF588181U,
-    .sel_bg       = 0xFF588181U,
-    .sel_text     = 0xFFDFFAFFU,
-    .modal_bg     = 0xFF396565U,
-    .modal_hi     = 0xFF588181U,
-    .modal_border = 0xFF89B6BCU,
-    .text         = 0xFFDFFAFFU,
-    .text_dim     = 0xFFB6DEE4U,
-    .text_muted   = 0xFF89B6BCU,
-    .success      = 0xFF6BB37AU,
-    .warn         = 0xFFB3846BU,
+    .bg           = 0xFF0E0E10U,
+    .surface      = 0xFF1C1C1FU,
+    .surface_hi   = 0xFF2C2C30U,
+    .border       = 0xFF3A3A3EU,
+    .border_hi    = 0xFFF5F5F7U,
+    .accent       = 0xFFF4F4F5U,
+    .accent_text  = 0xFF111111U,
+    .accent_soft  = 0xFF2C2C30U,
+    .sel_bg       = 0xFF303036U,
+    .sel_text     = 0xFFF5F5F7U,
+    .modal_bg     = 0xFF1C1C1FU,
+    .modal_hi     = 0xFF2C2C30U,
+    .modal_border = 0xFF3A3A3EU,
+    .text         = 0xFFF5F5F7U,
+    .text_dim     = 0xFFD1D1D6U,
+    .text_muted   = 0xFF8E8E93U,
+    .success      = 0xFFF4F4F5U,
+    .warn         = 0xFF3A3A3EU,
     .danger       = 0xFFF43F5EU,
-    .key_bg       = 0xFF477474U,
-    .switch_icon  = 0xFFFFFFFFU,
+    .key_bg       = 0xFF26262AU,
+    .switch_icon  = 0xFF111111U,
 };
 
 static const struct ui_palette k_pal_glass_light = {
@@ -284,6 +371,8 @@ static void load_fallback_fonts(void)
     static const char * const roots[] = {
         "/mnt/sdcard/.system/configapp/fonts",
         "/.system/configapp/fonts",
+        "./fonts",
+        "/mnt/sdcard/.applet/browser/fonts",
         "/mnt/sdcard/.meui/fonts",
         "/.meui/fonts",
         NULL
@@ -335,6 +424,8 @@ static bool load_font_slot(enum ui_font_weight w, const char *filename)
     const char *roots[] = {
         "/mnt/sdcard/.system/configapp/fonts",
         "/.system/configapp/fonts",
+        "./fonts",
+        "/mnt/sdcard/.applet/browser/fonts",
         "/mnt/sdcard/.meui/fonts",
         "/.meui/fonts",
         NULL
@@ -1002,6 +1093,29 @@ void gfx_stroke_round_rect(int x, int y, int w, int h, int r, int thickness, uin
     }
 }
 
+void gfx_draw_battery_icon_compact(int x, int y, int pct, bool charging)
+{
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+
+    /* Compact MeUI battery component (scaled to 22x14 + 1px gap + 8px battery-nub SVG) */
+    const int bw = 22, bh = 14, r = 7;
+    uint32_t bg = charging ? 0xFF69E484U
+                : (pct <= 20 ? 0xFFE46969U
+                             : (g_dark_enabled ? 0xFFFFFFFFU : 0xFF000000U));
+    uint32_t fg = (charging || pct <= 20) ? 0xFFFFFFFFU
+                                          : (g_dark_enabled ? 0xFF000000U : 0xFFFFFFFFU);
+
+    gfx_fill_round_rect(x, y, bw, bh, r, bg);
+    gfx_draw_icon("battery-nub", x + bw + 1, y + (bh - 8) / 2, 8, bg);
+
+    char num[8];
+    snprintf(num, sizeof(num), "%d", pct);
+    float fsz = (pct >= 100) ? 8.5f : 10.0f;
+    int nw = gfx_text_width(num, fsz, UI_FONT_SEMIBOLD);
+    gfx_draw_text(x + (bw - nw) / 2, y + (bh - (int)fsz) / 2, num, fsz, UI_FONT_SEMIBOLD, fg);
+}
+
 void gfx_draw_battery_icon(int x, int y, int pct, bool charging, uint32_t color)
 {
     if (pct < 0) pct = 0;
@@ -1376,6 +1490,8 @@ static const struct icon_entry *get_icon(const char *name, int size_px)
     const char *roots[] = {
         "/mnt/sdcard/.system/configapp/icons",
         "/.system/configapp/icons",
+        "./icons",
+        "/mnt/sdcard/.applet/browser/icons",
         "/mnt/sdcard/.meui/icons",
         "/.meui/icons",
         NULL

@@ -68,6 +68,9 @@ void gfx_shutdown(void);
 void gfx_clear(uint32_t color);
 void gfx_blit_xrgb8888(const uint32_t *src);
 void gfx_dim_screen(uint8_t alpha);
+void gfx_frost_region(int y0, int y1, int radius, uint8_t white_alpha);
+void gfx_frost_cache_capture(int y0, int y1, int radius, uint8_t white_alpha, uint8_t dim_alpha);
+void gfx_frost_cache_blit(int y0, int y1);
 void gfx_draw_wallpaper(float blur_t);
 bool gfx_has_wallpaper(void);
 bool gfx_set_wallpaper_from_image(const char *path);
@@ -86,6 +89,7 @@ void gfx_fill_rect(int x, int y, int w, int h, uint32_t color);
 void gfx_fill_round_rect(int x, int y, int w, int h, int r, uint32_t color);
 void gfx_stroke_round_rect(int x, int y, int w, int h, int r, int thickness, uint32_t color);
 void gfx_draw_battery_icon(int x, int y, int pct, bool charging, uint32_t color);
+void gfx_draw_battery_icon_compact(int x, int y, int pct, bool charging);
 void gfx_draw_scrollbar(int x, int y, int h, float scroll_pos, int visible_items, int total_items);
 
 int  gfx_text_width(const char *utf8, float size_px, enum ui_font_weight weight);

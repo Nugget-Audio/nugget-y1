@@ -33,20 +33,45 @@ exec /usr/bin/g++ -include cstdint "$@"
 EOF
 chmod +x "$BR_WORK_ROOT/host-gcc" "$BR_WORK_ROOT/host-g++"
 
+# Note: Buildroot parallelizes each package internally (BR2_JLEVEL=0);
+# top-level -jN is unsupported and causes race conditions between packages.
 make -C "$BR_DIR" \
     HOSTCC="$BR_WORK_ROOT/host-gcc" \
     HOSTCXX="$BR_WORK_ROOT/host-g++" \
-    -j"$(nproc)" wpewebkit ca-certificates
+    wpewebkit glib-networking ca-certificates
 
 echo "[*] Exporting staging headers, runtime libs, and CA certificates to $OUT_SYSROOT..."
+SYSROOT="$BR_DIR/output/host/arm-buildroot-linux-gnueabihf/sysroot"
+rm -rf "$OUT_SYSROOT"
 mkdir -p "$OUT_SYSROOT/include" "$OUT_SYSROOT/lib" "$OUT_SYSROOT/libexec" "$OUT_SYSROOT/certs"
-cp -a "$BR_DIR/output/staging/usr/include/"* "$OUT_SYSROOT/include/"
-cp -a "$BR_DIR/output/target/usr/lib/"*.so* "$OUT_SYSROOT/lib/"
+for hdr in wpe-webkit-2.0 wpe-1.0 wpe-fdo-1.0 glib-2.0 libsoup-3.0 cairo epoxy EGL GLES2 KHR; do
+    if [ -d "$SYSROOT/usr/include/$hdr" ]; then
+        cp -a "$SYSROOT/usr/include/$hdr" "$OUT_SYSROOT/include/"
+    fi
+done
+cp -a "$SYSROOT/usr/include/wayland-"*.h "$OUT_SYSROOT/include/" 2>/dev/null || true
+cp -a "$SYSROOT/usr/lib/"*.so* "$OUT_SYSROOT/lib/"
+# Remove glibc linker scripts so host arm-linux-gnueabihf-gcc uses its own sysroot libc/libm
+rm -f "$OUT_SYSROOT/lib/libc.so" "$OUT_SYSROOT/lib/libc.so."* \
+      "$OUT_SYSROOT/lib/libm.so" "$OUT_SYSROOT/lib/libm.so."* \
+      "$OUT_SYSROOT/lib/libpthread.so" "$OUT_SYSROOT/lib/libpthread.so."* \
+      "$OUT_SYSROOT/lib/libdl.so" "$OUT_SYSROOT/lib/libdl.so."* \
+      "$OUT_SYSROOT/lib/librt.so" "$OUT_SYSROOT/lib/librt.so."* \
+      "$OUT_SYSROOT/lib/ld-linux-armhf.so."*
+if [ -d "$SYSROOT/usr/lib/glib-2.0" ]; then
+    cp -a "$SYSROOT/usr/lib/glib-2.0" "$OUT_SYSROOT/lib/"
+fi
+if [ -d "$BR_DIR/output/target/usr/lib/gio/modules" ]; then
+    mkdir -p "$OUT_SYSROOT/lib/gio/modules"
+    cp -a "$BR_DIR/output/target/usr/lib/gio/modules/"*.so* "$OUT_SYSROOT/lib/gio/modules/" 2>/dev/null || true
+fi
 if [ -d "$BR_DIR/output/target/usr/libexec/wpe-webkit-2.0" ]; then
     cp -a "$BR_DIR/output/target/usr/libexec/wpe-webkit-2.0" "$OUT_SYSROOT/libexec/"
 fi
 if [ -f "$BR_DIR/output/target/etc/ssl/certs/ca-certificates.crt" ]; then
     cp -L "$BR_DIR/output/target/etc/ssl/certs/ca-certificates.crt" "$OUT_SYSROOT/certs/ca-certificates.crt"
+elif [ -d "$BR_DIR/output/target/usr/share/ca-certificates/mozilla" ]; then
+    cat "$BR_DIR/output/target/usr/share/ca-certificates/mozilla/"*.crt > "$OUT_SYSROOT/certs/ca-certificates.crt"
 fi
 
 echo "[+] Done! Buildroot WPE WebKit sysroot ready at $OUT_SYSROOT"

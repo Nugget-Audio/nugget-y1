@@ -1,0 +1,9 @@
+# Nugget Y1 Software Manifest
+name=Rockbox
+name_ko=Rockbox
+id=rockbox
+version=1.0.0
+exec=rockbox
+icon=APP_ICN.PNG
+description=Open-source music player firmware
+description_ko=오픈소스 음악 플레이어 펌웨어

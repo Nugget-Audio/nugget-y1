@@ -1419,3 +1419,153 @@ void gfx_draw_icon(const char *name, int x, int y, int size_px, uint32_t color)
         }
     }
 }
+
+#define PNG_ICON_CACHE_SIZE 32
+struct png_icon_entry {
+    char      path[256];
+    int       size;
+    bool      valid;
+    bool      failed;
+    uint32_t *argb;
+};
+static struct png_icon_entry g_png_icons[PNG_ICON_CACHE_SIZE];
+static int g_png_icon_next = 0;
+
+static const struct png_icon_entry *get_png_icon(const char *path, int size_px)
+{
+    if (!path || !path[0] || size_px <= 0 || size_px > 256)
+        return NULL;
+
+    for (int i = 0; i < PNG_ICON_CACHE_SIZE; i++) {
+        if (g_png_icons[i].valid && g_png_icons[i].size == size_px &&
+            strcmp(g_png_icons[i].path, path) == 0) {
+            return g_png_icons[i].failed ? NULL : &g_png_icons[i];
+        }
+    }
+
+    int slot = g_png_icon_next;
+    g_png_icon_next = (g_png_icon_next + 1) % PNG_ICON_CACHE_SIZE;
+    if (g_png_icons[slot].argb) {
+        free(g_png_icons[slot].argb);
+        g_png_icons[slot].argb = NULL;
+    }
+    snprintf(g_png_icons[slot].path, sizeof(g_png_icons[slot].path), "%s", path);
+    g_png_icons[slot].size = size_px;
+    g_png_icons[slot].valid = true;
+    g_png_icons[slot].failed = true;
+
+    int sw = 0, sh = 0, comp = 0;
+    unsigned char *rgba = stbi_load(path, &sw, &sh, &comp, 4);
+    if (!rgba || sw <= 0 || sh <= 0) {
+        if (rgba) stbi_image_free(rgba);
+        return NULL;
+    }
+
+    uint32_t *dst = (uint32_t *)malloc((size_t)size_px * (size_t)size_px * sizeof(uint32_t));
+    if (!dst) {
+        stbi_image_free(rgba);
+        return NULL;
+    }
+
+    /* High-quality area/bilinear downsample from 152x152 (or any size) to size_px */
+    float scale_x = (float)sw / (float)size_px;
+    float scale_y = (float)sh / (float)size_px;
+    for (int y = 0; y < size_px; y++) {
+        int sy0 = (int)floorf((float)y * scale_y);
+        int sy1 = (int)ceilf((float)(y + 1) * scale_y);
+        if (sy0 < 0) sy0 = 0;
+        if (sy1 > sh) sy1 = sh;
+        if (sy1 <= sy0) sy1 = sy0 + 1;
+        for (int x = 0; x < size_px; x++) {
+            int sx0 = (int)floorf((float)x * scale_x);
+            int sx1 = (int)ceilf((float)(x + 1) * scale_x);
+            if (sx0 < 0) sx0 = 0;
+            if (sx1 > sw) sx1 = sw;
+            if (sx1 <= sx0) sx1 = sx0 + 1;
+            uint32_t sr = 0, sg = 0, sb = 0, sa = 0, cnt = 0;
+            for (int sy = sy0; sy < sy1; sy++) {
+                const unsigned char *row = rgba + (size_t)sy * (size_t)sw * 4;
+                for (int sx = sx0; sx < sx1; sx++) {
+                    const unsigned char *p = row + sx * 4;
+                    uint32_t a = p[3];
+                    sr += p[0] * a;
+                    sg += p[1] * a;
+                    sb += p[2] * a;
+                    sa += a;
+                    cnt++;
+                }
+            }
+            if (sa > 0 && cnt > 0) {
+                uint32_t a = sa / cnt;
+                uint32_t r = sr / sa;
+                uint32_t g = sg / sa;
+                uint32_t b = sb / sa;
+                dst[y * size_px + x] = (a << 24) | (r << 16) | (g << 8) | b;
+            } else {
+                dst[y * size_px + x] = 0;
+            }
+        }
+    }
+    stbi_image_free(rgba);
+
+    g_png_icons[slot].argb = dst;
+    g_png_icons[slot].failed = false;
+    return &g_png_icons[slot];
+}
+
+bool gfx_draw_png_icon(const char *path, int x, int y, int size_px)
+{
+    const struct png_icon_entry *ic = get_png_icon(path, size_px);
+    if (!ic || !ic->argb)
+        return false;
+
+    for (int r = 0; r < size_px; r++) {
+        int dy = y + r;
+        if (dy < g_clip_y0 || dy >= g_clip_y1) continue;
+        const uint32_t *srow = ic->argb + r * size_px;
+        for (int c = 0; c < size_px; c++) {
+            uint32_t px = srow[c];
+            uint8_t a = (uint8_t)(px >> 24);
+            if (a > 0)
+                blend_pixel(x + c, dy, px, a);
+        }
+    }
+    return true;
+}
+
+bool gfx_draw_image_fit(const char *path, int x, int y, int w, int h)
+{
+    if (!path || !path[0] || w <= 0 || h <= 0)
+        return false;
+    int sw = 0, sh = 0, comp = 0;
+    unsigned char *rgba = stbi_load(path, &sw, &sh, &comp, 4);
+    if (!rgba || sw <= 0 || sh <= 0) {
+        if (rgba) stbi_image_free(rgba);
+        return false;
+    }
+
+    float sc = fminf((float)w / (float)sw, (float)h / (float)sh);
+    int dw = (int)roundf((float)sw * sc);
+    int dh = (int)roundf((float)sh * sc);
+    if (dw < 1) dw = 1;
+    if (dh < 1) dh = 1;
+    int ox = x + (w - dw) / 2;
+    int oy = y + (h - dh) / 2;
+
+    gfx_fill_round_rect(x, y, w, h, 18, 0xFF000000U);
+    for (int py = 0; py < dh; py++) {
+        int dy = oy + py;
+        if (dy < g_clip_y0 || dy >= g_clip_y1) continue;
+        int sy = (int)((int64_t)py * sh / dh);
+        const unsigned char *row = rgba + (size_t)sy * (size_t)sw * 4;
+        for (int px = 0; px < dw; px++) {
+            int dx = ox + px;
+            if (dx < 0 || dx >= UI_W) continue;
+            int sx = (int)((int64_t)px * sw / dw);
+            const unsigned char *p = row + sx * 4;
+            fb[dy * UI_W + dx] = 0xFF000000U | ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) | p[2];
+        }
+    }
+    stbi_image_free(rgba);
+    return true;
+}

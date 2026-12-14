@@ -1,0 +1,9 @@
+# Nugget Y1 Applet Manifest (In-Process SimpleApplet Plugin)
+name=Wi-Fi Transfer
+name_ko=Wi-Fi 파일 전송
+id=wifi_transfer
+version=1.0.0
+plugin=wifi_transfer.so
+icon=APPLET_ICN.PNG
+description=Upload & manage SD files over Wi-Fi
+description_ko=Wi-Fi로 SD 카드 파일 업로드 및 관리

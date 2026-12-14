@@ -71,6 +71,17 @@ arm-linux-gnueabihf-gcc -O2 -shared -fPIC "$SCRIPT_DIR/y1_emu_shim.c" -o "$SHIM_
 case "$APP" in
     configapp) TARGET="$ROOT_DIR/configapp/build/configapp" ;;
     meui)      TARGET="$ROOT_DIR/meui/build/meui" ;;
+    browser)   TARGET="$ROOT_DIR/dist/rockbox_sdcard/.applet/browser/browser" ;;
+    ytm)
+        if [ -x "$Y1_EMU_SDCARD/.ytm/ytm" ]; then
+            TARGET="$Y1_EMU_SDCARD/.ytm/ytm"
+        elif [ -x "$ROOT_DIR/../../YTm/dist/.ytm/ytm" ]; then
+            export Y1_EMU_SDCARD="$ROOT_DIR/../../YTm/dist"
+            TARGET="$Y1_EMU_SDCARD/.ytm/ytm"
+        else
+            TARGET="$ROOT_DIR/../../YTm/build/ytm"
+        fi
+        ;;
     rockbox)
         TARGET=""
         for cand in \
@@ -123,11 +134,25 @@ trap cleanup INT TERM EXIT
 
 echo "SD card emulated at: $Y1_EMU_SDCARD"
 echo "Open http://127.0.0.1:8765 in your browser. Press Ctrl+C to quit."
-"$QEMU_BIN" -L /usr/arm-linux-gnueabihf \
-    -E "LD_PRELOAD=$SHIM_SO" \
-    -E "LD_LIBRARY_PATH=$Y1_EMU_SDCARD/.system/lib:$ROOT_DIR/liby1/build:/usr/arm-linux-gnueabihf/lib" \
-    -E "Y1_EMU_DIR=$Y1_EMU_DIR" \
-    -E "Y1_EMU_SDCARD=$Y1_EMU_SDCARD" \
-    "$TARGET" &
+if [ "$APP" = "browser" ]; then
+    BR_CC="$HOME/.cache/y1_wpe_buildroot/buildroot-2024.02.9/output/host/bin/arm-buildroot-linux-gnueabihf-gcc"
+    if [ -x "$BR_CC" ]; then
+        "$BR_CC" -O2 -shared -fPIC "$SCRIPT_DIR/y1_emu_shim.c" -o "$SHIM_SO" -ldl
+    fi
+    (cd "$Y1_EMU_SDCARD/.applet/browser" && "$QEMU_BIN" \
+        -E "Y1_EMU_DIR=$Y1_EMU_DIR" \
+        -E "Y1_EMU_SDCARD=$Y1_EMU_SDCARD" \
+        "$Y1_EMU_SDCARD/.applet/browser/lib/ld-linux-armhf.so.3" \
+        --preload "$SHIM_SO" \
+        --library-path "$Y1_EMU_SDCARD/.applet/browser/lib" \
+        "$TARGET") &
+else
+    "$QEMU_BIN" -L /usr/arm-linux-gnueabihf \
+        -E "LD_PRELOAD=$SHIM_SO" \
+        -E "LD_LIBRARY_PATH=$Y1_EMU_SDCARD/.system/lib:$ROOT_DIR/liby1/build:/usr/arm-linux-gnueabihf/lib" \
+        -E "Y1_EMU_DIR=$Y1_EMU_DIR" \
+        -E "Y1_EMU_SDCARD=$Y1_EMU_SDCARD" \
+        "$TARGET" &
+fi
 EMU_PID=$!
 wait "$EMU_PID"

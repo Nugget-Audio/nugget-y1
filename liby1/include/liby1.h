@@ -537,6 +537,56 @@ void y1_bt_start_mic(void);
 void y1_bt_stop_mic(void);
 ssize_t y1_bt_read_mic_pcm(void *out_buf, size_t max_bytes);
 
+/* AVRCP 1.4/1.5 Absolute Volume Sync (0..127) */
+void y1_bt_set_volume_callback(void (*cb)(uint8_t abs_vol));
+bool y1_bt_set_absolute_volume(uint8_t abs_vol);
+uint8_t y1_bt_get_absolute_volume(void);
+bool y1_bt_has_absolute_volume(void);
+
+/* Multi-device Connection Management (up to Y1_BT_MAX_CONNECTIONS concurrent links) */
+#define Y1_BT_MAX_CONNECTIONS 4
+
+struct y1_bt_conn_info {
+    uint8_t  bdaddr[6];
+    char     name[64];
+    uint16_t handle;
+    bool     is_le;
+    uint8_t  addr_type; /* 0 = public, 1 = random (LE only) */
+    bool     is_audio;  /* true for primary A2DP/AVRCP audio link */
+};
+
+int  y1_bt_get_connected_devices(struct y1_bt_conn_info *out_conns, int max_conns);
+int  y1_bt_get_connected_count(void);
+int  y1_bt_connect_aux_device(const uint8_t bdaddr[6]);
+void y1_bt_disconnect_device(const uint8_t bdaddr[6]);
+
+/* Bluetooth 4.0 Low Energy (BLE) + GATT / HOGP (HID over GATT) */
+#define Y1_BT_BLE_MAX_DEVICES 24
+
+struct y1_bt_ble_device {
+    uint8_t  bdaddr[6];
+    uint8_t  addr_type; /* 0 = public, 1 = random */
+    char     name[64];
+    int8_t   rssi;
+    bool     has_hid;   /* Advertises HID-over-GATT service (0x1812) */
+    bool     connected;
+    uint16_t handle;
+};
+
+int  y1_bt_ble_start_scan(void);
+void y1_bt_ble_stop_scan(void);
+bool y1_bt_ble_is_scanning(void);
+int  y1_bt_ble_get_devices(struct y1_bt_ble_device *out_devs, int max_devs);
+int  y1_bt_ble_connect(const uint8_t bdaddr[6], uint8_t addr_type);
+void y1_bt_ble_disconnect(const uint8_t bdaddr[6]);
+bool y1_bt_ble_gatt_write(const uint8_t bdaddr[6], uint16_t handle,
+                          const uint8_t *data, size_t len, bool without_response);
+bool y1_bt_ble_gatt_read(const uint8_t bdaddr[6], uint16_t handle);
+void y1_bt_set_ble_notify_callback(void (*cb)(const uint8_t bdaddr[6],
+                                              uint16_t handle,
+                                              const uint8_t *data,
+                                              size_t len));
+
 /* =========================================================================
  * 10. Wi-Fi (MT6572 CONNSYS /dev/wmtWifi & wlan0)
  * ========================================================================= */

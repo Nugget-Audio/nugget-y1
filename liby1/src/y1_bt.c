@@ -126,12 +126,17 @@ static inline size_t y1_audio_receiver_write(const int16_t *samples, size_t fram
 #define AVDTP_GET_ALL_CAPABILITIES 0x0C
 #define AVDTP_DELAYREPORT          0x0D
 
-/* Local Fixed L2CAP CIDs */
+/* Local Fixed L2CAP CIDs & Aux PSMs */
+#define PSM_HID_CTRL         0x0011
+#define PSM_HID_INTR         0x0013
 #define CID_SDP_LOCAL        0x0040
 #define CID_AVDTP_SIG_LOCAL  0x0041
 #define CID_AVDTP_MED_LOCAL  0x0042
 #define CID_AVCTP_LOCAL      0x0043
 #define CID_BIP_LOCAL        0x0044
+#define CID_HID_CTRL_LOCAL   0x0045
+#define CID_HID_INTR_LOCAL   0x0046
+#define CID_ATT_FIXED        0x0004
 
 static pthread_mutex_t bt_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t bt_enable_mtx = PTHREAD_MUTEX_INITIALIZER;
@@ -193,6 +198,38 @@ static void bt_wait_until_enabled(void)
 static uint16_t acl_handle = 0xFFFF;
 static uint8_t  active_bdaddr[6];
 static char     connected_name[64] = "";
+
+/* Multi-device auxiliary connections (Classic remotes + BLE devices) */
+struct bt_aux_conn {
+    bool     active;
+    uint16_t handle;
+    uint8_t  bdaddr[6];
+    uint8_t  addr_type; /* 0 = public, 1 = random (LE) */
+    bool     is_le;
+    char     name[64];
+    /* Classic L2CAP channels for aux remotes */
+    uint16_t cid_avctp_remote;
+    uint16_t cid_hid_ctrl_remote;
+    uint16_t cid_hid_intr_remote;
+    /* BLE GATT / HOGP state */
+    uint16_t att_mtu;
+    uint16_t hid_start_handle;
+    uint16_t hid_end_handle;
+    uint8_t  gatt_state; /* 0=idle, 1=mtu, 2=find_hid, 3=find_cccd, 4=subscribing, 5=ready */
+    uint16_t cccd_handles[8];
+    uint8_t  cccd_count;
+    uint8_t  cccd_idx;
+};
+
+static struct bt_aux_conn aux_conns[Y1_BT_MAX_CONNECTIONS];
+static struct y1_bt_ble_device ble_devices[Y1_BT_BLE_MAX_DEVICES];
+static int ble_num_devices = 0;
+static volatile bool ble_scanning = false;
+static uint8_t ble_connecting_bdaddr[6];
+static uint8_t ble_connecting_addr_type = 0;
+static volatile bool ble_connecting = false;
+static void (*bt_ble_notify_cb)(const uint8_t bdaddr[6], uint16_t handle,
+                                const uint8_t *data, size_t len) = NULL;
 static uint8_t  l2cap_ident = 1;
 static uint8_t  avdtp_tx_label = 1;
 
@@ -245,6 +282,18 @@ static uint8_t avrcp_play_notify_subunit = 0x48;
 static bool avrcp_track_notify_pending = false;
 static uint8_t avrcp_track_notify_label = 0;
 static uint8_t avrcp_track_notify_subunit = 0x48;
+static bool avrcp_pos_notify_pending = false;
+static uint8_t avrcp_pos_notify_label = 0;
+static uint8_t avrcp_pos_notify_subunit = 0x48;
+static uint32_t avrcp_last_notified_pos_ms = 0;
+static bool avrcp_vol_notify_pending = false;
+static uint8_t avrcp_vol_notify_label = 0;
+static uint8_t avrcp_vol_notify_subunit = 0x48;
+static uint8_t avrcp_abs_volume = 64; /* 0..127 AVRCP 1.4+ Absolute Volume */
+static bool avrcp_remote_vol_reg_sent = false;
+static bool avrcp_remote_vol_supported = false;
+static uint8_t avrcp_remote_vol_reg_label = 0;
+static void (*bt_vol_cb)(uint8_t abs_vol) = NULL;
 static uint64_t avrcp_track_uid;
 static uint8_t avrcp_tx_label = 1;
 static char avrcp_title[128];
@@ -288,7 +337,7 @@ static uint8_t sbc_bitpool    = 53;
 static uint8_t sbc_remote_min_bitpool = 2;
 static uint8_t sbc_remote_max_bitpool = 53;
 static bool    sbc_is_xq      = false;
-static uint8_t a2dp_active_codec = Y1_BT_CODEC_SBC;
+static uint8_t a2dp_active_codec = Y1_BT_CODEC_AAC;
 static uint8_t best_sbc_seid  = 0;
 static uint8_t best_sbc_o0    = 0;
 static uint8_t best_sbc_o1    = 0;
@@ -431,7 +480,7 @@ static void load_paired_devices(void)
                 d->key_type = e.key_type;
                 strncpy(d->pin, e.pin, sizeof(d->pin) - 1);
                 d->volume = e.volume;
-                d->codec = Y1_BT_CODEC_SBC;
+                d->codec = Y1_BT_CODEC_AAC;
                 d->paired = true;
                 d->rssi = -60;
             }
@@ -456,7 +505,7 @@ static void load_paired_devices(void)
                 memcpy(d->link_key, e.link_key, 16);
                 d->key_type = e.key_type;
                 d->volume = -15;
-                d->codec = Y1_BT_CODEC_SBC;
+                d->codec = Y1_BT_CODEC_AAC;
                 d->paired = true;
                 d->rssi = -60;
             }
@@ -512,7 +561,7 @@ static struct y1_bt_device *find_or_create_device(const uint8_t bd[6])
                 memcpy(bt_devices[i].bdaddr, bd, 6);
                 format_bdaddr(bd, bt_devices[i].name, sizeof(bt_devices[i].name));
                 bt_devices[i].volume = -15;
-                bt_devices[i].codec = Y1_BT_CODEC_SBC;
+                bt_devices[i].codec = Y1_BT_CODEC_AAC;
                 return &bt_devices[i];
             }
         }
@@ -523,7 +572,7 @@ static struct y1_bt_device *find_or_create_device(const uint8_t bd[6])
     memcpy(d->bdaddr, bd, 6);
     format_bdaddr(bd, d->name, sizeof(d->name));
     d->volume = -15;
-    d->codec = Y1_BT_CODEC_SBC;
+    d->codec = Y1_BT_CODEC_AAC;
     return d;
 }
 
@@ -623,6 +672,10 @@ static void reset_bt_session(void)
     next_a2dp_tx_us = 0;
     avrcp_play_notify_pending = false;
     avrcp_track_notify_pending = false;
+    avrcp_pos_notify_pending = false;
+    avrcp_vol_notify_pending = false;
+    avrcp_remote_vol_reg_sent = false;
+    avrcp_remote_vol_supported = false;
     receiver_metadata_request_pending = false;
     receiver_play_status_request_pending = false;
     receiver_art_connect_pending = false;
@@ -789,10 +842,11 @@ static int hci_send_cmd(uint16_t opcode, const void *param, uint8_t plen)
     return (w == total) ? 0 : -1;
 }
 
-static int l2cap_send_pdu(uint16_t dcid, const void *payload, uint16_t len)
+static int l2cap_send_pdu_handle(uint16_t handle, uint16_t dcid, bool is_le,
+                                 const void *payload, uint16_t len)
 {
     pthread_mutex_lock(&stpbt_io_mtx);
-    if (stpbt_fd < 0 || acl_handle == 0xFFFF || dcid == 0) {
+    if (stpbt_fd < 0 || handle == 0xFFFF || dcid == 0) {
         pthread_mutex_unlock(&stpbt_io_mtx);
         return -1;
     }
@@ -810,15 +864,16 @@ static int l2cap_send_pdu(uint16_t dcid, const void *payload, uint16_t len)
         memcpy(&l2cap_buf[4], payload, len);
 
     size_t total_l2cap = (size_t)len + 4;
-    size_t max_frag = (acl_mtu >= 64 && acl_mtu <= 1021) ? (size_t)acl_mtu : 339;
+    size_t max_frag = is_le ? 27 : ((acl_mtu >= 64 && acl_mtu <= 1021) ? (size_t)acl_mtu : 339);
     size_t off = 0;
     while (off < total_l2cap) {
         size_t chunk = total_l2cap - off;
         if (chunk > max_frag)
             chunk = max_frag;
 
-        uint8_t pb = (off == 0) ? 0x02 : 0x01; /* 10b=First auto-flushable, 01b=Continuation */
-        uint16_t hdr_handle = (acl_handle & 0x0FFF) | ((uint16_t)pb << 12);
+        /* LE ACL first packet uses PB=0x00 (non-auto-flushable); Classic uses PB=0x02 */
+        uint8_t pb = (off == 0) ? (is_le ? 0x00 : 0x02) : 0x01;
+        uint16_t hdr_handle = (handle & 0x0FFF) | ((uint16_t)pb << 12);
 
         uint8_t pkt[1030];
         pkt[0] = HCI_PKT_ACL;
@@ -833,11 +888,17 @@ static int l2cap_send_pdu(uint16_t dcid, const void *payload, uint16_t len)
             pthread_mutex_unlock(&stpbt_io_mtx);
             return -1;
         }
-        acl_inflight++;
+        if (!is_le)
+            acl_inflight++;
         off += chunk;
     }
     pthread_mutex_unlock(&stpbt_io_mtx);
     return 0;
+}
+
+static int l2cap_send_pdu(uint16_t dcid, const void *payload, uint16_t len)
+{
+    return l2cap_send_pdu_handle(acl_handle, dcid, false, payload, len);
 }
 
 static void l2cap_send_sig(uint8_t code, uint8_t ident, const void *data, uint16_t dlen)
@@ -920,7 +981,7 @@ static const uint8_t sdp_attr_avrcp_target[] = {
         0x35, 0x06, 0x19, 0x00, 0x17, 0x09, 0x01, 0x04,
     0x09, 0x00, 0x09, 0x35, 0x08,
         0x35, 0x06, 0x19, 0x11, 0x0E, 0x09, 0x01, 0x06,
-    0x09, 0x03, 0x11, 0x09, 0x00, 0x01
+    0x09, 0x03, 0x11, 0x09, 0x00, 0x03
 };
 
 static const uint8_t sdp_attr_avrcp_controller[] = {
@@ -1958,8 +2019,55 @@ void y1_bt_set_active_device_codec(int codec)
 }
 
 /* ============================================================================
- * AVRCP / AVCTP Handler (PSM 0x0017) - Headphone Media Buttons -> Rockbox
+ * AVRCP / AVCTP Handler (PSM 0x0017) - Headphone Media Buttons & Volume Sync
  * ============================================================================ */
+static void avrcp_register_remote_volume_notify(void)
+{
+    if (bt_receiver_mode || cid_avctp_remote == 0)
+        return;
+
+    uint8_t label = avrcp_tx_label++ & 0x0F;
+    avrcp_remote_vol_reg_label = label;
+    avrcp_remote_vol_reg_sent = true;
+
+    uint8_t req[18] = {
+        (uint8_t)(label << 4), /* AVCTP Command */
+        0x11, 0x0E,            /* PID: AVRCP */
+        0x03,                  /* Ctype: NOTIFY */
+        0x48,                  /* Subunit: Panel */
+        0x00,                  /* Opcode: Vendor Dependent */
+        0x00, 0x19, 0x58,      /* Bluetooth SIG Company ID */
+        0x31,                  /* PDU ID: RegisterNotification */
+        0x00,                  /* Packet Type: Single */
+        0x00, 0x05,            /* Parameter Length: 5 */
+        0x0D,                  /* Event ID: EVENT_VOLUME_CHANGED */
+        0x00, 0x00, 0x00, 0x00 /* Playback interval (unused) */
+    };
+    l2cap_send_pdu(cid_avctp_remote, req, sizeof(req));
+}
+
+static bool avrcp_send_set_absolute_volume(uint8_t abs_vol)
+{
+    if (cid_avctp_remote == 0)
+        return false;
+
+    uint8_t label = avrcp_tx_label++ & 0x0F;
+    uint8_t req[14] = {
+        (uint8_t)(label << 4), /* AVCTP Command */
+        0x11, 0x0E,            /* PID: AVRCP */
+        0x00,                  /* Ctype: CONTROL */
+        0x48,                  /* Subunit: Panel */
+        0x00,                  /* Opcode: Vendor Dependent */
+        0x00, 0x19, 0x58,      /* Bluetooth SIG Company ID */
+        0x50,                  /* PDU ID: SetAbsoluteVolume */
+        0x00,                  /* Packet Type: Single */
+        0x00, 0x01,            /* Parameter Length: 1 */
+        (uint8_t)(abs_vol & 0x7F)
+    };
+    l2cap_send_pdu(cid_avctp_remote, req, sizeof(req));
+    return true;
+}
+
 static void handle_avctp_pdu(const uint8_t *pdu, uint16_t len)
 {
     /* AVCTP header (3 bytes: tx_label|cr|pid_hi, pid_lo) + AVRCP Ctype, Subunit, Opcode(0x7C PassThrough), OpID, StateLen */
@@ -2079,6 +2187,22 @@ static void handle_avctp_pdu(const uint8_t *pdu, uint16_t len)
             receiver_metadata_request_pending = false;
             if (cover_handle[0])
                 receiver_request_cover_art(cover_handle);
+        } else if (!bt_receiver_mode && avrcp_remote_vol_reg_sent &&
+            len >= 15 && pdu[5] == 0x00 && pdu[9] == 0x31 && pdu[13] == 0x0D) {
+            uint8_t ctype = pdu[3] & 0x0F;
+            uint8_t vol = pdu[14] & 0x7F;
+            if (ctype == 0x0F || ctype == 0x0D) { /* INTERIM or CHANGED */
+                pthread_mutex_lock(&bt_mtx);
+                avrcp_remote_vol_supported = true;
+                avrcp_abs_volume = vol;
+                void (*vcb)(uint8_t) = bt_vol_cb;
+                pthread_mutex_unlock(&bt_mtx);
+                if (ctype == 0x0D) {
+                    if (vcb)
+                        vcb(vol);
+                    avrcp_register_remote_volume_notify();
+                }
+            }
         }
         return; /* Ignore responses, only handle commands (C/R bit = 0) */
     }
@@ -2106,20 +2230,23 @@ static void handle_avctp_pdu(const uint8_t *pdu, uint16_t len)
         uint8_t pdu_id = pdu[9];
         if (pdu_id == 0x10 && len >= 14) /* GetCapabilities */
         {
-            uint8_t params[5];
+            uint8_t params[8];
             uint16_t params_len;
-            if (pdu[13] == 0x03) {
-                params[0] = 0x02;
-                params[1] = 0x03;
-                params[2] = 0x01; /* Playback status changed */
-                params[3] = 0x02; /* Track changed */
-                params_len = 3;
-            } else {
+            if (pdu[13] == 0x03) { /* EVENTS_SUPPORTED */
                 params[0] = 0x03;
-                params[1] = 0x00;
-                params[2] = 0x19;
-                params[3] = 0x58;
-                params_len = 4;
+                params[1] = 0x04; /* 4 supported events */
+                params[2] = 0x01; /* EVENT_PLAYBACK_STATUS_CHANGED */
+                params[3] = 0x02; /* EVENT_TRACK_CHANGED */
+                params[4] = 0x05; /* EVENT_PLAYBACK_POS_CHANGED */
+                params[5] = 0x0D; /* EVENT_VOLUME_CHANGED */
+                params_len = 6;
+            } else { /* COMPANY_ID (0x02) */
+                params[0] = 0x02;
+                params[1] = 0x01; /* 1 company ID */
+                params[2] = 0x00;
+                params[3] = 0x19;
+                params[4] = 0x58;
+                params_len = 5;
             }
             send_avrcp_vendor_response(pdu, 0x0C, pdu_id, params,
                                        params_len);
@@ -2159,19 +2286,65 @@ static void handle_avctp_pdu(const uint8_t *pdu, uint16_t len)
                 send_avrcp_vendor_response(request, 0x0F, 0x31, params,
                                            sizeof(params));
             }
+            else if (event_id == 0x05) /* EVENT_PLAYBACK_POS_CHANGED */
+            {
+                avrcp_pos_notify_label = avctp_hdr >> 4;
+                avrcp_pos_notify_subunit = pdu[4];
+                avrcp_pos_notify_pending = true;
+                pthread_mutex_lock(&bt_mtx);
+                uint32_t pos = avrcp_position_ms;
+                avrcp_last_notified_pos_ms = pos;
+                pthread_mutex_unlock(&bt_mtx);
+                uint8_t params[5] = {
+                    0x05,
+                    (uint8_t)(pos >> 24), (uint8_t)(pos >> 16),
+                    (uint8_t)(pos >> 8),  (uint8_t)pos
+                };
+                send_avrcp_vendor_response(pdu, 0x0F, 0x31, params, sizeof(params));
+            }
+            else if (event_id == 0x0D) /* EVENT_VOLUME_CHANGED */
+            {
+                avrcp_vol_notify_label = avctp_hdr >> 4;
+                avrcp_vol_notify_subunit = pdu[4];
+                avrcp_vol_notify_pending = true;
+                pthread_mutex_lock(&bt_mtx);
+                uint8_t vol = avrcp_abs_volume & 0x7F;
+                pthread_mutex_unlock(&bt_mtx);
+                uint8_t params[2] = { 0x0D, vol };
+                send_avrcp_vendor_response(pdu, 0x0F, 0x31, params, sizeof(params));
+            }
+            else
+            {
+                uint8_t err[1] = { 0x01 }; /* Invalid parameter */
+                send_avrcp_vendor_response(pdu, 0x0A, 0x31, err, sizeof(err));
+            }
+        }
+        else if (pdu_id == 0x50 && len >= 14) /* SetAbsoluteVolume */
+        {
+            uint8_t vol = pdu[13] & 0x7F;
+            pthread_mutex_lock(&bt_mtx);
+            avrcp_abs_volume = vol;
+            void (*vcb)(uint8_t) = bt_vol_cb;
+            pthread_mutex_unlock(&bt_mtx);
+            uint8_t params[1] = { vol };
+            send_avrcp_vendor_response(pdu, 0x09, 0x50, params, sizeof(params));
+            if (vcb)
+                vcb(vol);
         }
         else if (pdu_id == 0x20 && len >= 22) /* GetElementAttributes */
         {
             char title[sizeof(avrcp_title)];
             char artist[sizeof(avrcp_artist)];
             char album[sizeof(avrcp_album)];
+            char dur_str[24];
             pthread_mutex_lock(&bt_mtx);
             memcpy(title, avrcp_title, sizeof(title));
             memcpy(artist, avrcp_artist, sizeof(artist));
             memcpy(album, avrcp_album, sizeof(album));
+            snprintf(dur_str, sizeof(dur_str), "%u", (unsigned)avrcp_duration_ms);
             pthread_mutex_unlock(&bt_mtx);
 
-            static const uint32_t all_attrs[] = { 1, 2, 3 };
+            static const uint32_t all_attrs[] = { 1, 2, 3, 7 };
             const uint8_t requested = pdu[21];
             size_t attr_count = requested ? requested :
                                 sizeof(all_attrs) / sizeof(all_attrs[0]);
@@ -2191,7 +2364,8 @@ static void handle_avctp_pdu(const uint8_t *pdu, uint16_t len)
                     pdu[25 + i * 4] : all_attrs[i];
                 const char *text = attr == 1 ? title :
                                    attr == 2 ? artist :
-                                   attr == 3 ? album : NULL;
+                                   attr == 3 ? album :
+                                   attr == 7 ? dur_str : NULL;
                 if (!text || params_len + 8 + strlen(text) > sizeof(params))
                     continue;
 
@@ -2394,8 +2568,12 @@ static void handle_l2cap_sig(const uint8_t *sig, uint16_t len)
                     if (result == 0x0000) {
                         if (scid == CID_AVDTP_SIG_LOCAL) avdtp_sig_local_conf_done = true;
                         else if (scid == CID_AVDTP_MED_LOCAL) avdtp_med_local_conf_done = true;
-                        else if (scid == CID_AVCTP_LOCAL)
-                            request_receiver_metadata();
+                        else if (scid == CID_AVCTP_LOCAL) {
+                            if (bt_receiver_mode)
+                                request_receiver_metadata();
+                            else if (!avrcp_remote_vol_reg_sent)
+                                avrcp_register_remote_volume_notify();
+                        }
                         else if (scid == CID_BIP_LOCAL)
                             bip_local_conf_done = true;
                         check_avdtp_channels_ready();
@@ -2458,17 +2636,413 @@ static void handle_l2cap_sig(const uint8_t *sig, uint16_t len)
     }
 }
 
+/* ============================================================================
+ * Multi-Device Auxiliary Connections & BLE GATT / HOGP Stack
+ * ============================================================================ */
+static struct bt_aux_conn *aux_conn_find_by_handle(uint16_t handle)
+{
+    for (int i = 0; i < Y1_BT_MAX_CONNECTIONS; i++) {
+        if (aux_conns[i].active && aux_conns[i].handle == handle)
+            return &aux_conns[i];
+    }
+    return NULL;
+}
+
+static struct bt_aux_conn *aux_conn_find_by_bdaddr(const uint8_t bd[6])
+{
+    for (int i = 0; i < Y1_BT_MAX_CONNECTIONS; i++) {
+        if (aux_conns[i].active && memcmp(aux_conns[i].bdaddr, bd, 6) == 0)
+            return &aux_conns[i];
+    }
+    return NULL;
+}
+
+static struct bt_aux_conn *aux_conn_alloc(uint16_t handle, const uint8_t bd[6],
+                                          bool is_le, uint8_t addr_type, const char *name)
+{
+    struct bt_aux_conn *c = aux_conn_find_by_bdaddr(bd);
+    if (!c) {
+        for (int i = 0; i < Y1_BT_MAX_CONNECTIONS; i++) {
+            if (!aux_conns[i].active) {
+                c = &aux_conns[i];
+                break;
+            }
+        }
+    }
+    if (!c)
+        return NULL;
+    memset(c, 0, sizeof(*c));
+    c->active = true;
+    c->handle = handle;
+    memcpy(c->bdaddr, bd, 6);
+    c->is_le = is_le;
+    c->addr_type = addr_type;
+    c->att_mtu = 23;
+    if (name && name[0]) {
+        strncpy(c->name, name, sizeof(c->name) - 1);
+        c->name[sizeof(c->name) - 1] = '\0';
+    } else {
+        snprintf(c->name, sizeof(c->name), "%02X:%02X:%02X:%02X:%02X:%02X",
+                 bd[5], bd[4], bd[3], bd[2], bd[1], bd[0]);
+    }
+    return c;
+}
+
+static void aux_dispatch_hid_consumer_report(const uint8_t *data, size_t len)
+{
+    if (!data || len == 0 || !bt_cbs.on_avrcp_passthrough)
+        return;
+
+    /* Standard HID Consumer Control bitmask (1-2 bytes) or 16-bit usage code */
+    uint16_t bits = data[0];
+    if (len >= 2)
+        bits |= ((uint16_t)data[1] << 8);
+    if (bits == 0)
+        return;
+
+    /* Common 16-bit HID Consumer Usage IDs (when sent as usage value) */
+    if (bits == 0x00CD) { bt_cbs.on_avrcp_passthrough(0x44); return; } /* Play/Pause */
+    if (bits == 0x00B5) { bt_cbs.on_avrcp_passthrough(0x4B); return; } /* Next Track */
+    if (bits == 0x00B6) { bt_cbs.on_avrcp_passthrough(0x4C); return; } /* Prev Track */
+    if (bits == 0x00E9) { bt_cbs.on_avrcp_passthrough(0x41); return; } /* Volume Up */
+    if (bits == 0x00EA) { bt_cbs.on_avrcp_passthrough(0x42); return; } /* Volume Down */
+
+    /* Common 1-byte bitfield HID Consumer Control remotes (e.g. AB Shutter / media buttons) */
+    if (len <= 2) {
+        if (bits & 0x01) bt_cbs.on_avrcp_passthrough(0x44); /* Play/Pause */
+        if (bits & 0x02) bt_cbs.on_avrcp_passthrough(0x4B); /* Next */
+        if (bits & 0x04) bt_cbs.on_avrcp_passthrough(0x4C); /* Prev */
+        if (bits & 0x08) bt_cbs.on_avrcp_passthrough(0x41); /* Vol Up */
+        if (bits & 0x10) bt_cbs.on_avrcp_passthrough(0x42); /* Vol Down */
+    }
+}
+
+static void ble_att_send_next_cccd(struct bt_aux_conn *conn)
+{
+    if (conn->cccd_idx >= conn->cccd_count) {
+        conn->gatt_state = 5; /* Ready */
+        return;
+    }
+    uint16_t h = conn->cccd_handles[conn->cccd_idx++];
+    uint8_t req[5] = {
+        0x12, /* ATT Write Request */
+        (uint8_t)(h & 0xFF), (uint8_t)(h >> 8),
+        0x01, 0x00 /* Enable Notifications */
+    };
+    l2cap_send_pdu_handle(conn->handle, CID_ATT_FIXED, true, req, sizeof(req));
+}
+
+static void ble_gatt_start_discovery(struct bt_aux_conn *conn)
+{
+    /* 1. ATT Exchange MTU Request (0x02), request 185 bytes */
+    conn->gatt_state = 1;
+    uint8_t mtu_req[3] = { 0x02, 185, 0x00 };
+    l2cap_send_pdu_handle(conn->handle, CID_ATT_FIXED, true, mtu_req, sizeof(mtu_req));
+}
+
+static void handle_ble_att_pdu(struct bt_aux_conn *conn, const uint8_t *pdu, uint16_t len)
+{
+    if (len < 1)
+        return;
+    uint8_t op = pdu[0];
+
+    switch (op) {
+        case 0x02: { /* Exchange MTU Request from remote */
+            uint8_t rsp[3] = { 0x03, 185, 0x00 };
+            l2cap_send_pdu_handle(conn->handle, CID_ATT_FIXED, true, rsp, sizeof(rsp));
+            break;
+        }
+        case 0x03: { /* Exchange MTU Response */
+            if (len >= 3) {
+                uint16_t rmtu = (uint16_t)pdu[1] | ((uint16_t)pdu[2] << 8);
+                if (rmtu >= 23 && rmtu <= 185)
+                    conn->att_mtu = rmtu;
+            }
+            /* Discover Primary Services (Read By Group Type Request 0x10, UUID 0x2800) */
+            conn->gatt_state = 2;
+            uint8_t req[7] = { 0x10, 0x01, 0x00, 0xFF, 0xFF, 0x00, 0x28 };
+            l2cap_send_pdu_handle(conn->handle, CID_ATT_FIXED, true, req, sizeof(req));
+            break;
+        }
+        case 0x11: { /* Read By Group Type Response (Primary Services) */
+            if (len >= 2 && conn->gatt_state == 2) {
+                uint8_t entry_len = pdu[1];
+                uint16_t last_end = 0;
+                for (uint16_t off = 2; entry_len >= 6 && off + entry_len <= len; off += entry_len) {
+                    uint16_t sh = (uint16_t)pdu[off] | ((uint16_t)pdu[off + 1] << 8);
+                    uint16_t eh = (uint16_t)pdu[off + 2] | ((uint16_t)pdu[off + 3] << 8);
+                    last_end = eh;
+                    if (entry_len == 6) {
+                        uint16_t uuid16 = (uint16_t)pdu[off + 4] | ((uint16_t)pdu[off + 5] << 8);
+                        if (uuid16 == 0x1812) { /* HID Service (HOGP) */
+                            conn->hid_start_handle = sh;
+                            conn->hid_end_handle = eh;
+                        }
+                    }
+                }
+                if (conn->hid_start_handle != 0) {
+                    /* Find CCCD descriptors (UUID 0x2902) inside HID service via Find Information */
+                    conn->gatt_state = 3;
+                    conn->cccd_count = 0;
+                    conn->cccd_idx = 0;
+                    uint8_t req[5] = {
+                        0x04, /* Find Information Request */
+                        (uint8_t)(conn->hid_start_handle & 0xFF),
+                        (uint8_t)(conn->hid_start_handle >> 8),
+                        (uint8_t)(conn->hid_end_handle & 0xFF),
+                        (uint8_t)(conn->hid_end_handle >> 8)
+                    };
+                    l2cap_send_pdu_handle(conn->handle, CID_ATT_FIXED, true, req, sizeof(req));
+                } else if (last_end != 0 && last_end < 0xFFFF) {
+                    uint16_t next_start = (uint16_t)(last_end + 1);
+                    uint8_t req[7] = {
+                        0x10,
+                        (uint8_t)(next_start & 0xFF), (uint8_t)(next_start >> 8),
+                        0xFF, 0xFF, 0x00, 0x28
+                    };
+                    l2cap_send_pdu_handle(conn->handle, CID_ATT_FIXED, true, req, sizeof(req));
+                } else {
+                    conn->gatt_state = 5;
+                }
+            }
+            break;
+        }
+        case 0x05: { /* Find Information Response */
+            if (len >= 2 && conn->gatt_state == 3) {
+                uint8_t fmt = pdu[1]; /* 1 = 16-bit UUID (4 bytes/entry), 2 = 128-bit UUID (18 bytes/entry) */
+                uint8_t step = (fmt == 1) ? 4 : 18;
+                uint16_t last_h = 0;
+                for (uint16_t off = 2; off + step <= len; off += step) {
+                    uint16_t h = (uint16_t)pdu[off] | ((uint16_t)pdu[off + 1] << 8);
+                    last_h = h;
+                    if (fmt == 1) {
+                        uint16_t uuid16 = (uint16_t)pdu[off + 2] | ((uint16_t)pdu[off + 3] << 8);
+                        if (uuid16 == 0x2902 && conn->cccd_count < 8)
+                            conn->cccd_handles[conn->cccd_count++] = h;
+                    }
+                }
+                if (last_h != 0 && last_h < conn->hid_end_handle) {
+                    uint16_t next_h = (uint16_t)(last_h + 1);
+                    uint8_t req[5] = {
+                        0x04,
+                        (uint8_t)(next_h & 0xFF), (uint8_t)(next_h >> 8),
+                        (uint8_t)(conn->hid_end_handle & 0xFF),
+                        (uint8_t)(conn->hid_end_handle >> 8)
+                    };
+                    l2cap_send_pdu_handle(conn->handle, CID_ATT_FIXED, true, req, sizeof(req));
+                } else {
+                    conn->gatt_state = 4;
+                    ble_att_send_next_cccd(conn);
+                }
+            }
+            break;
+        }
+        case 0x13: { /* Write Response */
+            if (conn->gatt_state == 4)
+                ble_att_send_next_cccd(conn);
+            break;
+        }
+        case 0x01: { /* Error Response */
+            if (conn->gatt_state == 2) {
+                if (conn->hid_start_handle != 0) {
+                    conn->gatt_state = 3;
+                    uint8_t req[5] = {
+                        0x04,
+                        (uint8_t)(conn->hid_start_handle & 0xFF),
+                        (uint8_t)(conn->hid_start_handle >> 8),
+                        (uint8_t)(conn->hid_end_handle & 0xFF),
+                        (uint8_t)(conn->hid_end_handle >> 8)
+                    };
+                    l2cap_send_pdu_handle(conn->handle, CID_ATT_FIXED, true, req, sizeof(req));
+                } else {
+                    conn->gatt_state = 5;
+                }
+            } else if (conn->gatt_state == 3) {
+                conn->gatt_state = 4;
+                ble_att_send_next_cccd(conn);
+            } else if (conn->gatt_state == 4) {
+                ble_att_send_next_cccd(conn);
+            }
+            break;
+        }
+        case 0x1B: /* Handle Value Notification */
+        case 0x1D: { /* Handle Value Indication */
+            if (len >= 3) {
+                uint16_t attr_h = (uint16_t)pdu[1] | ((uint16_t)pdu[2] << 8);
+                const uint8_t *val = &pdu[3];
+                size_t val_len = (size_t)(len - 3);
+                if (op == 0x1D) {
+                    uint8_t cfm = 0x1E; /* Handle Value Confirmation */
+                    l2cap_send_pdu_handle(conn->handle, CID_ATT_FIXED, true, &cfm, 1);
+                }
+                if (bt_ble_notify_cb)
+                    bt_ble_notify_cb(conn->bdaddr, attr_h, val, val_len);
+                if (conn->hid_start_handle != 0 &&
+                    attr_h >= conn->hid_start_handle && attr_h <= conn->hid_end_handle) {
+                    aux_dispatch_hid_consumer_report(val, val_len);
+                }
+            }
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+static void handle_aux_classic_acl(struct bt_aux_conn *conn, uint16_t cid,
+                                   const uint8_t *payload, uint16_t len)
+{
+    if (cid == 0x0001) { /* L2CAP Signaling on aux Classic link */
+        size_t off = 0;
+        while (off + 4 <= len) {
+            uint8_t code = payload[off];
+            uint8_t ident = payload[off + 1];
+            uint16_t clen = (uint16_t)payload[off + 2] | ((uint16_t)payload[off + 3] << 8);
+            const uint8_t *d = &payload[off + 4];
+            if (off + 4 + clen > len)
+                break;
+            if (code == L2CAP_CONN_REQ && clen >= 4) {
+                uint16_t psm = (uint16_t)d[0] | ((uint16_t)d[1] << 8);
+                uint16_t scid = (uint16_t)d[2] | ((uint16_t)d[3] << 8);
+                uint16_t dcid = 0;
+                uint16_t result = 0x0002; /* PSM not supported */
+                if (psm == PSM_AVCTP) {
+                    dcid = CID_AVCTP_LOCAL;
+                    conn->cid_avctp_remote = scid;
+                    result = 0;
+                } else if (psm == PSM_HID_CTRL) {
+                    dcid = CID_HID_CTRL_LOCAL;
+                    conn->cid_hid_ctrl_remote = scid;
+                    result = 0;
+                } else if (psm == PSM_HID_INTR) {
+                    dcid = CID_HID_INTR_LOCAL;
+                    conn->cid_hid_intr_remote = scid;
+                    result = 0;
+                }
+                uint8_t rsp[12] = {
+                    L2CAP_CONN_RSP, ident, 8, 0,
+                    (uint8_t)(dcid & 0xFF), (uint8_t)(dcid >> 8),
+                    (uint8_t)(scid & 0xFF), (uint8_t)(scid >> 8),
+                    (uint8_t)(result & 0xFF), (uint8_t)(result >> 8),
+                    0, 0
+                };
+                l2cap_send_pdu_handle(conn->handle, 0x0001, false, rsp, sizeof(rsp));
+                if (result == 0) {
+                    uint8_t conf[12] = {
+                        L2CAP_CONF_REQ, l2cap_ident++, 8, 0,
+                        (uint8_t)(scid & 0xFF), (uint8_t)(scid >> 8),
+                        0, 0, 0x01, 0x02, 0x00, 0x02 /* MTU 512 */
+                    };
+                    l2cap_send_pdu_handle(conn->handle, 0x0001, false, conf, sizeof(conf));
+                }
+            } else if (code == L2CAP_CONF_REQ && clen >= 4) {
+                uint16_t dcid = (uint16_t)d[0] | ((uint16_t)d[1] << 8);
+                uint16_t rcid = (dcid == CID_AVCTP_LOCAL) ? conn->cid_avctp_remote :
+                                (dcid == CID_HID_CTRL_LOCAL) ? conn->cid_hid_ctrl_remote :
+                                (dcid == CID_HID_INTR_LOCAL) ? conn->cid_hid_intr_remote : 0;
+                if (rcid) {
+                    uint8_t rsp[10] = {
+                        L2CAP_CONF_RSP, ident, 6, 0,
+                        (uint8_t)(rcid & 0xFF), (uint8_t)(rcid >> 8),
+                        0, 0, 0, 0
+                    };
+                    l2cap_send_pdu_handle(conn->handle, 0x0001, false, rsp, sizeof(rsp));
+                }
+            } else if (code == L2CAP_DISCONN_REQ && clen >= 4) {
+                uint8_t rsp[8] = { L2CAP_DISCONN_RSP, ident, 4, 0, d[0], d[1], d[2], d[3] };
+                l2cap_send_pdu_handle(conn->handle, 0x0001, false, rsp, sizeof(rsp));
+            }
+            off += 4 + clen;
+        }
+    } else if (cid == CID_AVCTP_LOCAL && len >= 8) {
+        uint8_t avctp_hdr = payload[0];
+        if ((avctp_hdr & 0x02) == 0 && payload[5] == 0x7C) { /* PASS THROUGH */
+            uint8_t op_id = payload[6] & 0x7F;
+            bool released = (payload[6] & 0x80) != 0;
+            uint8_t rsp[8];
+            memcpy(rsp, payload, 8);
+            rsp[0] = (uint8_t)(avctp_hdr | 0x02);
+            rsp[3] = 0x09; /* ACCEPTED */
+            l2cap_send_pdu_handle(conn->handle, conn->cid_avctp_remote, false, rsp, 8);
+            if (!released && bt_cbs.on_avrcp_passthrough)
+                bt_cbs.on_avrcp_passthrough(op_id);
+        }
+    } else if (cid == CID_HID_INTR_LOCAL && len >= 2) {
+        /* HID Input Report: byte 0 = 0xA1 (DATA|INPUT), byte 1+ = report */
+        if (payload[0] == 0xA1)
+            aux_dispatch_hid_consumer_report(&payload[1], (size_t)(len - 1));
+    }
+}
+
+static struct y1_bt_ble_device *ble_find_or_create_device(const uint8_t bd[6], uint8_t addr_type)
+{
+    for (int i = 0; i < ble_num_devices; i++) {
+        if (memcmp(ble_devices[i].bdaddr, bd, 6) == 0)
+            return &ble_devices[i];
+    }
+    if (ble_num_devices >= Y1_BT_BLE_MAX_DEVICES)
+        return NULL;
+    struct y1_bt_ble_device *d = &ble_devices[ble_num_devices++];
+    memset(d, 0, sizeof(*d));
+    memcpy(d->bdaddr, bd, 6);
+    d->addr_type = addr_type;
+    d->handle = 0xFFFF;
+    snprintf(d->name, sizeof(d->name), "%02X:%02X:%02X:%02X:%02X:%02X",
+             bd[5], bd[4], bd[3], bd[2], bd[1], bd[0]);
+    return d;
+}
+
+static void parse_ble_ad_data(const uint8_t *ad, size_t len, struct y1_bt_ble_device *d)
+{
+    size_t pos = 0;
+    while (pos < len) {
+        uint8_t elen = ad[pos];
+        if (elen == 0 || pos + 1 + elen > len)
+            break;
+        uint8_t etype = ad[pos + 1];
+        if ((etype == 0x09 || etype == 0x08) && elen > 1) {
+            size_t copy_len = elen - 1;
+            if (copy_len >= sizeof(d->name))
+                copy_len = sizeof(d->name) - 1;
+            memcpy(d->name, &ad[pos + 2], copy_len);
+            d->name[copy_len] = '\0';
+        } else if ((etype == 0x02 || etype == 0x03) && elen >= 3) {
+            for (size_t i = 2; i + 1 <= elen; i += 2) {
+                uint16_t uuid16 = (uint16_t)ad[pos + i] | ((uint16_t)ad[pos + i + 1] << 8);
+                if (uuid16 == 0x1812)
+                    d->has_hid = true;
+            }
+        }
+        pos += 1 + elen;
+    }
+}
+
 static void handle_acl_packet(const uint8_t *pkt, size_t len)
 {
     /* pkt[0] == 0x02, pkt[1..2] == handle|flags, pkt[3..4] == acl_len, pkt[5..6] == l2cap_len, pkt[7..8] == cid */
     if (len < 9)
         return;
+    uint16_t handle    = ((uint16_t)pkt[1] | ((uint16_t)pkt[2] << 8)) & 0x0FFF;
     uint16_t l2cap_len = (uint16_t)pkt[5] | ((uint16_t)pkt[6] << 8);
     uint16_t cid       = (uint16_t)pkt[7] | ((uint16_t)pkt[8] << 8);
     if (len < (size_t)(9 + l2cap_len))
         l2cap_len = (uint16_t)(len - 9);
 
     const uint8_t *payload = &pkt[9];
+
+    /* Route auxiliary Classic/BLE connections separately from primary A2DP audio link */
+    if (handle != acl_handle) {
+        struct bt_aux_conn *aux = aux_conn_find_by_handle(handle);
+        if (aux) {
+            if (aux->is_le) {
+                if (cid == CID_ATT_FIXED)
+                    handle_ble_att_pdu(aux, payload, l2cap_len);
+            } else {
+                handle_aux_classic_acl(aux, cid, payload, l2cap_len);
+            }
+        }
+        return;
+    }
     if (cid == 0x0001) {
         handle_l2cap_sig(payload, l2cap_len);
     } else if (cid == CID_SDP_LOCAL) {
@@ -2670,13 +3244,28 @@ static void handle_hci_event(const uint8_t *pkt, size_t len)
         case 0x03: /* Connection Complete */ {
             if (plen >= 11) {
                 uint8_t status = p[0];
-                uint16_t handle = (uint16_t)p[1] | ((uint16_t)p[2] << 8);
+                uint16_t handle = ((uint16_t)p[1] | ((uint16_t)p[2] << 8)) & 0x0FFF;
                 const uint8_t *bd = &p[3];
+                if (status == 0x00 && acl_handle != 0xFFFF) {
+                    /* Primary audio link is already active: register as auxiliary multi-device connection */
+                    pthread_mutex_lock(&bt_mtx);
+                    struct y1_bt_device *d = find_or_create_device(bd);
+                    const char *name = d ? d->name : NULL;
+                    if (d) d->connected = true;
+                    struct bt_aux_conn *aux = aux_conn_alloc(handle, bd, false, 0, name);
+                    pthread_mutex_unlock(&bt_mtx);
+                    if (aux) {
+                        char msg[96];
+                        snprintf(msg, sizeof(msg), "Aux ACL Connected handle=0x%04X (%s)\n", handle, aux->name);
+                        bt_log(msg);
+                    }
+                    break;
+                }
                 if (status == 0x00) {
                     bool initiated = avdtp_initiator;
                     reset_bt_session();
                     avdtp_initiator = initiated;
-                    acl_handle = handle & 0x0FFF;
+                    acl_handle = handle;
                     acl_connect_ms = bt_monotonic_ms();
                     if (!bt_receiver_mode) {
                         /* Disable Page/Inquiry Scan while connected to headphones to stop
@@ -2732,6 +3321,61 @@ static void handle_hci_event(const uint8_t *pkt, size_t len)
             break;
         }
 
+        case 0x3E: /* HCI LE Meta Event */ {
+            if (plen < 1)
+                break;
+            uint8_t subevt = p[0];
+            if (subevt == 0x01 && plen >= 19) { /* LE Connection Complete */
+                uint8_t status = p[1];
+                uint16_t handle = ((uint16_t)p[2] | ((uint16_t)p[3] << 8)) & 0x0FFF;
+                uint8_t addr_type = p[5];
+                const uint8_t *bd = &p[6];
+                ble_connecting = false;
+                if (status == 0x00) {
+                    pthread_mutex_lock(&bt_mtx);
+                    struct y1_bt_ble_device *d = ble_find_or_create_device(bd, addr_type);
+                    const char *name = d ? d->name : NULL;
+                    if (d) {
+                        d->connected = true;
+                        d->handle = handle;
+                    }
+                    struct bt_aux_conn *aux = aux_conn_alloc(handle, bd, true, addr_type, name);
+                    pthread_mutex_unlock(&bt_mtx);
+                    if (aux) {
+                        char msg[96];
+                        snprintf(msg, sizeof(msg), "[bt-y1] BLE Connected handle=0x%04X (%s)\n", handle, aux->name);
+                        bt_log(msg);
+                        ble_gatt_start_discovery(aux);
+                    }
+                } else {
+                    char msg[64];
+                    snprintf(msg, sizeof(msg), "[bt-y1] BLE Connection failed status=0x%02X\n", status);
+                    bt_log(msg);
+                }
+            } else if (subevt == 0x02 && plen >= 2) { /* LE Advertising Report */
+                uint8_t num_reports = p[1];
+                size_t off = 2;
+                pthread_mutex_lock(&bt_mtx);
+                for (uint8_t i = 0; i < num_reports && off + 10 <= plen; i++) {
+                    uint8_t addr_type = p[off + 1];
+                    const uint8_t *bd = &p[off + 2];
+                    uint8_t data_len = p[off + 8];
+                    if (off + 9 + data_len + 1 > plen)
+                        break;
+                    int8_t rssi = (int8_t)p[off + 9 + data_len];
+                    struct y1_bt_ble_device *d = ble_find_or_create_device(bd, addr_type);
+                    if (d) {
+                        d->rssi = rssi;
+                        if (data_len > 0)
+                            parse_ble_ad_data(&p[off + 9], data_len, d);
+                    }
+                    off += 10 + data_len;
+                }
+                pthread_mutex_unlock(&bt_mtx);
+            }
+            break;
+        }
+
         case 0x2C: /* Synchronous Connection Complete */ {
             if (plen >= 17) {
                 uint8_t status = p[0];
@@ -2756,6 +3400,31 @@ static void handle_hci_event(const uint8_t *pkt, size_t len)
                     bt_log("[bt-y1] SCO Voice link disconnected\n");
                     break;
                 }
+                pthread_mutex_lock(&bt_mtx);
+                struct bt_aux_conn *aux = aux_conn_find_by_handle(disc_h);
+                if (aux) {
+                    uint8_t aux_bd[6];
+                    bool was_le = aux->is_le;
+                    memcpy(aux_bd, aux->bdaddr, 6);
+                    aux->active = false;
+                    if (was_le) {
+                        for (int i = 0; i < ble_num_devices; i++) {
+                            if (memcmp(ble_devices[i].bdaddr, aux_bd, 6) == 0) {
+                                ble_devices[i].connected = false;
+                                ble_devices[i].handle = 0xFFFF;
+                            }
+                        }
+                    } else {
+                        for (int i = 0; i < bt_num_devices; i++) {
+                            if (memcmp(bt_devices[i].bdaddr, aux_bd, 6) == 0)
+                                bt_devices[i].connected = false;
+                        }
+                    }
+                    pthread_mutex_unlock(&bt_mtx);
+                    bt_log(was_le ? "[bt-y1] BLE device disconnected\n" : "[bt-y1] Aux Classic device disconnected\n");
+                    break;
+                }
+                pthread_mutex_unlock(&bt_mtx);
             }
             reset_bt_session();
             sbc_is_xq = false;
@@ -3172,6 +3841,12 @@ static bool mt6572_bt_hw_open_and_init(void)
 
     static const uint8_t evt_mask[8] = { 0xFF, 0xFF, 0xFB, 0xFF, 0x07, 0xF8, 0xBF, 0x3D };
     run_cmd_sync(0x0C01, evt_mask, 8);    /* HCI_Set_Event_Mask */
+
+    /* Enable Bluetooth 4.0 Low Energy (BLE) Host Support & LE Event Mask */
+    static const uint8_t le_host_sup[2] = { 0x01, 0x00 };
+    run_cmd_sync(0x0C6D, le_host_sup, 2); /* HCI_Write_LE_Host_Support */
+    static const uint8_t le_evt_mask[8] = { 0x1F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+    run_cmd_sync(0x2001, le_evt_mask, 8); /* HCI_LE_Set_Event_Mask */
 
     if (hci_send_cmd(0x1005, NULL, 0) == 0) { /* HCI_Read_Buffer_Size */
         uint8_t bbuf[64];
@@ -4045,6 +4720,68 @@ void y1_bt_update_metadata(const char *title, const char *artist,
         send_avrcp_vendor_response(request, 0x0D, 0x31, params,
                                    sizeof(params));
     }
+
+    if (avrcp_pos_notify_pending && cid_avctp_remote != 0 &&
+        (track_changed || position_ms >= avrcp_last_notified_pos_ms + 1000 ||
+         position_ms + 1000 <= avrcp_last_notified_pos_ms))
+    {
+        uint8_t request[5] = { 0 };
+        uint8_t params[5] = {
+            0x05,
+            (uint8_t)(position_ms >> 24), (uint8_t)(position_ms >> 16),
+            (uint8_t)(position_ms >> 8),  (uint8_t)position_ms
+        };
+        request[0] = (uint8_t)((avrcp_pos_notify_label & 0x0F) << 4);
+        request[4] = avrcp_pos_notify_subunit;
+        avrcp_pos_notify_pending = false;
+        avrcp_last_notified_pos_ms = position_ms;
+        send_avrcp_vendor_response(request, 0x0D, 0x31, params,
+                                   sizeof(params));
+    }
+}
+
+void y1_bt_set_volume_callback(void (*cb)(uint8_t abs_vol))
+{
+    pthread_mutex_lock(&bt_mtx);
+    bt_vol_cb = cb;
+    pthread_mutex_unlock(&bt_mtx);
+}
+
+uint8_t y1_bt_get_absolute_volume(void)
+{
+    pthread_mutex_lock(&bt_mtx);
+    uint8_t vol = avrcp_abs_volume & 0x7F;
+    pthread_mutex_unlock(&bt_mtx);
+    return vol;
+}
+
+bool y1_bt_has_absolute_volume(void)
+{
+    return avrcp_remote_vol_supported && (cid_avctp_remote != 0);
+}
+
+bool y1_bt_set_absolute_volume(uint8_t abs_vol)
+{
+    uint8_t vol = abs_vol & 0x7F;
+    pthread_mutex_lock(&bt_mtx);
+    avrcp_abs_volume = vol;
+    pthread_mutex_unlock(&bt_mtx);
+
+    if (cid_avctp_remote == 0)
+        return false;
+
+    if (avrcp_vol_notify_pending) {
+        uint8_t request[5] = { 0 };
+        uint8_t params[2] = { 0x0D, vol };
+        request[0] = (uint8_t)((avrcp_vol_notify_label & 0x0F) << 4);
+        request[4] = avrcp_vol_notify_subunit;
+        avrcp_vol_notify_pending = false;
+        send_avrcp_vendor_response(request, 0x0D, 0x31, params, sizeof(params));
+    }
+
+    if (!bt_receiver_mode)
+        return avrcp_send_set_absolute_volume(vol);
+    return true;
 }
 
 bool y1_bt_a2dp_is_streaming(void)
@@ -4253,4 +4990,236 @@ ssize_t y1_bt_read_mic_pcm(void *out_buf, size_t max_bytes)
         return (ssize_t)(frames_read * 2 * sizeof(int16_t));
 
     return 0;
+}
+
+/* ============================================================================
+ * Public Multi-Device & BLE (Bluetooth 4.0 LE) APIs
+ * ============================================================================ */
+
+int y1_bt_get_connected_devices(struct y1_bt_conn_info *out_conns, int max_conns)
+{
+    if (!out_conns || max_conns <= 0)
+        return 0;
+
+    int count = 0;
+    pthread_mutex_lock(&bt_mtx);
+    if (acl_handle != 0xFFFF && count < max_conns) {
+        memset(&out_conns[count], 0, sizeof(out_conns[count]));
+        memcpy(out_conns[count].bdaddr, active_bdaddr, 6);
+        strncpy(out_conns[count].name, connected_name, sizeof(out_conns[count].name) - 1);
+        out_conns[count].handle = acl_handle;
+        out_conns[count].is_le = false;
+        out_conns[count].is_audio = true;
+        count++;
+    }
+    for (int i = 0; i < Y1_BT_MAX_CONNECTIONS && count < max_conns; i++) {
+        if (!aux_conns[i].active)
+            continue;
+        memset(&out_conns[count], 0, sizeof(out_conns[count]));
+        memcpy(out_conns[count].bdaddr, aux_conns[i].bdaddr, 6);
+        strncpy(out_conns[count].name, aux_conns[i].name, sizeof(out_conns[count].name) - 1);
+        out_conns[count].handle = aux_conns[i].handle;
+        out_conns[count].is_le = aux_conns[i].is_le;
+        out_conns[count].addr_type = aux_conns[i].addr_type;
+        out_conns[count].is_audio = false;
+        count++;
+    }
+    pthread_mutex_unlock(&bt_mtx);
+    return count;
+}
+
+int y1_bt_get_connected_count(void)
+{
+    int count = 0;
+    pthread_mutex_lock(&bt_mtx);
+    if (acl_handle != 0xFFFF)
+        count++;
+    for (int i = 0; i < Y1_BT_MAX_CONNECTIONS; i++) {
+        if (aux_conns[i].active)
+            count++;
+    }
+    pthread_mutex_unlock(&bt_mtx);
+    return count;
+}
+
+int y1_bt_connect_aux_device(const uint8_t bdaddr[6])
+{
+    if (!bdaddr || stpbt_fd < 0)
+        return -1;
+    uint8_t cmd[13];
+    memcpy(&cmd[0], bdaddr, 6);
+    cmd[6]  = 0x18; cmd[7]  = 0xCC; /* Packet type: DM1/DH1/DM3/DH3/DM5/DH5 */
+    cmd[8]  = 0x02;                 /* Page Scan Repetition Mode R2 */
+    cmd[9]  = 0x00;                 /* Reserved */
+    cmd[10] = 0x00; cmd[11] = 0x00; /* Clock offset */
+    cmd[12] = 0x01;                 /* Allow role switch */
+    return hci_send_cmd(0x0405, cmd, sizeof(cmd)); /* HCI_Create_Connection */
+}
+
+void y1_bt_disconnect_device(const uint8_t bdaddr[6])
+{
+    if (!bdaddr || stpbt_fd < 0)
+        return;
+
+    uint16_t h = 0xFFFF;
+    pthread_mutex_lock(&bt_mtx);
+    if (acl_handle != 0xFFFF && memcmp(active_bdaddr, bdaddr, 6) == 0) {
+        h = acl_handle;
+    } else {
+        struct bt_aux_conn *aux = aux_conn_find_by_bdaddr(bdaddr);
+        if (aux)
+            h = aux->handle;
+    }
+    pthread_mutex_unlock(&bt_mtx);
+
+    if (h != 0xFFFF) {
+        uint8_t disc[3] = {
+            (uint8_t)(h & 0xFF), (uint8_t)(h >> 8), 0x13 /* Remote User Terminated */
+        };
+        hci_send_cmd(0x0406, disc, sizeof(disc));
+    }
+}
+
+int y1_bt_ble_start_scan(void)
+{
+    if (stpbt_fd < 0)
+        return -1;
+
+    pthread_mutex_lock(&bt_mtx);
+    /* Preserve already-connected BLE devices, clear stale scan entries */
+    int kept = 0;
+    for (int i = 0; i < ble_num_devices; i++) {
+        if (ble_devices[i].connected) {
+            if (kept != i)
+                ble_devices[kept] = ble_devices[i];
+            kept++;
+        }
+    }
+    ble_num_devices = kept;
+    pthread_mutex_unlock(&bt_mtx);
+
+    /* HCI_LE_Set_Scan_Parameters (0x200B): Active scan (0x01), interval 60ms (0x0060), window 30ms (0x0030) */
+    uint8_t params[7] = { 0x01, 0x60, 0x00, 0x30, 0x00, 0x00, 0x00 };
+    hci_send_cmd(0x200B, params, sizeof(params));
+
+    /* HCI_LE_Set_Scan_Enable (0x200C): Enable = 1, Filter_Duplicates = 1 */
+    uint8_t en[2] = { 0x01, 0x01 };
+    int rc = hci_send_cmd(0x200C, en, sizeof(en));
+    if (rc == 0)
+        ble_scanning = true;
+    return rc;
+}
+
+void y1_bt_ble_stop_scan(void)
+{
+    if (stpbt_fd < 0)
+        return;
+    uint8_t dis[2] = { 0x00, 0x00 };
+    hci_send_cmd(0x200C, dis, sizeof(dis));
+    ble_scanning = false;
+}
+
+bool y1_bt_ble_is_scanning(void)
+{
+    return ble_scanning;
+}
+
+int y1_bt_ble_get_devices(struct y1_bt_ble_device *out_devs, int max_devs)
+{
+    if (!out_devs || max_devs <= 0)
+        return 0;
+    pthread_mutex_lock(&bt_mtx);
+    int n = ble_num_devices < max_devs ? ble_num_devices : max_devs;
+    if (n > 0)
+        memcpy(out_devs, ble_devices, (size_t)n * sizeof(*out_devs));
+    pthread_mutex_unlock(&bt_mtx);
+    return n;
+}
+
+int y1_bt_ble_connect(const uint8_t bdaddr[6], uint8_t addr_type)
+{
+    if (!bdaddr || stpbt_fd < 0)
+        return -1;
+
+    if (ble_scanning)
+        y1_bt_ble_stop_scan();
+
+    memcpy(ble_connecting_bdaddr, bdaddr, 6);
+    ble_connecting_addr_type = addr_type;
+    ble_connecting = true;
+
+    /* HCI_LE_Create_Connection (0x200D) */
+    uint8_t cmd[25] = {
+        0x60, 0x00,       /* LE_Scan_Interval: 60ms */
+        0x30, 0x00,       /* LE_Scan_Window: 30ms */
+        0x00,             /* Initiator_Filter_Policy: Use Peer Address */
+        addr_type,        /* Peer_Address_Type */
+        bdaddr[0], bdaddr[1], bdaddr[2], bdaddr[3], bdaddr[4], bdaddr[5],
+        0x00,             /* Own_Address_Type: Public */
+        0x18, 0x00,       /* Conn_Interval_Min: 30ms */
+        0x28, 0x00,       /* Conn_Interval_Max: 50ms */
+        0x00, 0x00,       /* Conn_Latency: 0 */
+        0xC8, 0x00,       /* Supervision_Timeout: 2000ms */
+        0x00, 0x00,       /* Minimum_CE_Length */
+        0x00, 0x00        /* Maximum_CE_Length */
+    };
+    return hci_send_cmd(0x200D, cmd, sizeof(cmd));
+}
+
+void y1_bt_ble_disconnect(const uint8_t bdaddr[6])
+{
+    y1_bt_disconnect_device(bdaddr);
+}
+
+bool y1_bt_ble_gatt_write(const uint8_t bdaddr[6], uint16_t handle,
+                          const uint8_t *data, size_t len, bool without_response)
+{
+    if (!bdaddr || !data || len == 0 || len > 180)
+        return false;
+
+    uint16_t conn_h = 0xFFFF;
+    pthread_mutex_lock(&bt_mtx);
+    struct bt_aux_conn *aux = aux_conn_find_by_bdaddr(bdaddr);
+    if (aux && aux->is_le)
+        conn_h = aux->handle;
+    pthread_mutex_unlock(&bt_mtx);
+
+    if (conn_h == 0xFFFF)
+        return false;
+
+    uint8_t pdu[184];
+    pdu[0] = without_response ? 0x52 : 0x12; /* Write Command vs Write Request */
+    pdu[1] = (uint8_t)(handle & 0xFF);
+    pdu[2] = (uint8_t)(handle >> 8);
+    memcpy(&pdu[3], data, len);
+    return l2cap_send_pdu_handle(conn_h, CID_ATT_FIXED, true, pdu, (uint16_t)(3 + len)) == 0;
+}
+
+bool y1_bt_ble_gatt_read(const uint8_t bdaddr[6], uint16_t handle)
+{
+    if (!bdaddr)
+        return false;
+
+    uint16_t conn_h = 0xFFFF;
+    pthread_mutex_lock(&bt_mtx);
+    struct bt_aux_conn *aux = aux_conn_find_by_bdaddr(bdaddr);
+    if (aux && aux->is_le)
+        conn_h = aux->handle;
+    pthread_mutex_unlock(&bt_mtx);
+
+    if (conn_h == 0xFFFF)
+        return false;
+
+    uint8_t pdu[3] = { 0x0A, (uint8_t)(handle & 0xFF), (uint8_t)(handle >> 8) };
+    return l2cap_send_pdu_handle(conn_h, CID_ATT_FIXED, true, pdu, sizeof(pdu)) == 0;
+}
+
+void y1_bt_set_ble_notify_callback(void (*cb)(const uint8_t bdaddr[6],
+                                              uint16_t handle,
+                                              const uint8_t *data,
+                                              size_t len))
+{
+    pthread_mutex_lock(&bt_mtx);
+    bt_ble_notify_cb = cb;
+    pthread_mutex_unlock(&bt_mtx);
 }

@@ -1010,7 +1010,7 @@ static void ensure_ftu_html_file(int is_update_mode)
 
     const char *target_url = is_update_mode
         ? "https://norocoral.github.io/y1/update/sdcard"
-        : "https://norocoral.github.io/y1/setup/sdcard";
+        : "https://norocoral.github.io/y1/setup/sdcard?from=y1";
     const char *title = is_update_mode ? "Nugget Y1 Update" : "Nugget Y1 Setup";
     const char *mode_str = is_update_mode ? "update" : "setup";
 
@@ -1063,7 +1063,7 @@ static void ensure_ftu_html_file(int is_update_mode)
         sync();
         log_line(is_update_mode
                  ? "Created !! START !!.html for Update Mode (https://norocoral.github.io/y1/update/sdcard).\n"
-                 : "Created !! START !!.html for Setup Mode (https://norocoral.github.io/y1/setup/sdcard).\n");
+                 : "Created !! START !!.html for Setup Mode (https://norocoral.github.io/y1/setup/sdcard?from=y1).\n");
     }
 }
 

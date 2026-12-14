@@ -12,6 +12,7 @@ Detailed subsystem specifications, developer manuals, and reverse engineering no
 - **[iPod 5.5G USB Mode & Sync Engine](docs/IPOD_SYNC.md)** ([한국어](docs/kr/IPOD_SYNC.md)): Complete guide to on-device bidirectional iTunes ↔ Rockbox sync, Apple 5.5G hardware spoofing, TagCache .tcd generation, .ithmb artwork extraction, video DB, and turbo lock.
 - **[Modular Build System Guide](docs/BUILD_GUIDE.md)** ([한국어](docs/kr/BUILD_GUIDE.md)): Decoupled architecture, Terminal GUI (`--gui`), `build.conf` reference, CLI flags, standalone SDK builds, and flashing instructions.
 - **[`liby1` Developer Manual & API Guide](docs/LIBY1_GUIDE.md)** ([한국어](docs/kr/LIBY1_GUIDE.md)): Complete C API documentation for display, audio, input, power, CPU, FM radio, and USB gadget.
+- **[Applets & SimpleApplet API Guide](docs/APPLETS.md)** ([한국어](docs/kr/APPLETS.md)): Manifest specification (`APPLET_MANIFEST.NUG`), in-process `dlopen` `.so` plugin ABI (`simple_applet.h`), out-of-process `exec` Applets, and examples.
 - **[System Architecture](docs/ARCHITECTURE.md)** ([한국어](docs/kr/ARCHITECTURE.md)): Component diagrams, boot sequence flow, storage hierarchy (`.system` vs `.rockbox`), and HAL mapping.
 - **[Technical Findings](docs/TECHNICAL_FINDINGS.md)** ([한국어](docs/kr/TECHNICAL_FINDINGS.md)): Reverse-engineered hardware interfaces, EAC audio driver, PMIC registers, power tuning, input quirks, and boot latency analysis.
 - **[Audio Subsystem](docs/AUDIO_SUBSYSTEM.md)** ([한국어](docs/kr/AUDIO_SUBSYSTEM.md)): `/dev/eac` interface, bit-perfect 44.1/48kHz playback, pop elimination, and gain staging.
@@ -78,17 +79,63 @@ All system, hardware, and developer files live in `/mnt/sdcard/.system/` (symlin
 ```text
 /mnt/sdcard/
 |-- .system/                      # System & hardware SDK files
+|   |-- configapp/                # ConfigApp binary, fonts, SVG & 152x152 PNG icons
 |   |-- lib/                      # liby1.so, liby1video.so
 |   |-- include/                  # liby1.h
-|   |-- bin/                      # ffmpeg
+|   |-- bin/                      # ffmpeg, wpa_supplicant
 |   |-- bt/                       # Bluetooth modules & firmware
 |   |-- bt_paired.dat             # Paired devices database
 |   |-- ramdisk_android.cpio.gz   # Stock Android ramdisk for dual-boot
 |   |-- y1_debug.txt              # Hardware diagnostic log
 |   `-- app                       # Optional standalone user executable
-|-- .rockbox/                     # Rockbox binary, codecs, themes, fonts
+|-- .rockbox/                     # Rockbox Software (APP_MANIFEST.NUG + APP_ICN.PNG)
+|-- .meui/                        # MeUI Software (APP_MANIFEST.NUG + APP_ICN.PNG)
+|-- .applet/                      # Applets launched alongside ConfigApp & Software
+|   |-- browser/                  # WPE WebKit Browser (APPLET_MANIFEST.NUG + APPLET_ICN.PNG)
+|   |-- file_browser/             # File Browser (SimpleApplet API)
+|   `-- wifi_transfer/            # Wi-Fi Transfer HTTP server (SimpleApplet API)
 `-- Videos/
 ```
+
+---
+
+## Software & Applet Manifest Specification
+
+ConfigApp strictly requires a manifest file to detect installed **Software** and **Applets**.
+
+### Software (`APP_MANIFEST.NUG` + `APP_ICN.PNG`)
+- **Location:** `/mnt/sdcard/.<name>/` (e.g. `/mnt/sdcard/.meui/`, `/mnt/sdcard/.rockbox/`)
+- **Icon:** `APP_ICN.PNG` (`152×152` PNG, rounded-square style)
+- **Lifecycle:** Exclusive foreground application (switching Software closes the currently running Software).
+- **Format (`key=value`):**
+  ```ini
+  name=MeUI
+  name_ko=MeUI
+  id=meui
+  version=1.0.0
+  exec=meui
+  icon=APP_ICN.PNG
+  description=Modern media player for Y1
+  description_ko=Y1용 모던 미디어 플레이어
+  ```
+
+### Applets (`APPLET_MANIFEST.NUG` + `APPLET_ICN.PNG`)
+- **Location:** `/mnt/sdcard/.applet/<name>/` (e.g. `/mnt/sdcard/.applet/browser/`, `/mnt/sdcard/.applet/file_browser/`, `/mnt/sdcard/.applet/wifi_transfer/`)
+- **Icon:** `APPLET_ICN.PNG` (`152×152` PNG, circular style)
+- **Two Execution Modes:**
+  1. **In-Process SimpleApplet (`plugin=<name>.so`)** — Loaded directly inside ConfigApp via `dlopen()` using the [SimpleApplet ABI](applets/sdk/simple_applet.h) (`y1_applet_register`). Shares ConfigApp's renderer, fonts, Lucide icons, theme, language, modals, and slide transitions (~15–25 KB per `.so`). Used by **File Browser** and **Wi-Fi Transfer**.
+  2. **Out-of-Process Applet (`exec=<binary>`)** — Launched via `fork()`/`execv()` with `Y1_APPLET_HOST=configapp` while ConfigApp stays alive in the background (`waitpid()`), ideal for complex isolated runtimes like the WPE WebKit **Browser**.
+- **Format (`key=value`):**
+  ```ini
+  name=File Browser
+  name_ko=파일 탐색기
+  id=file_browser
+  version=1.0.0
+  plugin=file_browser.so
+  icon=APPLET_ICN.PNG
+  description=Browse, view & manage SD card files
+  description_ko=SD 카드 파일 탐색, 보기 및 관리
+  ```
 
 ---
 

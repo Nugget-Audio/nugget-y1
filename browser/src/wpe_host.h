@@ -2,6 +2,7 @@
 #define Y1_WPE_HOST_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -36,7 +37,43 @@ void y1_wpe_host_reload(void);
 void y1_wpe_host_go_back(void);
 void y1_wpe_host_go_forward(void);
 void y1_wpe_host_adjust_zoom(float delta);
+void y1_wpe_host_set_zoom(float zoom);
 void y1_wpe_host_send_key(enum y1_browser_key key);
+void y1_wpe_host_send_keysym(uint32_t keysym, uint32_t hw_code);
+void y1_wpe_host_send_pointer_move(int x, int y, uint32_t buttons_mask);
+void y1_wpe_host_send_pointer_button(int x, int y, uint32_t button, bool pressed, uint32_t buttons_mask);
+void y1_wpe_host_send_pointer_wheel(int x, int y, int delta_y);
+
+void y1_wpe_host_sync_storage(void);
+void y1_wpe_host_clear_page_cookies(void);
+void y1_wpe_host_clear_cache(void);
+
+struct y1_browser_perms {
+    bool allow_js;
+    bool allow_popups;
+    bool allow_geolocation;
+    bool allow_media;
+    bool allow_notifications;
+};
+
+struct y1_browser_a11y {
+    int  min_font_size;   /* 0, 10, 12, 14, 16, 18, 20 */
+    bool high_contrast;
+    bool force_dark_pages;
+    bool spatial_nav;
+};
+
+void y1_wpe_host_set_dark_theme(bool dark);
+void y1_wpe_host_apply_perms(const struct y1_browser_perms *perms);
+void y1_wpe_host_apply_a11y(const struct y1_browser_a11y *a11y);
+
+typedef void (*y1_web_text_input_cb)(const char *current_value);
+typedef void (*y1_web_visited_cb)(const char *title, const char *url);
+
+void y1_wpe_host_set_callbacks(y1_web_text_input_cb on_text_input,
+                               y1_web_visited_cb on_visited);
+void y1_wpe_host_probe_text_input(void);
+void y1_wpe_host_commit_text_input(const char *text, bool submit_form);
 
 const struct y1_browser_state *y1_wpe_host_get_state(void);
 

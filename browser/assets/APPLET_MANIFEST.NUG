@@ -1,0 +1,9 @@
+# Nugget Y1 Applet Manifest
+name=Browser
+name_ko=브라우저
+id=browser
+version=1.0.0
+exec=launch
+icon=APPLET_ICN.PNG
+description=WPE WebKit web browser
+description_ko=WPE WebKit 웹 브라우저

@@ -1135,6 +1135,12 @@ if [[ "$PACKAGE_SDCARD" -eq 1 ]]; then
         fi
     fi
 
+    # Stage static ARM wpa_supplicant (nl80211 + wext) into /.system/bin/wpa_supplicant
+    if [[ -f "$SCRIPT_DIR/tools/wpa_supplicant" ]]; then
+        cp -f "$SCRIPT_DIR/tools/wpa_supplicant" "$SD_STAGE/.system/bin/wpa_supplicant"
+        chmod +x "$SD_STAGE/.system/bin/wpa_supplicant"
+    fi
+
     # Stage raw splash screens into /.system/
     shopt -s nullglob
     RAW_ASSETS=("$ROOTFS_DIR"/etc/*.raw)
@@ -1185,7 +1191,15 @@ EOF_SD_VER
         chmod +x "$SD_STAGE/.meui/meui"
     fi
 
-    # Build and stage standalone Y1 Web Browser into /.browser/ (incremental + parallel)
+    # Build and stage SimpleApplet-based Applets into /.applet/<name>/
+    for applet_dir in "$SCRIPT_DIR"/applets/*; do
+        if [[ -f "$applet_dir/Makefile" ]]; then
+            make -C "$applet_dir" -j"${JOBS:-$(nproc)}" CROSS_COMPILE="$CROSS_COMPILE" \
+                STAGE_DIR="$SD_STAGE" stage
+        fi
+    done
+
+    # Build and stage Y1 Web Browser Applet into /.applet/browser/ (incremental + parallel)
     if [[ "$BUILD_BROWSER" -eq 1 && -f "$SCRIPT_DIR/browser/Makefile" ]]; then
         if [[ ! -f "$SCRIPT_DIR/browser/third_party/wpe_arm/lib/libWPEWebKit-2.0.so" ]]; then
             echo "[*] WPE WebKit sysroot not found; building via Buildroot..."
@@ -1193,7 +1207,7 @@ EOF_SD_VER
         fi
         make -C "$SCRIPT_DIR/browser" -j"${JOBS:-$(nproc)}" CROSS_COMPILE="$CROSS_COMPILE" \
             STAGE_DIR="$SD_STAGE" USE_WPE=1 stage
-        chmod +x "$SD_STAGE/.browser/browser"
+        chmod +x "$SD_STAGE/.applet/browser/browser" "$SD_STAGE/.applet/browser/launch"
     fi
 
     # Stage optional custom standalone C application binary at /.system/app
@@ -1249,12 +1263,18 @@ EOF_SYSINFO
             -R .note.gnu.build-id \
             "$SD_STAGE/.rockbox/rockbox"
         chmod +x "$SD_STAGE/.rockbox/rockbox"
+        if [[ -f "$SCRIPT_DIR/tools/rockbox_manifest/APP_MANIFEST.NUG" ]]; then
+            cp "$SCRIPT_DIR/tools/rockbox_manifest/APP_MANIFEST.NUG" "$SD_STAGE/.rockbox/APP_MANIFEST.NUG"
+        fi
+        if [[ -f "$SCRIPT_DIR/tools/rockbox_manifest/APP_ICN.PNG" ]]; then
+            cp "$SCRIPT_DIR/tools/rockbox_manifest/APP_ICN.PNG" "$SD_STAGE/.rockbox/APP_ICN.PNG"
+        fi
 
         cd "$SD_STAGE"
-        zip -u -q "$SD_STAGE/rockbox_sdcard.zip" .rockbox/rockbox
+        zip -u -q "$SD_STAGE/rockbox_sdcard.zip" .rockbox/rockbox .rockbox/APP_MANIFEST.NUG .rockbox/APP_ICN.PNG
         ZIP_EXTRAS=(.system Videos iPod_Control Playlists)
         [[ -d "$SD_STAGE/.meui" ]] && ZIP_EXTRAS+=(.meui)
-        [[ -d "$SD_STAGE/.browser" ]] && ZIP_EXTRAS+=(.browser)
+        [[ -d "$SD_STAGE/.applet" ]] && ZIP_EXTRAS+=(.applet)
         zip -u -q -r "$SD_STAGE/rockbox_sdcard.zip" "${ZIP_EXTRAS[@]}"
         mv -f "$SD_STAGE/rockbox_sdcard.zip" "$SCRIPT_DIR/rockbox_sdcard.zip"
         cd "$SCRIPT_DIR"
@@ -1264,7 +1284,7 @@ EOF_SYSINFO
         cd "$SD_STAGE"
         ZIP_EXTRAS=(.system Videos iPod_Control Playlists)
         [[ -d "$SD_STAGE/.meui" ]] && ZIP_EXTRAS+=(.meui)
-        [[ -d "$SD_STAGE/.browser" ]] && ZIP_EXTRAS+=(.browser)
+        [[ -d "$SD_STAGE/.applet" ]] && ZIP_EXTRAS+=(.applet)
         zip -q -r "$SD_STAGE/y1_sdcard.zip" "${ZIP_EXTRAS[@]}"
         mv -f "$SD_STAGE/y1_sdcard.zip" "$SCRIPT_DIR/y1_sdcard.zip"
         cd "$SCRIPT_DIR"

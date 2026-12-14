@@ -36,6 +36,8 @@ stage: $(TARGET)
 	cp $(TARGET) $(STAGE_DIR)/.meui/meui
 	cp assets/fonts/*.ttf $(STAGE_DIR)/.meui/fonts/
 	cp assets/icons/*.svg $(STAGE_DIR)/.meui/icons/
+	cp assets/APP_MANIFEST.NUG $(STAGE_DIR)/.meui/APP_MANIFEST.NUG
+	cp assets/APP_ICN.PNG $(STAGE_DIR)/.meui/APP_ICN.PNG
 
 clean:
 	rm -rf build

@@ -321,9 +321,9 @@ static void poll_iface_telemetry(void)
     snprintf(connected_ssid, sizeof(connected_ssid), "%s", essid);
     connected_rssi = rssi;
     if (wifi_target_enabled && wifi_state != Y1_WIFI_STATE_SCANNING && wifi_state != Y1_WIFI_STATE_CONNECTING) {
-        if (essid[0] && ip_buf[0])
+        if (ip_buf[0])
             wifi_state = Y1_WIFI_STATE_CONNECTED;
-        else if (wifi_state == Y1_WIFI_STATE_CONNECTED && !essid[0])
+        else if (wifi_state == Y1_WIFI_STATE_CONNECTED && !ip_buf[0])
             wifi_state = Y1_WIFI_STATE_DISCONNECTED;
     }
     for (int i = 0; i < g_net_count; i++) {
@@ -480,8 +480,34 @@ static const char *find_wpa_supplicant(void)
     return NULL;
 }
 
+static bool is_iface_running(void)
+{
+    int sock = socket(AF_INET, SOCK_DGRAM, 0);
+    if (sock < 0) return false;
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", WIFI_IFNAME);
+    bool running = false;
+    if (ioctl(sock, SIOCGIFFLAGS, &ifr) == 0)
+        running = ((ifr.ifr_flags & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING));
+    close(sock);
+    return running;
+}
+
+static void ensure_nsswitch_conf(void)
+{
+    if (access("/etc/nsswitch.conf", R_OK) != 0) {
+        FILE *f = fopen("/etc/nsswitch.conf", "w");
+        if (f) {
+            fprintf(f, "hosts: files dns\n");
+            fclose(f);
+        }
+    }
+}
+
 static void ensure_udhcpc_script(void)
 {
+    ensure_nsswitch_conf();
     const char *path = "/tmp/y1_udhcpc.sh";
     FILE *f = fopen(path, "w");
     if (!f) return;
@@ -501,6 +527,8 @@ static void ensure_udhcpc_script(void)
         "    for d in $dns; do\n"
         "      echo \"nameserver $d\" >> /etc/resolv.conf\n"
         "    done\n"
+        "    echo \"nameserver 1.1.1.1\" >> /etc/resolv.conf\n"
+        "    echo \"nameserver 8.8.8.8\" >> /etc/resolv.conf\n"
         "    ;;\n"
         "esac\n");
     fclose(f);
@@ -513,7 +541,10 @@ static void perform_connect(const char *ssid, const char *psk)
     ensure_udhcpc_script();
 
     const char *wpa = find_wpa_supplicant();
+    bool associated = false;
     if (wpa) {
+        if (access("/dev/random", F_OK) != 0)
+            mknod("/dev/random", S_IFCHR | 0666, makedev(1, 8));
         mkdir("/tmp/wpa_ctrl", 0777);
         FILE *f = fopen(WIFI_WPA_CONF, "w");
         if (f) {
@@ -521,6 +552,7 @@ static void perform_connect(const char *ssid, const char *psk)
             fprintf(f, "    ssid=\"%s\"\n", ssid);
             fprintf(f, "    scan_ssid=1\n");
             if (psk && psk[0]) {
+                fprintf(f, "    key_mgmt=WPA-PSK\n");
                 fprintf(f, "    psk=\"%s\"\n", psk);
             } else {
                 fprintf(f, "    key_mgmt=NONE\n");
@@ -529,22 +561,20 @@ static void perform_connect(const char *ssid, const char *psk)
             fclose(f);
         }
         char cmd[256];
-        snprintf(cmd, sizeof(cmd), "%s -B -Dwext -i%s -c%s >/dev/null 2>&1",
+        snprintf(cmd, sizeof(cmd), "%s -B -Dnl80211,wext -i%s -c%s >/tmp/y1_wpa.log 2>&1",
                  wpa, WIFI_IFNAME, WIFI_WPA_CONF);
-        if (system(cmd) != 0) {
-            snprintf(cmd, sizeof(cmd), "%s -B -Dnl80211 -i%s -c%s >/dev/null 2>&1",
-                     wpa, WIFI_IFNAME, WIFI_WPA_CONF);
-            (void)!system(cmd);
-        }
-        /* Wait for WEXT association before running DHCP */
-        for (int w = 0; w < 20; w++) {
+        (void)!system(cmd);
+        /* Wait up to 15s for association (check both WEXT ESSID and nl80211 IFF_RUNNING carrier) */
+        for (int w = 0; w < 30; w++) {
             usleep(500000);
             poll_iface_telemetry();
-            if (connected_ssid[0])
+            if (connected_ssid[0] || is_iface_running()) {
+                associated = true;
                 break;
+            }
         }
-    } else {
-        /* Fallback WEXT open/WEP association when wpa_supplicant is absent */
+    } else if (!psk || !psk[0]) {
+        /* Fallback WEXT open association when wpa_supplicant is absent */
         int sock = socket(AF_INET, SOCK_DGRAM, 0);
         if (sock >= 0) {
             struct iwreq wrq;
@@ -556,20 +586,44 @@ static void perform_connect(const char *ssid, const char *psk)
             ioctl(sock, SIOCSIWESSID, &wrq);
             close(sock);
         }
+        for (int w = 0; w < 10; w++) {
+            usleep(400000);
+            poll_iface_telemetry();
+            if (connected_ssid[0]) {
+                associated = true;
+                break;
+            }
+        }
+    } else {
+        pthread_mutex_lock(&wifi_mtx);
+        snprintf(wifi_last_err, sizeof(wifi_last_err), "wpa_supplicant missing");
+        pthread_mutex_unlock(&wifi_mtx);
+        return;
     }
 
-    char dhcp_cmd[160];
-    snprintf(dhcp_cmd, sizeof(dhcp_cmd),
-             "/bin/busybox udhcpc -i %s -s /tmp/y1_udhcpc.sh -n -q -t 8 >/dev/null 2>&1",
-             WIFI_IFNAME);
-    (void)!system(dhcp_cmd);
-    poll_iface_telemetry();
+    if (associated) {
+        char dhcp_cmd[160];
+        snprintf(dhcp_cmd, sizeof(dhcp_cmd),
+                 "/bin/busybox udhcpc -i %s -s /tmp/y1_udhcpc.sh -n -q -t 6 -T 2 >/dev/null 2>&1",
+                 WIFI_IFNAME);
+        (void)!system(dhcp_cmd);
+        poll_iface_telemetry();
+    }
 }
 
 static void *wifi_worker_thread(void *arg)
 {
     (void)arg;
-    bool hw_on = false;
+    bool hw_on = (access("/sys/class/net/wlan0", F_OK) == 0);
+    if (hw_on) {
+        poll_iface_telemetry();
+        pthread_mutex_lock(&wifi_mtx);
+        if (connected_ip[0] || is_iface_running()) {
+            wifi_target_enabled = true;
+            wifi_state = connected_ip[0] ? Y1_WIFI_STATE_CONNECTED : Y1_WIFI_STATE_DISCONNECTED;
+        }
+        pthread_mutex_unlock(&wifi_mtx);
+    }
 
     while (1) {
         pthread_mutex_lock(&wifi_mtx);
@@ -665,10 +719,15 @@ static void *wifi_worker_thread(void *arg)
         if (do_conn && c_ssid[0]) {
             pthread_mutex_lock(&wifi_mtx);
             wifi_state = Y1_WIFI_STATE_CONNECTING;
+            wifi_last_err[0] = '\0';
             pthread_mutex_unlock(&wifi_mtx);
             perform_connect(c_ssid, c_psk);
             pthread_mutex_lock(&wifi_mtx);
-            if (!connected_ip[0])
+            if (connected_ip[0])
+                wifi_state = Y1_WIFI_STATE_CONNECTED;
+            else if (wifi_last_err[0])
+                wifi_state = Y1_WIFI_STATE_ERROR;
+            else
                 wifi_state = Y1_WIFI_STATE_DISCONNECTED;
             pthread_mutex_unlock(&wifi_mtx);
         }

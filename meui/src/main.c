@@ -31,6 +31,7 @@ enum screen_id {
     SCR_COVERFLOW,
     SCR_SONGS,
     SCR_ARTISTS,
+    SCR_ARTIST_ALBUMS,
     SCR_ALBUMS,
     SCR_PLAYLISTS,
     SCR_FAV_RATINGS,
@@ -338,6 +339,10 @@ static int  *g_filter_indices = NULL;
 static int   g_filter_count = 0;
 static int   g_filter_cap = 0;
 static bool  g_filter_is_album = false;
+static struct ipod_group *g_artist_album_groups = NULL;
+static int   g_artist_album_count = 0;
+static int   g_artist_album_cap = 0;
+static char  g_artist_album_artist[96] = "";
 
 static void reset_filter_list(void)
 {
@@ -761,6 +766,15 @@ static void bt_on_avrcp(uint8_t op_id)
     g_bt_avrcp_op = op_id;
 }
 
+static void bt_on_abs_volume(uint8_t abs_vol)
+{
+    int pct = ((int)abs_vol * 100 + 63) / 127;
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    player_set_volume(pct);
+    g_vol_hud_until_ms = now_ms() + 1500;
+}
+
 static void init_bluetooth_callbacks(void)
 {
     static const struct y1_bt_callbacks cbs = {
@@ -772,6 +786,7 @@ static void init_bluetooth_callbacks(void)
     };
     y1_bt_init();
     y1_bt_set_callbacks(&cbs);
+    y1_bt_set_volume_callback(bt_on_abs_volume);
 }
 
 static void refresh_bt_sublist(void)
@@ -826,7 +841,8 @@ static int meui_abc_bucket(const char *s, char *out_lbl, size_t lbl_sz)
 static bool screen_is_abc_sortable(enum screen_id scr)
 {
     return (scr == SCR_SONGS || scr == SCR_ARTISTS || scr == SCR_ALBUMS ||
-            scr == SCR_COVERFLOW || scr == SCR_FILTERED_SONGS || scr == SCR_PLAYLISTS);
+            scr == SCR_ARTIST_ALBUMS || scr == SCR_COVERFLOW ||
+            scr == SCR_FILTERED_SONGS || scr == SCR_PLAYLISTS);
 }
 
 static const char *list_item_sort_name(int idx)
@@ -837,6 +853,8 @@ static const char *list_item_sort_name(int idx)
         return g_db.tracks[g_filter_indices[idx]].title;
     if (g_screen == SCR_ARTISTS && idx < g_db.artist_count)
         return g_db.artists[idx].name;
+    if (g_screen == SCR_ARTIST_ALBUMS && idx < g_artist_album_count)
+        return g_artist_album_groups[idx].name;
     if ((g_screen == SCR_ALBUMS || g_screen == SCR_COVERFLOW) && idx < g_db.album_count)
         return g_db.albums[idx].name;
     if (g_screen == SCR_PLAYLISTS && idx < g_db.playlist_count)
@@ -1247,6 +1265,12 @@ static void load_library_with_ui(bool initial_boot)
     }
     y1_ipod_native_invalidate();
 
+    free(g_artist_album_groups);
+    g_artist_album_groups = NULL;
+    g_artist_album_count = 0;
+    g_artist_album_cap = 0;
+    g_artist_album_artist[0] = '\0';
+
     bool cancelled = false;
     g_scan_last_draw_ms = 0;
     ipod_db_load(&g_db, g_use_ipod_db != 0,
@@ -1383,6 +1407,103 @@ static void open_album_tracks(const char *album_name)
     for (int i = 0; i < g_db.track_count; i++) {
         const char *a = g_db.tracks[i].album[0] ? g_db.tracks[i].album : "Unknown Album";
         if (strcasecmp(a, album_name) == 0) push_filter_index(i);
+    }
+    if (g_filter_count > 1)
+        qsort(g_filter_indices, (size_t)g_filter_count, sizeof(int), cmp_filter_track_num);
+    push_screen(SCR_FILTERED_SONGS);
+}
+
+static int find_album_group_index(const char *album_name)
+{
+    int lo = 0;
+    int hi = g_db.album_count;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        int cmp = strcasecmp(g_db.albums[mid].name, album_name);
+        if (cmp == 0) return mid;
+        if (cmp < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    return -1;
+}
+
+static int cmp_ipod_group_name(const void *a, const void *b)
+{
+    const struct ipod_group *ga = (const struct ipod_group *)a;
+    const struct ipod_group *gb = (const struct ipod_group *)b;
+    return strcasecmp(ga->name, gb->name);
+}
+
+static bool build_artist_album_list(const char *artist_name)
+{
+    free(g_artist_album_groups);
+    g_artist_album_groups = NULL;
+    g_artist_album_count = 0;
+    g_artist_album_cap = 0;
+    snprintf(g_artist_album_artist, sizeof(g_artist_album_artist), "%s", artist_name);
+
+    if (g_db.album_count <= 0) return true;
+
+    int *album_map = malloc(sizeof(int) * (size_t)g_db.album_count);
+    if (!album_map) return false;
+    for (int i = 0; i < g_db.album_count; i++)
+        album_map[i] = -1;
+
+    for (int i = 0; i < g_db.track_count; i++) {
+        const struct ipod_track *tr = &g_db.tracks[i];
+        const char *track_artist = tr->artist[0] ? tr->artist : "Unknown Artist";
+        if (strcasecmp(track_artist, artist_name) != 0) continue;
+
+        const char *album_name = tr->album[0] ? tr->album : "Unknown Album";
+        int album_idx = find_album_group_index(album_name);
+        if (album_idx < 0) continue;
+
+        int artist_album_idx = album_map[album_idx];
+        if (artist_album_idx < 0) {
+            if (g_artist_album_count >= g_artist_album_cap) {
+                int new_cap = g_artist_album_cap > 0 ? g_artist_album_cap * 2 : 8;
+                if (new_cap > g_db.album_count) new_cap = g_db.album_count;
+                struct ipod_group *groups = realloc(
+                    g_artist_album_groups, sizeof(struct ipod_group) * (size_t)new_cap);
+                if (!groups) {
+                    free(album_map);
+                    free(g_artist_album_groups);
+                    g_artist_album_groups = NULL;
+                    g_artist_album_count = 0;
+                    g_artist_album_cap = 0;
+                    return false;
+                }
+                g_artist_album_groups = groups;
+                g_artist_album_cap = new_cap;
+            }
+            artist_album_idx = g_artist_album_count++;
+            album_map[album_idx] = artist_album_idx;
+            g_artist_album_groups[artist_album_idx] = g_db.albums[album_idx];
+            g_artist_album_groups[artist_album_idx].track_count = 0;
+            g_artist_album_groups[artist_album_idx].first_track_idx = i;
+        }
+        g_artist_album_groups[artist_album_idx].track_count++;
+    }
+
+    free(album_map);
+    if (g_artist_album_count > 1)
+        qsort(g_artist_album_groups, (size_t)g_artist_album_count,
+              sizeof(struct ipod_group), cmp_ipod_group_name);
+    return true;
+}
+
+static void open_artist_album_tracks(const char *album_name)
+{
+    snprintf(g_filter_title, sizeof(g_filter_title), "%s", album_name);
+    reset_filter_list();
+    g_filter_is_album = true;
+    for (int i = 0; i < g_db.track_count; i++) {
+        const struct ipod_track *tr = &g_db.tracks[i];
+        const char *track_artist = tr->artist[0] ? tr->artist : "Unknown Artist";
+        const char *track_album = tr->album[0] ? tr->album : "Unknown Album";
+        if (strcasecmp(track_artist, g_artist_album_artist) == 0 &&
+            strcasecmp(track_album, album_name) == 0)
+            push_filter_index(i);
     }
     if (g_filter_count > 1)
         qsort(g_filter_indices, (size_t)g_filter_count, sizeof(int), cmp_filter_track_num);
@@ -1797,6 +1918,7 @@ static int current_list_count(void)
     if (g_screen == SCR_VIDEOS) return videos_count();
     if (g_screen == SCR_SONGS) return g_db.track_count;
     if (g_screen == SCR_ARTISTS) return g_db.artist_count;
+    if (g_screen == SCR_ARTIST_ALBUMS) return g_artist_album_count;
     if (g_screen == SCR_ALBUMS) return g_db.album_count;
     if (g_screen == SCR_PLAYLISTS) return g_db.playlist_count;
     if (g_screen == SCR_FAV_RATINGS) return NUM_FAV_RATING_ITEMS;
@@ -1823,6 +1945,7 @@ static void render_list_screen(const struct player_status *st, int ox)
     const char *hdr = TR_ID(STR_SONGS);
     const char *ico = "music";
     if (g_screen == SCR_ARTISTS) { hdr = TR_ID(STR_ARTISTS); ico = "user"; }
+    else if (g_screen == SCR_ARTIST_ALBUMS) { hdr = g_artist_album_artist; ico = "disc-3"; }
     else if (g_screen == SCR_ALBUMS) { hdr = TR_ID(STR_ALBUMS); ico = "disc-3"; }
     else if (g_screen == SCR_PLAYLISTS) { hdr = TR_ID(STR_PLAYLISTS); ico = "list-music"; }
     else if (g_screen == SCR_FAV_RATINGS) { hdr = TR("Ratings", "별점"); ico = "heart"; }
@@ -1926,11 +2049,14 @@ static void render_list_screen(const struct player_status *st, int ox)
                 int dw = gfx_text_width(dstr, 19.0f, UI_FONT_SEMIBOLD);
                 gfx_draw_text(x + w - 14 - dw, y + 23, dstr, 19.0f, UI_FONT_SEMIBOLD, COL_TEXT_MUTED);
             }
-        } else if (g_screen == SCR_ARTISTS || g_screen == SCR_ALBUMS) {
-            const struct ipod_group *g = (g_screen == SCR_ARTISTS) ? &g_db.artists[idx] : &g_db.albums[idx];
+        } else if (g_screen == SCR_ARTISTS || g_screen == SCR_ALBUMS ||
+                   g_screen == SCR_ARTIST_ALBUMS) {
+            const struct ipod_group *g = g_screen == SCR_ARTISTS ? &g_db.artists[idx] :
+                g_screen == SCR_ARTIST_ALBUMS ? &g_artist_album_groups[idx] : &g_db.albums[idx];
             int text_x = x + 52;
             char sub[96] = "";
-            if (g_screen == SCR_ALBUMS && g->first_track_idx >= 0 && g->first_track_idx < g_db.track_count) {
+            if ((g_screen == SCR_ALBUMS || g_screen == SCR_ARTIST_ALBUMS) &&
+                g->first_track_idx >= 0 && g->first_track_idx < g_db.track_count) {
                 const struct ipod_track *ft = &g_db.tracks[g->first_track_idx];
                 const struct art_bitmap *art = album_art_get_for_track(ft);
                 if (art) {
@@ -3486,6 +3612,8 @@ static void handle_short_select(const struct player_status *st)
         }
     } else if (g_screen == SCR_COVERFLOW || g_screen == SCR_ALBUMS) {
         open_album_tracks(g_db.albums[g_list_sel].name);
+    } else if (g_screen == SCR_ARTIST_ALBUMS) {
+        open_artist_album_tracks(g_artist_album_groups[g_list_sel].name);
     } else if (g_screen == SCR_SONGS) {
         if (y1_bt_is_receiver_mode()) y1_bt_set_receiver_mode(false);
         play_all_tracks(g_list_sel);
@@ -3503,13 +3631,11 @@ static void handle_short_select(const struct player_status *st)
         push_screen(SCR_NOW_PLAYING);
     } else if (g_screen == SCR_ARTISTS) {
         const char *name = g_db.artists[g_list_sel].name;
-        snprintf(g_filter_title, sizeof(g_filter_title), "%s", name);
-        reset_filter_list();
-        for (int i = 0; i < g_db.track_count; i++) {
-            const char *a = g_db.tracks[i].artist[0] ? g_db.tracks[i].artist : "Unknown Artist";
-            if (strcasecmp(a, name) == 0) push_filter_index(i);
+        if (build_artist_album_list(name)) {
+            push_screen(SCR_ARTIST_ALBUMS);
+        } else {
+            show_toast(TR("Unable to load artist albums", "아티스트 앨범을 불러올 수 없습니다"), 1600);
         }
-        push_screen(SCR_FILTERED_SONGS);
     } else if (g_screen == SCR_PLAYLISTS) {
         const struct ipod_playlist *pl = &g_db.playlists[g_list_sel];
         snprintf(g_filter_title, sizeof(g_filter_title), "%s", pl->name);
@@ -4640,6 +4766,7 @@ int main(void)
     player_shutdown();
     ipod_db_free(&g_db);
     free(g_filter_indices);
+    free(g_artist_album_groups);
     free(g_fav_flags);
     gfx_shutdown();
     y1_shutdown();

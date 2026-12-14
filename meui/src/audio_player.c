@@ -1392,19 +1392,32 @@ void player_set_volume(int vol_pct)
     pthread_mutex_lock(&g_mtx);
     if (vol_pct < 0) vol_pct = 0;
     if (vol_pct > 100) vol_pct = 100;
+    bool changed = (g_volume_pct != vol_pct);
     g_volume_pct = vol_pct;
     apply_hw_volume(g_volume_pct);
     pthread_mutex_unlock(&g_mtx);
+    if (changed && y1_bt_is_connected()) {
+        uint8_t abs_vol = (uint8_t)((vol_pct * 127 + 50) / 100);
+        if (abs_vol != y1_bt_get_absolute_volume())
+            y1_bt_set_absolute_volume(abs_vol);
+    }
 }
 
 void player_adjust_volume(int delta_pct)
 {
     pthread_mutex_lock(&g_mtx);
+    int old_vol = g_volume_pct;
     g_volume_pct += delta_pct;
     if (g_volume_pct < 0) g_volume_pct = 0;
     if (g_volume_pct > 100) g_volume_pct = 100;
+    int new_vol = g_volume_pct;
     apply_hw_volume(g_volume_pct);
     pthread_mutex_unlock(&g_mtx);
+    if (new_vol != old_vol && y1_bt_is_connected()) {
+        uint8_t abs_vol = (uint8_t)((new_vol * 127 + 50) / 100);
+        if (abs_vol != y1_bt_get_absolute_volume())
+            y1_bt_set_absolute_volume(abs_vol);
+    }
 }
 
 void player_set_shuffle(bool on)

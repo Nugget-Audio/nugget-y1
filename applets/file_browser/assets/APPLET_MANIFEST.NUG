@@ -1,0 +1,9 @@
+# Nugget Y1 Applet Manifest (In-Process SimpleApplet Plugin)
+name=File Browser
+name_ko=파일 탐색기
+id=file_browser
+version=1.0.0
+plugin=file_browser.so
+icon=APPLET_ICN.PNG
+description=Browse, view & manage SD card files
+description_ko=SD 카드 파일 탐색, 보기 및 관리

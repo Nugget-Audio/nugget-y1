@@ -24,7 +24,7 @@ Nugget for Y1은 Innioasis Y1 디지털 오디오 플레이어를 위한 오픈 
 | 키 잠금 (HOLD) | 없음 | Rockbox 키 잠금 | Rockbox 키 잠금 (MENU 더블 클릭 토글, 홀드 라이트, 잠금 백라이트 규칙, 예외 키 설정) |
 | USB 모드 | MTP / 안드로이드 USB 대용량 저장소 | MTP / 안드로이드 USB 대용량 저장소 (OS 경유) | USB 대용량 저장소 및 선택적 Apple iPod 5.5세대 에뮬레이션 (`ipod_vpd.ko`, 기본 비활성화) |
 | iTunes 연동 | 없음 | 없음 | 선택적 `iTunesDB` / `ArtworkDB` / `.ithmb` TagCache 및 재생목록 파싱, `Play Counts` / `OTGPlaylistInfo` 기록 |
-| 듀얼 부팅 | 순정 OS 단일 부팅 | 안드로이드 앱 | 부팅 시 **ConfigApp** (`--bootmenu`) 실행 (숨김 폴더 앱 자동 탐색, 안드로이드 전환, USB, 시리얼 터미널, Wi-Fi/BT, SD 미인식 시 텍스트 GUI 지원) |
+| 듀얼 부팅 | 순정 OS 단일 부팅 | 안드로이드 앱 | 부팅 시 **ConfigApp** (`--bootmenu`) 실행 (**소프트웨어** `APP_MANIFEST.NUG`/`APP_ICN.PNG`, **애플릿** `/mnt/sdcard/.applet/[name]` `APPLET_MANIFEST.NUG`/`APPLET_ICN.PNG`, **설정** 목록, 안드로이드 전환, USB, 시리얼 터미널, Wi-Fi/BT, SD 미인식 시 텍스트 GUI 지원) |
 
 ---
 
@@ -34,6 +34,7 @@ Nugget for Y1은 Innioasis Y1 디지털 오디오 플레이어를 위한 오픈 
 - [iPod 5.5G USB 모드 및 iTunes 연동](docs/kr/IPOD_SYNC.md): `ipod_vpd.ko` EVPD 스푸핑, `iTunesDB` TagCache 로드, `.ithmb` 앨범아트 디코딩, `Play Counts`/`OTGPlaylistInfo` 기록 및 USB 가젯 구성.
 - [기술 분석 결과](docs/kr/TECHNICAL_FINDINGS.md): 하드웨어 인터페이스, `/dev/eac` 오디오 드라이버, PMIC 레지스터, 전력 튜닝, 부팅 측정 결과 및 입력 이벤트 동작.
 - [시스템 아키텍처](docs/kr/ARCHITECTURE.md): 아키텍처 블록 다이어그램, 부팅 시퀀스, 스토리지 레이아웃 및 HAL 매핑.
+- [애플릿 및 SimpleApplet API](docs/kr/APPLETS.md): `APPLET_MANIFEST.NUG` / `APPLET_ICN.PNG` 사양, 인프로세스 `.so` SimpleApplet 플러그인 ABI 및 내장 애플릿(Browser, File Browser, Wi-Fi Transfer).
 - [오디오 서브시스템](docs/kr/AUDIO_SUBSYSTEM.md): MediaTek EAC 드라이버, 팝 노이즈 완화, 클록 전환 및 게인 스테이징.
 - [전원 관리](docs/kr/POWER_MANAGEMENT.md): 절전/wakelock 처리, CPU 주파수 거버너, 코어 핫플러그 및 Always-On Display (AOD).
 
@@ -94,15 +95,12 @@ sudo apt install -y build-essential gcc-arm-linux-gnueabihf python3 python3-pip 
 내부 eMMC의 안드로이드 파티션(`SYSTEM`, `DATA`, `CACHE`)을 변경하지 않고 유지하므로 안드로이드와 듀얼 부팅이 가능합니다:
 
 - **ConfigApp (`--bootmenu` 및 Rockbox `메인 메뉴 -> 시스템 -> 시스템 설정`):**
-  - 기존 Bootpick 메뉴를 대체하는 라이트 테마 네이티브 C UI(`/.system/configapp/configapp`, 한국어/영어 전환, 12시간제 시계)입니다.
-  - **지원 페이지:**
-    - **실행(Launch)** — SD 카드의 숨김 폴더(폴더명에 `.` 포함 및 내부에 실행 파일이 있는 앱) 자동 탐색 및 순정 안드로이드 전환.
-    - **시스템 상태**, **화면 및 진동**, **CPU 및 전력**, **날짜 및 시간**(12시간제 시계 및 RTC).
-    - **블루투스** (`y1_bt_*`) 및 **Wi-Fi** (`y1_wifi_*`, `wlan_mt6582.ko` / `mtk_wmt_wifi.ko` / `/dev/wmtWifi` 기반).
-    - **USB 및 저장소** (USB 대용량 저장소, iPod 5.5세대 모드, 성능 튜닝).
-    - **시리얼 터미널** (`/dev/ttyGS0` 및 `/dev/ttyGS1` 듀얼 USB ACM 루트 셸).
-    - **디버그 정보** (ConfigApp UI 내 실시간 하드웨어 정보 표시 및 `debuginfo*.txt` 저장).
-    - **시스템 및 전원** (언어 전환, 디버그 로그) 및 **종료 / 전원 끄기** (앱 종료, 재부팅, 전원 끄기).
+  - 기존 Bootpick 메뉴를 대체하는 네이티브 C UI(`/.system/configapp/configapp`, 한국어/영어 전환, 12시간제 시계)입니다.
+  - **메인 메뉴:**
+    - **소프트웨어 (Software)** — `APP_MANIFEST.NUG` 매니페스트와 `APP_ICN.PNG`(`152×152`) 아이콘을 포함한 SD 카드의 소프트웨어 폴더(`.rockbox`, `.meui` 등)를 감지하며 순정 안드로이드 전환을 지원합니다.
+    - **애플릿 (Applets)** — `/mnt/sdcard/.applet/[name]/` 경로에서 `APPLET_MANIFEST.NUG` 매니페스트와 `APPLET_ICN.PNG`(`152×152`) 아이콘을 포함한 애플릿(예: `/mnt/sdcard/.applet/browser` WPE WebKit 브라우저)을 실행합니다. 애플릿은 ConfigApp을 백그라운드에 유지한 채 실행되므로, 기존 소프트웨어(MeUI / Rockbox)가 실행 중인 상태에서도 함께 사용할 수 있습니다.
+    - **설정 (Settings)** — 모든 시스템 및 하드웨어 설정을 목록 형태로 제공합니다: **시스템 상태**, **화면 및 진동**, **클릭휠**, **CPU 및 전력**, **날짜 및 시간**, **블루투스**, **Wi-Fi**, **USB 및 저장소**, **시리얼 터미널**, **디버그 정보**, **시스템 및 전원**.
+    - **종료 / 전원 끄기** — 이전 앱 복귀, 실행 중인 앱 종료, 재부팅, 전원 끄기.
   - **SD 카드 미인식 폴백:** 부팅 시 MicroSD 카드가 없으면 PID 1 `/init`이 3가지 항목(**USB**, **Serial Console**, **Shut Down**)의 기본 텍스트 GUI를 표시합니다.
   - **하드웨어 강제 진입:** 부팅 중 **MENU** 버튼을 누르고 있으면 설정과 무관하게 ConfigApp(`--bootmenu`)이 표시됩니다.
 - **Rockbox 화면 및 절전 설정:**

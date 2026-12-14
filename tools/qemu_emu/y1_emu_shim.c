@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <spawn.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
 #include <sys/vfs.h>
@@ -221,6 +222,58 @@ int open(const char *pathname, int flags, ...)
 int __open_2(const char *pathname, int flags)
 {
     return open(pathname, flags);
+}
+
+#if !defined(_FILE_OFFSET_BITS) || _FILE_OFFSET_BITS != 64
+int open64(const char *pathname, int flags, ...)
+{
+    mode_t mode = 0;
+    if (flags & O_CREAT) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+        return open(pathname, flags, mode);
+    }
+    return open(pathname, flags);
+}
+
+int __open64_2(const char *pathname, int flags)
+{
+    return open(pathname, flags);
+}
+#endif
+
+int execve(const char *pathname, char *const argv[], char *const envp[])
+{
+    static int (*real_execve)(const char *, char *const[], char *const[]) = NULL;
+    if (!real_execve)
+        real_execve = dlsym(RTLD_NEXT, "execve");
+    char mapped[512];
+    if (pathname && strncmp(pathname, "/usr/libexec/wpe-webkit-2.0/", 28) == 0) {
+        snprintf(mapped, sizeof(mapped), "/tmp/y1_wpe_libexec/%s", pathname + 28);
+        pathname = mapped;
+    }
+    return real_execve(pathname, argv, envp);
+}
+
+int posix_spawn(pid_t *pid, const char *path,
+                const posix_spawn_file_actions_t *file_actions,
+                const posix_spawnattr_t *attrp,
+                char *const argv[], char *const envp[])
+{
+    static int (*real_posix_spawn)(pid_t *, const char *,
+                                   const posix_spawn_file_actions_t *,
+                                   const posix_spawnattr_t *,
+                                   char *const[], char *const[]) = NULL;
+    if (!real_posix_spawn)
+        real_posix_spawn = dlsym(RTLD_NEXT, "posix_spawn");
+    char mapped[512];
+    if (path && strncmp(path, "/usr/libexec/wpe-webkit-2.0/", 28) == 0) {
+        snprintf(mapped, sizeof(mapped), "/tmp/y1_wpe_libexec/%s", path + 28);
+        path = mapped;
+    }
+    return real_posix_spawn(pid, path, file_actions, attrp, argv, envp);
 }
 
 ssize_t write(int fd, const void *buf, size_t count)
@@ -517,3 +570,14 @@ int ioctl(int fd, unsigned long request, ...)
     }
     return real_ioctl(fd, request, arg);
 }
+
+#if !defined(_TIME_BITS) || _TIME_BITS != 64
+int __ioctl_time64(int fd, unsigned long request, ...)
+{
+    va_list ap;
+    va_start(ap, request);
+    void *arg = va_arg(ap, void *);
+    va_end(ap);
+    return ioctl(fd, request, arg);
+}
+#endif

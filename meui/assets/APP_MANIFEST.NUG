@@ -1,0 +1,9 @@
+# Nugget Y1 Software Manifest
+name=MeUI
+name_ko=MeUI
+id=meui
+version=1.0.0
+exec=meui
+icon=APP_ICN.PNG
+description=Modern media player for Y1
+description_ko=Y1용 모던 미디어 플레이어

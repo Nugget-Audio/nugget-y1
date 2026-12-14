@@ -12,6 +12,7 @@
 - **[iPod 5.5G USB 모드 및 동기화 엔진](docs/kr/IPOD_SYNC.md)** ([English](docs/IPOD_SYNC.md)): 기기 자체 온디바이스 양방향 iTunes ↔ Rockbox 동기화, Apple 5.5G 하드웨어 스푸핑, TagCache .tcd 생성, .ithmb 앨범아트 추출, 비디오 DB 및 듀얼코어 터보 잠금 안내.
 - **[모듈식 빌드 시스템 가이드](docs/kr/BUILD_GUIDE.md)** ([English](docs/BUILD_GUIDE.md)): 분리형 아키텍처, 터미널 그래픽 메뉴(`--gui`), `build.conf` 설정 레퍼런스, 명령행 플래그, 독립형 SDK 빌드 및 플래시 절차.
 - **[`liby1` 개발자 매뉴얼 및 API 가이드](docs/kr/LIBY1_GUIDE.md)** ([English](docs/LIBY1_GUIDE.md)): 디스플레이, 오디오, 입력, 전원, CPU, FM 라디오, USB 가젯을 제어하는 전체 C API 레퍼런스.
+- **[애플릿 및 SimpleApplet API 가이드](docs/kr/APPLETS.md)** ([English](docs/APPLETS.md)): `APPLET_MANIFEST.NUG` 사양, 인프로세스 `dlopen` `.so` 플러그인 ABI (`simple_applet.h`), 독립 프로세스 `exec` 애플릿 및 예제.
 - **[시스템 아키텍처](docs/kr/ARCHITECTURE.md)** ([English](docs/ARCHITECTURE.md)): 구성 요소 다이어그램, 부팅 시퀀스 흐름, 스토리지 계층 구조(`.system` vs `.rockbox`) 및 HAL 매핑.
 - **[기술 분석 결과](docs/kr/TECHNICAL_FINDINGS.md)** ([English](docs/TECHNICAL_FINDINGS.md)): 리버스 엔지니어링된 하드웨어 인터페이스, EAC 오디오 드라이버, PMIC 레지스터, 전력 튜닝, 입력 특이사항 및 부팅 지연 시간 분석.
 - **[오디오 서브시스템](docs/kr/AUDIO_SUBSYSTEM.md)** ([English](docs/AUDIO_SUBSYSTEM.md)): `/dev/eac` 인터페이스, 비트 퍼펙트 44.1/48kHz 재생, 팝 노이즈 제거 및 게인 스테이징.
@@ -78,17 +79,63 @@ sudo apt install -y build-essential gcc-arm-linux-gnueabihf g++-arm-linux-gnueab
 ```text
 /mnt/sdcard/
 |-- .system/                      # 시스템 및 하드웨어 SDK 파일
+|   |-- configapp/                # ConfigApp 바이너리, 글꼴, SVG 및 152x152 PNG 아이콘
 |   |-- lib/                      # liby1.so, liby1video.so
 |   |-- include/                  # liby1.h
-|   |-- bin/                      # ffmpeg
+|   |-- bin/                      # ffmpeg, wpa_supplicant
 |   |-- bt/                       # 블루투스 커널 모듈 및 펌웨어
 |   |-- bt_paired.dat             # 페어링 기기 데이터베이스
 |   |-- ramdisk_android.cpio.gz   # 듀얼 부팅용 안드로이드 램디스크
 |   |-- y1_debug.txt              # 하드웨어 진단 로그
 |   `-- app                       # 부팅 시 실행 가능한 독립형 애플리케이션
-|-- .rockbox/                     # Rockbox 바이너리, 코덱, 테마, 글꼴
+|-- .rockbox/                     # Rockbox 소프트웨어 (APP_MANIFEST.NUG + APP_ICN.PNG)
+|-- .meui/                        # MeUI 소프트웨어 (APP_MANIFEST.NUG + APP_ICN.PNG)
+|-- .applet/                      # ConfigApp 및 소프트웨어와 함께 실행되는 애플릿
+|   |-- browser/                  # WPE WebKit 브라우저 (APPLET_MANIFEST.NUG + APPLET_ICN.PNG)
+|   |-- file_browser/             # 파일 탐색기 (SimpleApplet API)
+|   `-- wifi_transfer/            # Wi-Fi 파일 전송 HTTP 서버 (SimpleApplet API)
 `-- Videos/
 ```
+
+---
+
+## 소프트웨어 및 애플릿 매니페스트 사양
+
+ConfigApp은 매니페스트 파일이 있는 **소프트웨어**와 **애플릿**만 감지하여 표시합니다.
+
+### 소프트웨어 (`APP_MANIFEST.NUG` + `APP_ICN.PNG`)
+- **경로:** `/mnt/sdcard/.<name>/` (예: `/mnt/sdcard/.meui/`, `/mnt/sdcard/.rockbox/`)
+- **아이콘:** `APP_ICN.PNG` (`152×152` PNG, 둥근 사각형 스타일)
+- **실행 방식:** 단독 포그라운드 애플리케이션 (다른 소프트웨어 전환 시 기존 실행 중인 소프트웨어 종료)
+- **형식 (`key=value`):**
+  ```ini
+  name=MeUI
+  name_ko=MeUI
+  id=meui
+  version=1.0.0
+  exec=meui
+  icon=APP_ICN.PNG
+  description=Modern media player for Y1
+  description_ko=Y1용 모던 미디어 플레이어
+  ```
+
+### 애플릿 (`APPLET_MANIFEST.NUG` + `APPLET_ICN.PNG`)
+- **경로:** `/mnt/sdcard/.applet/<name>/` (예: `/mnt/sdcard/.applet/browser/`, `/mnt/sdcard/.applet/file_browser/`, `/mnt/sdcard/.applet/wifi_transfer/`)
+- **아이콘:** `APPLET_ICN.PNG` (`152×152` PNG, 원형 스타일)
+- **두 가지 실행 방식:**
+  1. **인프로세스 SimpleApplet (`plugin=<name>.so`)** — [SimpleApplet ABI](applets/sdk/simple_applet.h) (`y1_applet_register`)를 통해 ConfigApp 내부에서 `dlopen()`으로 즉시 로드됩니다. ConfigApp의 렌더러, 글꼴, Lucide 아이콘, 테마, 언어, 모달 및 전환 애니메이션을 그대로 공유합니다(플러그인당 ~15–25 KB). **파일 탐색기** 및 **Wi-Fi 파일 전송**에 사용됩니다.
+  2. **독립 프로세스 애플릿 (`exec=<binary>`)** — ConfigApp이 백그라운드에 상주(`waitpid()`)한 상태에서 `Y1_APPLET_HOST=configapp`으로 실행되며, WPE WebKit **브라우저**처럼 독립 런타임이 필요한 복잡한 애플릿에 사용됩니다.
+- **형식 (`key=value`):**
+  ```ini
+  name=File Browser
+  name_ko=파일 탐색기
+  id=file_browser
+  version=1.0.0
+  plugin=file_browser.so
+  icon=APPLET_ICN.PNG
+  description=Browse, view & manage SD card files
+  description_ko=SD 카드 파일 탐색, 보기 및 관리
+  ```
 
 ---
 

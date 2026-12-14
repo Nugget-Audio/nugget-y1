@@ -4,8 +4,8 @@ STRIP         := $(CROSS_COMPILE)strip
 
 LIBY1_DIR := ../liby1
 STAGE_DIR ?= ../dist/rockbox_sdcard
-CFLAGS    := -O2 -Wall -Wextra -D_FILE_OFFSET_BITS=64 -D_TIME_BITS=64 -I$(LIBY1_DIR)/include -Ithird_party
-LDFLAGS   := $(LIBY1_DIR)/build/liby1.a $(LIBY1_DIR)/third_party/fdk-aac/lib/libfdk-aac.a -lpthread -lm
+CFLAGS    := -O2 -Wall -Wextra -D_FILE_OFFSET_BITS=64 -D_TIME_BITS=64 -I$(LIBY1_DIR)/include -Ithird_party -I../applets/sdk
+LDFLAGS   := $(LIBY1_DIR)/build/liby1.a $(LIBY1_DIR)/third_party/fdk-aac/lib/libfdk-aac.a -lpthread -lm -ldl
 
 TARGET    := build/configapp
 SRCS      := src/main.c src/ui_gfx.c
@@ -31,9 +31,11 @@ $(TARGET): $(OBJS) $(LIBY1_DIR)/build/liby1.a
 stage: $(TARGET)
 	mkdir -p $(STAGE_DIR)/.system/configapp/fonts
 	mkdir -p $(STAGE_DIR)/.system/configapp/icons
+	mkdir -p $(STAGE_DIR)/.system/configapp/imgicn
 	cp $(TARGET) $(STAGE_DIR)/.system/configapp/configapp
 	cp assets/fonts/*.ttf $(STAGE_DIR)/.system/configapp/fonts/
 	cp assets/icons/*.svg $(STAGE_DIR)/.system/configapp/icons/
+	cp assets/imgicn/Android.png $(STAGE_DIR)/.system/configapp/imgicn/Android.png
 
 clean:
 	rm -rf build

@@ -24,7 +24,7 @@ Nugget for Y1 is an open-source custom firmware for the Innioasis Y1 digital aud
 | Key Lock (HOLD) | None | Rockbox key lock | Rockbox key lock with double-click MENU toggle, Hold Light, lock backlight rules, and selective key exemptions |
 | USB Modes | MTP / Android USB Mass Storage | MTP / Android USB Mass Storage (via OS) | USB Mass Storage and optional Apple iPod 5.5G emulation (`ipod_vpd.ko`, disabled by default) |
 | iTunes Integration | None | None | Optional `iTunesDB` / `ArtworkDB` / `.ithmb` TagCache & playlist parsing, `Play Counts` / `OTGPlaylistInfo` writing |
-| Dual Boot | Stock OS only | Android app | Pre-boot **ConfigApp** (`--bootmenu`) supporting Launch (hidden-folder auto-discovery), Android handoff, USB, Serial Terminal, Wi-Fi/BT, and SD-missing Text GUI |
+| Dual Boot | Stock OS only | Android app | Pre-boot **ConfigApp** (`--bootmenu`) supporting **Software** (`APP_MANIFEST.NUG` + `APP_ICN.PNG`), **Applets** (`/mnt/sdcard/.applet/[name]` with `APPLET_MANIFEST.NUG` + `APPLET_ICN.PNG`), **Settings** list, Android handoff, USB, Serial Terminal, Wi-Fi/BT, and SD-missing Text GUI |
 
 ---
 
@@ -34,6 +34,7 @@ Subsystem specifications, architecture notes, and reverse-engineering documentat
 - [iPod 5.5G USB Mode & iTunes Integration](docs/IPOD_SYNC.md): `ipod_vpd.ko` EVPD spoofing, `iTunesDB` TagCache loading, `.ithmb` artwork decoding, `Play Counts`/`OTGPlaylistInfo` writing, and USB gadget configuration.
 - [Technical Findings](docs/TECHNICAL_FINDINGS.md): Hardware interfaces, `/dev/eac` audio driver, PMIC registers, power tuning, boot measurements, and input event behavior.
 - [System Architecture](docs/ARCHITECTURE.md): Architecture block diagrams, boot sequence, storage layout, and HAL mapping.
+- [Applets & SimpleApplet API](docs/APPLETS.md): `APPLET_MANIFEST.NUG` / `APPLET_ICN.PNG` specification, in-process `.so` SimpleApplet plugin ABI, and built-in Applets (Browser, File Browser, Wi-Fi Transfer).
 - [Audio Subsystem](docs/AUDIO_SUBSYSTEM.md): MediaTek EAC driver, pop mitigation, clock switching, and gain staging.
 - [Power Management](docs/POWER_MANAGEMENT.md): Suspend/wakelock handling, CPU frequency governors, core hotplugging, and Always-On Display (AOD).
 
@@ -94,15 +95,12 @@ The build script will:
 Android partitions on the internal eMMC (`SYSTEM`, `DATA`, `CACHE`) are left unmodified, allowing dual-booting alongside Android:
 
 - **ConfigApp (`--bootmenu` & `Main Menu -> System -> System Settings`):**
-  - Replaces the legacy Bootpick menu with a touch/wheel-friendly light-theme C UI (`/.system/configapp/configapp`, English/Korean switcher, 12-hour clock).
-  - **Pages:**
-    - **Launch** — Auto-discovers hidden folders on SD (`.` in folder name with an executable inside, e.g. `.rockbox`, `.meui`, `.custom`) plus Stock Android handoff.
-    - **System Status**, **Display & Haptics**, **CPU & Power**, **Date & Time** (12h clock & RTC).
-    - **Bluetooth** (`y1_bt_*`) & **Wi-Fi** (`y1_wifi_*` via `wlan_mt6582.ko` / `mtk_wmt_wifi.ko` / `/dev/wmtWifi`).
-    - **USB & Storage** (USB Mass Storage, iPod 5.5G mode, performance tuning).
-    - **Serial Terminal** (dual USB ACM root shells on `/dev/ttyGS0` and `/dev/ttyGS1`).
-    - **Debug Info** (live hardware telemetry in ConfigApp UI + `debuginfo*.txt` export).
-    - **System & Power** (ENG/KOR language, debug log) and **Exit / Shut Down** (Exit, Reboot, Shut Down).
+  - Replaces the legacy Bootpick menu with a touch/wheel-friendly C UI (`/.system/configapp/configapp`, English/Korean switcher, 12-hour clock).
+  - **Main Menu:**
+    - **Software** — Discovers installed Software folders on SD (e.g. `.rockbox`, `.meui`) that provide an `APP_MANIFEST.NUG` manifest and `APP_ICN.PNG` (`152×152`) icon, plus Stock Android handoff.
+    - **Applets** — Discovers Applets in `/mnt/sdcard/.applet/[name]/` that provide an `APPLET_MANIFEST.NUG` manifest and `APPLET_ICN.PNG` (`152×152`) icon (such as the WPE WebKit **Browser** at `/mnt/sdcard/.applet/browser`). Applets launch with ConfigApp kept alive in the background, allowing them to run while Software (MeUI / Rockbox) remains running in the background.
+    - **Settings** — Opens a scrollable list containing all system & hardware settings: **System Status**, **Display & Haptics**, **Clickwheel**, **CPU & Power**, **Date & Time**, **Bluetooth**, **Wi-Fi**, **USB & Storage**, **Serial Terminal**, **Debug Info**, and **System & Power**.
+    - **Exit / Shut Down** — Return to caller, Quit Running App, Reboot, or Shut Down.
   - **Missing SD Card Fallback:** If no MicroSD card is present at boot, PID 1 `/init` displays a basic 3-option Text GUI (**USB**, **Serial Console**, **Shut Down**).
   - **Hardware Override:** Holding **MENU** during boot forces ConfigApp (`--bootmenu`) to appear regardless of settings.
 - **Rockbox Display & Sleep Settings:**
