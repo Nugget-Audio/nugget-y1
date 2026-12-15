@@ -348,7 +348,8 @@ static uint8_t aac_remote_caps[6];
 static uint8_t aac_cfg_caps[6];
 static unsigned long aac_sample_rate_hz = 44100;
 static uint8_t aac_channels   = 2;
-static uint32_t aac_bitrate   = 320000;
+static uint32_t aac_bitrate   = 256000;
+static bool    aac_vbr        = false;
 static bool    avdtp_endpoint_configured = false;
 static uint32_t avdtp_cap_query_ms = 0;
 
@@ -663,7 +664,8 @@ static void reset_bt_session(void)
     memset(aac_cfg_caps, 0, sizeof(aac_cfg_caps));
     aac_sample_rate_hz = 44100;
     aac_channels = 2;
-    aac_bitrate = 320000;
+    aac_bitrate = 256000;
+    aac_vbr = false;
     avdtp_endpoint_configured = false;
     avdtp_cap_query_ms = 0;
     a2dp_streaming = false;
@@ -752,18 +754,27 @@ static void reinit_a2dp_aac(void)
         if (mtu_br >= 64000 && eff_br > mtu_br)
             eff_br = mtu_br;
     }
-    UINT aac_bw = (eff_br >= 192000) ? 20000 : ((eff_br >= 128000) ? 18000 : 0);
+    /* Keep afterburner ON only at lower bitrates (<192 kbps); at >=192 kbps
+     * disabling it cuts ARMv7 CPU load roughly in half with negligible loss. */
+    UINT afterburner = (eff_br >= 192000) ? 0 : 1;
+    UINT br_mode = 0; /* CBR by default */
+    if (aac_vbr) {
+        if (eff_br >= 224000)      br_mode = 5;
+        else if (eff_br >= 160000) br_mode = 4;
+        else if (eff_br >= 112000) br_mode = 3;
+        else                       br_mode = 2;
+    }
     CHANNEL_MODE ch_mode = (aac_channels == 1) ? MODE_1 : MODE_2;
     if (aacEncoder_SetParam(a2dp_aac_handle, AACENC_AOT, AOT_AAC_LC) != AACENC_OK ||
         aacEncoder_SetParam(a2dp_aac_handle, AACENC_SAMPLERATE, (UINT)aac_sample_rate_hz) != AACENC_OK ||
         aacEncoder_SetParam(a2dp_aac_handle, AACENC_CHANNELMODE, ch_mode) != AACENC_OK ||
         aacEncoder_SetParam(a2dp_aac_handle, AACENC_CHANNELORDER, 1) != AACENC_OK ||
-        aacEncoder_SetParam(a2dp_aac_handle, AACENC_BITRATE, (UINT)eff_br) != AACENC_OK ||
+        aacEncoder_SetParam(a2dp_aac_handle, AACENC_BITRATEMODE, br_mode) != AACENC_OK ||
+        (!aac_vbr && aacEncoder_SetParam(a2dp_aac_handle, AACENC_BITRATE, (UINT)eff_br) != AACENC_OK) ||
         aacEncoder_SetParam(a2dp_aac_handle, AACENC_PEAK_BITRATE, (UINT)eff_br) != AACENC_OK ||
-        (aac_bw > 0 && aacEncoder_SetParam(a2dp_aac_handle, AACENC_BANDWIDTH, aac_bw) != AACENC_OK) ||
         aacEncoder_SetParam(a2dp_aac_handle, AACENC_TRANSMUX, TT_MP4_LATM_MCP1) != AACENC_OK ||
         aacEncoder_SetParam(a2dp_aac_handle, AACENC_HEADER_PERIOD, 1) != AACENC_OK ||
-        aacEncoder_SetParam(a2dp_aac_handle, AACENC_AFTERBURNER, 1) != AACENC_OK ||
+        aacEncoder_SetParam(a2dp_aac_handle, AACENC_AFTERBURNER, afterburner) != AACENC_OK ||
         aacEncEncode(a2dp_aac_handle, NULL, NULL, NULL, NULL) != AACENC_OK) {
         bt_log("fdk-aac SetParam/Init failed\n");
         aacEncClose(&a2dp_aac_handle);
@@ -1202,22 +1213,25 @@ static bool avdtp_send_aac_configuration(uint8_t seid, const uint8_t cap[6])
     uint32_t remote_br = ((uint32_t)(cap[3] & 0x7F) << 16) |
                          ((uint32_t)cap[4] << 8) |
                          (uint32_t)cap[5];
-    uint32_t target_br = 320000;
+    uint32_t target_br = 256000; /* Match iOS A2DP AAC 256 kbps cap */
     if (remote_br > 0 && remote_br < target_br)
         target_br = remote_br;
     if (target_br < 64000)
         target_br = 64000;
+
+    bool remote_vbr = (cap[3] & 0x80) != 0;
 
     remote_seid = seid;
     a2dp_active_codec = Y1_BT_CODEC_AAC;
     aac_sample_rate_hz = hz;
     aac_channels = (ch_bit == 0x04) ? 2 : 1;
     aac_bitrate = target_br;
+    aac_vbr = remote_vbr;
 
     aac_cfg_caps[0] = obj_type;
     aac_cfg_caps[1] = sr1;
     aac_cfg_caps[2] = (uint8_t)(sr2 | ch_bit);
-    aac_cfg_caps[3] = (uint8_t)((target_br >> 16) & 0x7F); /* CBR (VBR=0) */
+    aac_cfg_caps[3] = (uint8_t)((remote_vbr ? 0x80 : 0x00) | ((target_br >> 16) & 0x7F));
     aac_cfg_caps[4] = (uint8_t)((target_br >> 8) & 0xFF);
     aac_cfg_caps[5] = (uint8_t)(target_br & 0xFF);
 
@@ -3929,7 +3943,7 @@ static void drain_a2dp_aac_and_transmit(void)
         next_a2dp_tx_us = now_us - 45000ULL;
 
     int pkts_sent = 0;
-    while (pkts_sent < 3 && acl_inflight < acl_max_pkts)
+    while (pkts_sent < 2 && acl_inflight < acl_max_pkts)
     {
         if (now_us < next_a2dp_tx_us)
             break;
@@ -3946,10 +3960,13 @@ static void drain_a2dp_aac_and_transmit(void)
                 aac_pcm[s] = (int16_t)(((int32_t)pcm_ring[idx] + (int32_t)pcm_ring[idx + 1]) >> 1);
             }
         } else {
-            for (size_t s = 0; s < samples_per_frame; s++) {
-                size_t idx = ((r + s) & (PCM_RING_SAMPLES - 1)) * 2;
-                aac_pcm[s * 2 + 0] = pcm_ring[idx + 0];
-                aac_pcm[s * 2 + 1] = pcm_ring[idx + 1];
+            size_t r_idx = r & (PCM_RING_SAMPLES - 1);
+            size_t first = PCM_RING_SAMPLES - r_idx;
+            if (first >= samples_per_frame) {
+                memcpy(aac_pcm, &pcm_ring[r_idx * 2], samples_per_frame * 2 * sizeof(int16_t));
+            } else {
+                memcpy(aac_pcm, &pcm_ring[r_idx * 2], first * 2 * sizeof(int16_t));
+                memcpy(&aac_pcm[first * 2], &pcm_ring[0], (samples_per_frame - first) * 2 * sizeof(int16_t));
             }
         }
 
@@ -4123,7 +4140,7 @@ static void drain_a2dp_pcm_and_transmit(void)
 static void *bt_worker_thread(void *arg)
 {
     (void)arg;
-    setpriority(PRIO_PROCESS, 0, -10);
+    setpriority(PRIO_PROCESS, 0, -4);
 
     pthread_mutex_lock(&bt_mtx);
     load_paired_devices();
