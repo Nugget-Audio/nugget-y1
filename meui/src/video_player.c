@@ -322,20 +322,26 @@ static void *vp_audio_worker(void *arg)
             continue;
         }
 
-        vp_scale_pcm(pcm, got, vol);
-
         if (y1_bt_a2dp_is_streaming()) {
             if (audio_opened) {
                 y1_audio_set_dma_running(false);
                 y1_audio_close();
                 audio_opened = false;
             }
+            if (vol != last_vol) {
+                uint8_t abs_vol = (uint8_t)((vol * 127 + 50) / 100);
+                y1_bt_set_absolute_volume(abs_vol);
+                last_vol = vol;
+            }
+            if (!y1_bt_has_absolute_volume() || vol <= 0)
+                vp_scale_pcm(pcm, got, vol);
             size_t bytes = (size_t)got * 4;
             while (!g_vp_stop && y1_bt_a2dp_get_ring_free() < bytes)
                 usleep(5000);
             if (!g_vp_stop)
                 y1_bt_a2dp_write_pcm(pcm, bytes, 44100);
         } else {
+            vp_scale_pcm(pcm, got, vol);
             if (!audio_opened) {
                 if (y1_audio_open(44100) == 0) {
                     audio_opened = true;

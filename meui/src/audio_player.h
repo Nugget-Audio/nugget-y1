@@ -43,6 +43,7 @@ void player_next(void);
 void player_prev(void);
 void player_seek_delta_ms(int delta_ms);
 void player_set_volume(int vol_pct);
+void player_sync_bt_volume(int vol_pct);
 void player_adjust_volume(int delta_pct);
 void player_set_shuffle(bool on);
 void player_set_repeat(enum repeat_mode mode);

@@ -390,6 +390,18 @@ static int volume_pct_to_sw_q12(int vol_pct)
     return q12;
 }
 
+static int volume_pct_to_bt_sw_q12(int vol_pct)
+{
+    if (vol_pct <= 0) return 0;
+    if (vol_pct >= 100) return 4096;
+    /* Smooth perceptual curve (-48 dB .. 0 dB) for non-Absolute-Volume BT sinks */
+    double sw_db = -48.0 * (double)(100 - vol_pct) / 100.0;
+    int q12 = (int)(pow(10.0, sw_db / 20.0) * 4096.0 + 0.5);
+    if (q12 < 0) q12 = 0;
+    if (q12 > 4096) q12 = 4096;
+    return q12;
+}
+
 static void apply_hw_volume(int vol_pct)
 {
     if (vol_pct < 0) vol_pct = 0;
@@ -440,6 +452,16 @@ static bool            g_out_drain_eof = false;
 static bool            g_out_hw_open = false;
 static bool            g_rx_active = false;
 static int             g_out_vol = 70;
+
+static int volume_pct_to_active_sw_q12(int vol_pct)
+{
+    if (!g_rx_active && (y1_bt_is_connected() || y1_bt_a2dp_is_streaming())) {
+        if (y1_bt_has_absolute_volume())
+            return (vol_pct <= 0) ? 0 : 4096;
+        return volume_pct_to_bt_sw_q12(vol_pct);
+    }
+    return volume_pct_to_sw_q12(vol_pct);
+}
 
 static void add_ms_to_ts(struct timespec *ts, int ms)
 {
@@ -941,9 +963,9 @@ static void *audio_worker(void *arg)
             }
         }
 
-        int scale_q12 = volume_pct_to_sw_q12(vol_pct);
+        int scale_q12 = volume_pct_to_active_sw_q12(vol_pct);
         size_t frames = ff_track_read_frames(&cur_tr, out_buf, 2304);
-        if (frames > 0)
+        if (frames > 0 && scale_q12 != 4096)
             scale_stereo_pcm(out_buf, frames, scale_q12);
 
         if (frames < 2304) {
@@ -986,7 +1008,8 @@ static void *audio_worker(void *arg)
                     size_t rem = 2304 - frames;
                     size_t nread = ff_track_read_frames(&cur_tr, out_buf + frames * 2, rem);
                     if (nread > 0) {
-                        scale_stereo_pcm(out_buf + frames * 2, nread, scale_q12);
+                        if (scale_q12 != 4096)
+                            scale_stereo_pcm(out_buf + frames * 2, nread, scale_q12);
                         frames += nread;
                     }
                 } else {
@@ -1398,9 +1421,18 @@ void player_set_volume(int vol_pct)
     pthread_mutex_unlock(&g_mtx);
     if (changed && y1_bt_is_connected()) {
         uint8_t abs_vol = (uint8_t)((vol_pct * 127 + 50) / 100);
-        if (abs_vol != y1_bt_get_absolute_volume())
-            y1_bt_set_absolute_volume(abs_vol);
+        y1_bt_set_absolute_volume(abs_vol);
     }
+}
+
+void player_sync_bt_volume(int vol_pct)
+{
+    pthread_mutex_lock(&g_mtx);
+    if (vol_pct < 0) vol_pct = 0;
+    if (vol_pct > 100) vol_pct = 100;
+    g_volume_pct = vol_pct;
+    apply_hw_volume(g_volume_pct);
+    pthread_mutex_unlock(&g_mtx);
 }
 
 void player_adjust_volume(int delta_pct)
@@ -1415,8 +1447,7 @@ void player_adjust_volume(int delta_pct)
     pthread_mutex_unlock(&g_mtx);
     if (new_vol != old_vol && y1_bt_is_connected()) {
         uint8_t abs_vol = (uint8_t)((new_vol * 127 + 50) / 100);
-        if (abs_vol != y1_bt_get_absolute_volume())
-            y1_bt_set_absolute_volume(abs_vol);
+        y1_bt_set_absolute_volume(abs_vol);
     }
 }
 

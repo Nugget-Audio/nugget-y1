@@ -2193,15 +2193,31 @@ static void handle_avctp_pdu(const uint8_t *pdu, uint16_t len)
             uint8_t vol = pdu[14] & 0x7F;
             if (ctype == 0x0F || ctype == 0x0D) { /* INTERIM or CHANGED */
                 pthread_mutex_lock(&bt_mtx);
+                bool newly_supported = !avrcp_remote_vol_supported;
                 avrcp_remote_vol_supported = true;
                 avrcp_abs_volume = vol;
                 void (*vcb)(uint8_t) = bt_vol_cb;
                 pthread_mutex_unlock(&bt_mtx);
-                if (ctype == 0x0D) {
+                if (ctype == 0x0D || newly_supported) {
                     if (vcb)
                         vcb(vol);
-                    avrcp_register_remote_volume_notify();
+                    if (ctype == 0x0D)
+                        avrcp_register_remote_volume_notify();
                 }
+            }
+        } else if (!bt_receiver_mode &&
+            len >= 14 && pdu[5] == 0x00 && pdu[9] == 0x50) {
+            uint8_t ctype = pdu[3] & 0x0F;
+            if (ctype == 0x09) { /* ACCEPTED SetAbsoluteVolume */
+                uint8_t vol = pdu[13] & 0x7F;
+                pthread_mutex_lock(&bt_mtx);
+                bool newly_supported = !avrcp_remote_vol_supported;
+                avrcp_remote_vol_supported = true;
+                avrcp_abs_volume = vol;
+                void (*vcb)(uint8_t) = bt_vol_cb;
+                pthread_mutex_unlock(&bt_mtx);
+                if (newly_supported && vcb)
+                    vcb(vol);
             }
         }
         return; /* Ignore responses, only handle commands (C/R bit = 0) */

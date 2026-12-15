@@ -791,7 +791,7 @@ static void bt_on_abs_volume(uint8_t abs_vol)
     int pct = ((int)abs_vol * 100 + 63) / 127;
     if (pct < 0) pct = 0;
     if (pct > 100) pct = 100;
-    player_set_volume(pct);
+    player_sync_bt_volume(pct);
     g_vol_hud_until_ms = now_ms() + 1500;
 }
 
