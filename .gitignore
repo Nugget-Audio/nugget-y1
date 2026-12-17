@@ -67,3 +67,6 @@ dist/y2/
 # Y1 Browser Buildroot & WPE WebKit sysroot
 browser/buildroot/buildroot-*/
 browser/third_party/wpe_arm/
+
+# Local reference notes for myself
+DESC.MD

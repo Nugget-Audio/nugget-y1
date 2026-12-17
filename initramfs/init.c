@@ -793,14 +793,151 @@ static void make_device_nodes(void)
     if (access("/dev/wmtWifi", F_OK) != 0) mknod("/dev/wmtWifi", S_IFCHR | 0666, makedev(153, 0));
     if (access("/dev/urandom", F_OK) != 0) mknod("/dev/urandom", S_IFCHR | 0666, makedev(1, 9));
 
+    /* Hardware RTC device node (/dev/rtc0) so RTC_RD_TIME/RTC_SET_TIME work across reboots */
+    if (access("/dev/rtc0", F_OK) != 0) {
+        unsigned int rtc_maj = 254, rtc_min = 0;
+        FILE *rf = fopen("/sys/class/rtc/rtc0/dev", "r");
+        if (rf) {
+            (void)fscanf(rf, "%u:%u", &rtc_maj, &rtc_min);
+            fclose(rf);
+        }
+        mknod("/dev/rtc0", S_IFCHR | 0666, makedev(rtc_maj, rtc_min));
+    }
+    if (access("/dev/rtc", F_OK) != 0)
+        symlink("rtc0", "/dev/rtc");
+
     /* Note: mmcblk1 and partition nodes are created dynamically via /proc/partitions */
+}
+
+static void auto_repair_fat(const char *devpath)
+{
+    if (!devpath)
+        return;
+
+    /* 1. If fsck.vfat / dosfsck / fsck.fat is available, run automatic repair */
+    static const char *const fsck_bins[] = {
+        "/sbin/fsck.vfat", "/bin/fsck.vfat", "/usr/sbin/fsck.vfat",
+        "/sbin/dosfsck",   "/bin/dosfsck",   "/usr/sbin/dosfsck",
+        "/sbin/fsck.fat",  "/bin/fsck.fat",  "/usr/sbin/fsck.fat",
+        NULL
+    };
+    for (int i = 0; fsck_bins[i]; i++) {
+        if (access(fsck_bins[i], X_OK) == 0) {
+            pid_t p = fork();
+            if (p == 0) {
+                execl(fsck_bins[i], fsck_bins[i], "-a", "-w", devpath, (char *)NULL);
+                _exit(127);
+            } else if (p > 0) {
+                int st = 0;
+                waitpid(p, &st, 0);
+                log_line("Ran fsck.vfat automatic repair on storage.\n");
+                return;
+            }
+        }
+    }
+
+    /* 2. Built-in safe FAT16/FAT32 dirty-bit & FSInfo repair when dosfsck is absent */
+    int fd = open(devpath, O_RDWR | O_CLOEXEC);
+    if (fd < 0)
+        return;
+
+    unsigned char bpb[512];
+    if (pread(fd, bpb, sizeof(bpb), 0) != (ssize_t)sizeof(bpb) ||
+        bpb[510] != 0x55 || bpb[511] != 0xAA) {
+        close(fd);
+        return;
+    }
+
+    unsigned int bps = (unsigned int)bpb[11] | ((unsigned int)bpb[12] << 8);
+    unsigned int spc = bpb[13];
+    unsigned int rsvd = (unsigned int)bpb[14] | ((unsigned int)bpb[15] << 8);
+    unsigned int nfats = bpb[16];
+    unsigned int fatsz16 = (unsigned int)bpb[22] | ((unsigned int)bpb[23] << 8);
+    unsigned int fatsz32 = (unsigned int)bpb[36] | ((unsigned int)bpb[37] << 8) |
+                           ((unsigned int)bpb[38] << 16) | ((unsigned int)bpb[39] << 24);
+    unsigned int fatsz = fatsz16 ? fatsz16 : fatsz32;
+    if ((bps != 512 && bps != 1024 && bps != 2048 && bps != 4096) ||
+        spc == 0 || rsvd == 0 || nfats == 0 || nfats > 4 || fatsz == 0) {
+        close(fd);
+        return;
+    }
+
+    bool is_fat32 = (fatsz16 == 0 && fatsz32 != 0 &&
+                     memcmp(&bpb[82], "FAT32", 5) == 0);
+    bool is_fat16 = (!is_fat32 && memcmp(&bpb[54], "FAT16", 5) == 0);
+    if (!is_fat32 && !is_fat16) {
+        close(fd);
+        return;
+    }
+
+    bool modified = false;
+    /* Clear BPB dirty bit (BS_Reserved1 bit 0: offset 65 for FAT32, 37 for FAT16) */
+    int bpb_dirty_off = is_fat32 ? 65 : 37;
+    if (bpb[bpb_dirty_off] & 0x01) {
+        bpb[bpb_dirty_off] &= (unsigned char)~0x01;
+        if (pwrite(fd, bpb, sizeof(bpb), 0) == (ssize_t)sizeof(bpb))
+            modified = true;
+    }
+
+    /* Clear FAT[1] clean-shutdown/dirty bit across all FAT tables */
+    unsigned char fat_sec[512];
+    for (unsigned int f = 0; f < nfats; f++) {
+        off_t fat_off = (off_t)(rsvd + f * fatsz) * (off_t)bps;
+        if (pread(fd, fat_sec, sizeof(fat_sec), fat_off) != (ssize_t)sizeof(fat_sec))
+            continue;
+        bool fmod = false;
+        if (is_fat32) {
+            /* FAT32 entry 1 (bytes 4..7): bit 27 = ClnShutBit (1 = clean, 0 = dirty) */
+            if ((fat_sec[7] & 0x08) == 0) {
+                fat_sec[7] |= 0x08;
+                fmod = true;
+            }
+        } else {
+            /* FAT16 entry 1 (bytes 2..3): bit 15 = ClnShutBit (1 = clean, 0 = dirty) */
+            if ((fat_sec[3] & 0x80) == 0) {
+                fat_sec[3] |= 0x80;
+                fmod = true;
+            }
+        }
+        if (fmod && pwrite(fd, fat_sec, sizeof(fat_sec), fat_off) == (ssize_t)sizeof(fat_sec))
+            modified = true;
+    }
+
+    /* On FAT32, validate FSInfo signatures and reset corrupted free-cluster hints */
+    if (is_fat32) {
+        unsigned int fsinfo_sec = (unsigned int)bpb[48] | ((unsigned int)bpb[49] << 8);
+        if (fsinfo_sec > 0 && fsinfo_sec < rsvd) {
+            unsigned char fsi[512];
+            off_t fsi_off = (off_t)fsinfo_sec * (off_t)bps;
+            if (pread(fd, fsi, sizeof(fsi), fsi_off) == (ssize_t)sizeof(fsi)) {
+                bool sig_ok = (fsi[0] == 0x52 && fsi[1] == 0x52 && fsi[2] == 0x61 && fsi[3] == 0x41 &&
+                               fsi[484] == 0x72 && fsi[485] == 0x72 && fsi[486] == 0x41 && fsi[487] == 0x61 &&
+                               fsi[510] == 0x55 && fsi[511] == 0xAA);
+                if (sig_ok && modified) {
+                    /* Mark free count & next-free unknown (0xFFFFFFFF) after dirty recovery */
+                    memset(&fsi[488], 0xFF, 8);
+                    (void)pwrite(fd, fsi, sizeof(fsi), fsi_off);
+                }
+            }
+        }
+    }
+
+    if (modified) {
+        fsync(fd);
+        log_line("Auto-repaired dirty FAT volume flags before mount.\n");
+    }
+    close(fd);
 }
 
 static int try_mount_storage(const char *devpath, const char *target)
 {
     mkdir(target, 0755);
+    auto_repair_fat(devpath);
 
     /* 1. Try VFAT (UTF-8, mixed shortnames, full executable permissions for plugins) */
+    if (mount(devpath, target, "vfat", MS_NOATIME | MS_NODIRATIME, "utf8,shortname=mixed,umask=0000,fmask=0000,dmask=0000,errors=continue") == 0) {
+        return 0;
+    }
     if (mount(devpath, target, "vfat", MS_NOATIME | MS_NODIRATIME, "utf8,shortname=mixed,umask=0000,fmask=0000,dmask=0000") == 0) {
         return 0;
     }
@@ -1091,9 +1228,9 @@ static void ftu_set_rtc_epoch64(int64_t epoch)
     time_t t64 = (time_t)epoch;
     struct tm tm_utc;
     if (gmtime_r(&t64, &tm_utc)) {
-        int rfd = open("/dev/rtc0", O_WRONLY | O_CLOEXEC);
+        int rfd = open("/dev/rtc0", O_RDWR | O_CLOEXEC);
         if (rfd < 0)
-            rfd = open("/dev/rtc", O_WRONLY | O_CLOEXEC);
+            rfd = open("/dev/rtc", O_RDWR | O_CLOEXEC);
         if (rfd >= 0) {
             struct rtc_time rtm;
             memset(&rtm, 0, sizeof(rtm));

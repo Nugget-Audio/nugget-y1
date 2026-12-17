@@ -668,6 +668,7 @@ void y1_display_exit_early_suspend(void)
     bool was_mem_suspend = mem_suspend_entered;
     mem_suspend_entered = false;
 
+    y1_sysfs_write("/sys/power/autosleep", "off\n");
     y1_sysfs_write("/sys/power/wake_lock", "rockbox_active\n");
     y1_cpu_set_screen_off_clamp(false);
 
@@ -740,11 +741,16 @@ void y1_power_set_idle_sleep(bool allow_suspend)
         y1_sysfs_write("/sys/power/wake_unlock", "rockbox_active\n");
         y1_sysfs_write("/sys/power/wake_unlock", "y1play\n");
         mem_suspend_entered = true;
+        /* Enable kernel autosleep so if a transient kernel wakelock (PMIC/battery/MMC)
+         * blocks the immediate /sys/power/state write, the kernel still enters true
+         * mem suspend automatically as soon as that wakelock drops. */
+        y1_sysfs_write("/sys/power/autosleep", "mem\n");
         y1_sysfs_write("/sys/power/state", "mem\n");
         y1_log("[liby1-pwr] Released wakelocks for true mem suspend\n");
     } else {
         bool was_mem = mem_suspend_entered;
         mem_suspend_entered = false;
+        y1_sysfs_write("/sys/power/autosleep", "off\n");
         y1_sysfs_write("/sys/power/wake_lock", "rockbox_active\n");
         pthread_mutex_unlock(&disp_pwr_mtx);
         if (was_mem) {

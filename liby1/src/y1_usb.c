@@ -11,9 +11,11 @@
 #include <fcntl.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/time.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <linux/rtc.h>
 #include <linux/fs.h>
@@ -508,10 +510,31 @@ static bool    g_rtc_synced = false;
 static bool    g_rtc_use_mono = false;
 static int64_t g_rtc_base_epoch64 = 0;
 static int64_t g_rtc_base_mono_sec = 0;
+static int64_t g_rtc_last_saved_epoch = 0;
+
+static void y1_rtc_ensure_dev(void)
+{
+    if (access("/dev/rtc0", F_OK) == 0)
+        return;
+    unsigned int rtc_maj = 254, rtc_min = 0;
+    FILE *rf = fopen("/sys/class/rtc/rtc0/dev", "r");
+    if (rf) {
+        (void)fscanf(rf, "%u:%u", &rtc_maj, &rtc_min);
+        fclose(rf);
+    }
+    (void)mknod("/dev/rtc0", S_IFCHR | 0666, makedev(rtc_maj, rtc_min));
+    if (access("/dev/rtc", F_OK) != 0)
+        (void)symlink("rtc0", "/dev/rtc");
+}
 
 static int64_t y1_rtc_mono_sec(void)
 {
     struct timespec ts;
+#ifdef CLOCK_BOOTTIME
+    /* CLOCK_BOOTTIME includes time spent in mem suspend (unlike CLOCK_MONOTONIC) */
+    if (clock_gettime(CLOCK_BOOTTIME, &ts) == 0)
+        return (int64_t)ts.tv_sec;
+#endif
     if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
         return (int64_t)ts.tv_sec;
     return 0;
@@ -526,7 +549,35 @@ static void y1_rtc_save_file(int64_t t)
         (void)!write(fd, &t, sizeof(t));
         fsync(fd);
         close(fd);
+        g_rtc_last_saved_epoch = t;
     }
+}
+
+static bool y1_rtc_write_hw(int64_t t)
+{
+    y1_rtc_ensure_dev();
+    time_t t64 = (time_t)t;
+    struct tm tm_utc;
+    if (!gmtime_r(&t64, &tm_utc))
+        return false;
+    int rfd = open("/dev/rtc0", O_RDWR | O_CLOEXEC);
+    if (rfd < 0)
+        rfd = open("/dev/rtc", O_RDWR | O_CLOEXEC);
+    if (rfd < 0)
+        return false;
+    struct rtc_time rtm;
+    memset(&rtm, 0, sizeof(rtm));
+    rtm.tm_sec  = tm_utc.tm_sec;
+    rtm.tm_min  = tm_utc.tm_min;
+    rtm.tm_hour = tm_utc.tm_hour;
+    rtm.tm_mday = tm_utc.tm_mday;
+    rtm.tm_mon  = tm_utc.tm_mon;
+    rtm.tm_year = tm_utc.tm_year;
+    rtm.tm_wday = tm_utc.tm_wday;
+    rtm.tm_yday = tm_utc.tm_yday;
+    bool ok = (ioctl(rfd, RTC_SET_TIME, &rtm) == 0);
+    close(rfd);
+    return ok;
 }
 
 static int64_t y1_rtc_load_file(void)
@@ -544,6 +595,7 @@ static int64_t y1_rtc_load_file(void)
 
 static int64_t y1_rtc_read_hw(void)
 {
+    y1_rtc_ensure_dev();
     int rfd = open("/dev/rtc0", O_RDONLY | O_CLOEXEC);
     if (rfd < 0)
         rfd = open("/dev/rtc", O_RDONLY | O_CLOEXEC);
@@ -587,28 +639,8 @@ bool y1_rtc_set_time(int64_t t)
         sys_ok = true;
     }
 
-    time_t t64 = (time_t)t;
-    struct tm tm_utc;
-    if (gmtime_r(&t64, &tm_utc)) {
-        int rfd = open("/dev/rtc0", O_WRONLY | O_CLOEXEC);
-        if (rfd < 0)
-            rfd = open("/dev/rtc", O_WRONLY | O_CLOEXEC);
-        if (rfd >= 0) {
-            struct rtc_time rtm;
-            memset(&rtm, 0, sizeof(rtm));
-            rtm.tm_sec  = tm_utc.tm_sec;
-            rtm.tm_min  = tm_utc.tm_min;
-            rtm.tm_hour = tm_utc.tm_hour;
-            rtm.tm_mday = tm_utc.tm_mday;
-            rtm.tm_mon  = tm_utc.tm_mon;
-            rtm.tm_year = tm_utc.tm_year;
-            rtm.tm_wday = tm_utc.tm_wday;
-            rtm.tm_yday = tm_utc.tm_yday;
-            if (ioctl(rfd, RTC_SET_TIME, &rtm) == 0)
-                ok = true;
-            close(rfd);
-        }
-    }
+    if (y1_rtc_write_hw(t))
+        ok = true;
 
     y1_rtc_save_file(t);
     g_rtc_base_epoch64  = t;
@@ -632,26 +664,40 @@ int64_t y1_rtc_get_time(void)
         if (file_t > best_t)
             best_t = file_t;
 
-        if (best_t >= Y1_RTC_MIN_VALID_EPOCH && best_t != sys_t) {
-            struct timeval tv = { .tv_sec = (time_t)best_t, .tv_usec = 0 };
-            if (settimeofday(&tv, NULL) == 0 && best_t <= Y1_RTC_INT32_MAX) {
-                g_rtc_use_mono = false;
-            } else {
-                g_rtc_base_epoch64  = best_t;
-                g_rtc_base_mono_sec = y1_rtc_mono_sec();
-                g_rtc_use_mono      = true;
+        if (best_t >= Y1_RTC_MIN_VALID_EPOCH) {
+            if (best_t != sys_t) {
+                struct timeval tv = { .tv_sec = (time_t)best_t, .tv_usec = 0 };
+                if (settimeofday(&tv, NULL) == 0 && best_t <= Y1_RTC_INT32_MAX) {
+                    g_rtc_use_mono = false;
+                } else {
+                    g_rtc_base_epoch64  = best_t;
+                    g_rtc_base_mono_sec = y1_rtc_mono_sec();
+                    g_rtc_use_mono      = true;
+                }
             }
+            /* Keep hardware /dev/rtc0 synced if it was reset/behind */
+            if (hw_t < best_t - 2)
+                (void)y1_rtc_write_hw(best_t);
+            g_rtc_last_saved_epoch = file_t;
         }
     }
 
+    int64_t now_t;
     if (g_rtc_use_mono) {
         int64_t delta = y1_rtc_mono_sec() - g_rtc_base_mono_sec;
         if (delta < 0)
             delta = 0;
-        return g_rtc_base_epoch64 + delta;
+        now_t = g_rtc_base_epoch64 + delta;
+    } else {
+        now_t = (int64_t)time(NULL);
     }
 
-    return (int64_t)time(NULL);
+    /* Periodically persist rtc.dat every 10 minutes so fallback never goes stale */
+    if (now_t >= Y1_RTC_MIN_VALID_EPOCH &&
+        (g_rtc_last_saved_epoch == 0 || now_t - g_rtc_last_saved_epoch >= 600)) {
+        y1_rtc_save_file(now_t);
+    }
+    return now_t;
 }
 
 bool y1_usb_sync_clock_from_sdcard(void)
@@ -710,6 +756,112 @@ static void flush_blockdev_bufs(const char *dev)
  * the block device. drop_caches=3 alone does NOT invalidate a mounted VFAT
  * superblock or negative dentries, so lazy-unmount /mnt/sdcard (keeping any
  * running executable mmap intact) and mount a fresh VFAT superblock. */
+static void y1_auto_repair_fat(const char *devpath)
+{
+    if (!devpath || !devpath[0])
+        return;
+
+    static const char *const fsck_bins[] = {
+        "/sbin/fsck.vfat", "/bin/fsck.vfat", "/usr/sbin/fsck.vfat",
+        "/sbin/dosfsck",   "/bin/dosfsck",   "/usr/sbin/dosfsck",
+        "/sbin/fsck.fat",  "/bin/fsck.fat",  "/usr/sbin/fsck.fat",
+        NULL
+    };
+    for (int i = 0; fsck_bins[i]; i++) {
+        if (access(fsck_bins[i], X_OK) == 0) {
+            pid_t p = fork();
+            if (p == 0) {
+                execl(fsck_bins[i], fsck_bins[i], "-a", "-w", devpath, (char *)NULL);
+                _exit(127);
+            } else if (p > 0) {
+                int st = 0;
+                waitpid(p, &st, 0);
+                return;
+            }
+        }
+    }
+
+    int fd = open(devpath, O_RDWR | O_CLOEXEC);
+    if (fd < 0)
+        return;
+
+    unsigned char bpb[512];
+    if (pread(fd, bpb, sizeof(bpb), 0) != (ssize_t)sizeof(bpb) ||
+        bpb[510] != 0x55 || bpb[511] != 0xAA) {
+        close(fd);
+        return;
+    }
+
+    unsigned int bps = (unsigned int)bpb[11] | ((unsigned int)bpb[12] << 8);
+    unsigned int spc = bpb[13];
+    unsigned int rsvd = (unsigned int)bpb[14] | ((unsigned int)bpb[15] << 8);
+    unsigned int nfats = bpb[16];
+    unsigned int fatsz16 = (unsigned int)bpb[22] | ((unsigned int)bpb[23] << 8);
+    unsigned int fatsz32 = (unsigned int)bpb[36] | ((unsigned int)bpb[37] << 8) |
+                           ((unsigned int)bpb[38] << 16) | ((unsigned int)bpb[39] << 24);
+    unsigned int fatsz = fatsz16 ? fatsz16 : fatsz32;
+    if ((bps != 512 && bps != 1024 && bps != 2048 && bps != 4096) ||
+        spc == 0 || rsvd == 0 || nfats == 0 || nfats > 4 || fatsz == 0) {
+        close(fd);
+        return;
+    }
+
+    bool is_fat32 = (fatsz16 == 0 && fatsz32 != 0 && memcmp(&bpb[82], "FAT32", 5) == 0);
+    bool is_fat16 = (!is_fat32 && memcmp(&bpb[54], "FAT16", 5) == 0);
+    if (!is_fat32 && !is_fat16) {
+        close(fd);
+        return;
+    }
+
+    bool modified = false;
+    int bpb_dirty_off = is_fat32 ? 65 : 37;
+    if (bpb[bpb_dirty_off] & 0x01) {
+        bpb[bpb_dirty_off] &= (unsigned char)~0x01;
+        if (pwrite(fd, bpb, sizeof(bpb), 0) == (ssize_t)sizeof(bpb))
+            modified = true;
+    }
+
+    unsigned char fat_sec[512];
+    for (unsigned int f = 0; f < nfats; f++) {
+        off_t fat_off = (off_t)(rsvd + f * fatsz) * (off_t)bps;
+        if (pread(fd, fat_sec, sizeof(fat_sec), fat_off) != (ssize_t)sizeof(fat_sec))
+            continue;
+        bool fmod = false;
+        if (is_fat32) {
+            if ((fat_sec[7] & 0x08) == 0) {
+                fat_sec[7] |= 0x08;
+                fmod = true;
+            }
+        } else {
+            if ((fat_sec[3] & 0x80) == 0) {
+                fat_sec[3] |= 0x80;
+                fmod = true;
+            }
+        }
+        if (fmod && pwrite(fd, fat_sec, sizeof(fat_sec), fat_off) == (ssize_t)sizeof(fat_sec))
+            modified = true;
+    }
+
+    if (is_fat32 && modified) {
+        unsigned int fsinfo_sec = (unsigned int)bpb[48] | ((unsigned int)bpb[49] << 8);
+        if (fsinfo_sec > 0 && fsinfo_sec < rsvd) {
+            unsigned char fsi[512];
+            off_t fsi_off = (off_t)fsinfo_sec * (off_t)bps;
+            if (pread(fd, fsi, sizeof(fsi), fsi_off) == (ssize_t)sizeof(fsi) &&
+                fsi[0] == 0x52 && fsi[1] == 0x52 && fsi[2] == 0x61 && fsi[3] == 0x41 &&
+                fsi[484] == 0x72 && fsi[485] == 0x72 && fsi[486] == 0x41 && fsi[487] == 0x61 &&
+                fsi[510] == 0x55 && fsi[511] == 0xAA) {
+                memset(&fsi[488], 0xFF, 8);
+                (void)pwrite(fd, fsi, sizeof(fsi), fsi_off);
+            }
+        }
+    }
+
+    if (modified)
+        fsync(fd);
+    close(fd);
+}
+
 static void refresh_sdcard_mount_after_usb(void)
 {
     char dev[128] = "";
@@ -740,6 +892,7 @@ static void refresh_sdcard_mount_after_usb(void)
             write_usb_line("/proc/sys/vm/drop_caches", "3");
             unsigned long mflags = MS_NOATIME | MS_NODIRATIME;
             if (strcmp(fstype, "vfat") == 0) {
+                y1_auto_repair_fat(dev);
                 if (mount(dev, "/mnt/sdcard", fstype, mflags, "utf8,errors=continue") != 0 &&
                     mount(dev, "/mnt/sdcard", fstype, mflags, "utf8") != 0) {
                     (void)mount(dev, "/mnt/sdcard", fstype, 0, NULL);
