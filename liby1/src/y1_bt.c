@@ -302,6 +302,10 @@ static uint8_t avrcp_abs_volume = 64; /* 0..127 AVRCP 1.4+ Absolute Volume */
 static bool avrcp_remote_vol_reg_sent = false;
 static bool avrcp_remote_vol_supported = false;
 static uint8_t avrcp_remote_vol_reg_label = 0;
+static int bt_battery_pct = -1;
+static int bt_airpods_left_pct = -1;
+static int bt_airpods_right_pct = -1;
+static int bt_airpods_case_pct = -1;
 static void (*bt_vol_cb)(uint8_t abs_vol) = NULL;
 static uint64_t avrcp_track_uid;
 static uint8_t avrcp_tx_label = 1;
@@ -694,6 +698,10 @@ static void reset_bt_session(void)
     avrcp_vol_notify_pending = false;
     avrcp_remote_vol_reg_sent = false;
     avrcp_remote_vol_supported = false;
+    bt_battery_pct = -1;
+    bt_airpods_left_pct = -1;
+    bt_airpods_right_pct = -1;
+    bt_airpods_case_pct = -1;
     receiver_metadata_request_pending = false;
     receiver_play_status_request_pending = false;
     receiver_art_connect_pending = false;
@@ -3142,6 +3150,33 @@ static void parse_ble_ad_data(const uint8_t *ad, size_t len, struct y1_bt_ble_de
                 if (uuid16 == 0x1812)
                     d->has_hid = true;
             }
+        } else if (etype == 0x16 && elen >= 4) {
+            /* BLE Battery Service Data (UUID 0x180F) */
+            uint16_t uuid16 = (uint16_t)ad[pos + 2] | ((uint16_t)ad[pos + 3] << 8);
+            if (uuid16 == 0x180F && ad[pos + 4] <= 100) {
+                bt_battery_pct = (int)ad[pos + 4];
+            }
+        } else if (etype == 0xFF && elen >= 15 &&
+                   ad[pos + 2] == 0x4C && ad[pos + 3] == 0x00 &&
+                   ad[pos + 4] == 0x07) {
+            /* Apple Continuity Proximity Pairing (AirPods L/R/Case battery) */
+            uint8_t status = ad[pos + 10];
+            uint8_t b1 = ad[pos + 11] & 0x0F;
+            uint8_t b2 = (ad[pos + 11] >> 4) & 0x0F;
+            uint8_t bc = ad[pos + 12] & 0x0F;
+            bool flipped = (status & 0x20) == 0;
+            int lp = (flipped ? b1 : b2) <= 10 ? (int)(flipped ? b1 : b2) * 10 : -1;
+            int rp = (flipped ? b2 : b1) <= 10 ? (int)(flipped ? b2 : b1) * 10 : -1;
+            int cp = (bc <= 10) ? (int)bc * 10 : -1;
+            bt_airpods_left_pct = lp;
+            bt_airpods_right_pct = rp;
+            bt_airpods_case_pct = cp;
+            if (lp >= 0 && rp >= 0)
+                bt_battery_pct = (lp < rp) ? lp : rp;
+            else if (lp >= 0)
+                bt_battery_pct = lp;
+            else if (rp >= 0)
+                bt_battery_pct = rp;
         }
         pos += 1 + elen;
     }
@@ -4938,6 +4973,27 @@ uint8_t y1_bt_get_absolute_volume(void)
 bool y1_bt_has_absolute_volume(void)
 {
     return avrcp_remote_vol_supported && (cid_avctp_remote != 0);
+}
+
+int y1_bt_get_battery_percent(void)
+{
+    pthread_mutex_lock(&bt_mtx);
+    int pct = bt_battery_pct;
+    pthread_mutex_unlock(&bt_mtx);
+    return pct;
+}
+
+bool y1_bt_get_airpods_battery(int *left_pct, int *right_pct, int *case_pct)
+{
+    pthread_mutex_lock(&bt_mtx);
+    int l = bt_airpods_left_pct;
+    int r = bt_airpods_right_pct;
+    int c = bt_airpods_case_pct;
+    pthread_mutex_unlock(&bt_mtx);
+    if (left_pct) *left_pct = l;
+    if (right_pct) *right_pct = r;
+    if (case_pct) *case_pct = c;
+    return (l >= 0 || r >= 0 || c >= 0);
 }
 
 bool y1_bt_set_absolute_volume(uint8_t abs_vol)

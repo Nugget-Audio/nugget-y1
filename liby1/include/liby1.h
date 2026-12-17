@@ -542,6 +542,15 @@ void y1_bt_set_volume_callback(void (*cb)(uint8_t abs_vol));
 bool y1_bt_set_absolute_volume(uint8_t abs_vol);
 uint8_t y1_bt_get_absolute_volume(void);
 bool y1_bt_has_absolute_volume(void);
+int  y1_bt_get_battery_percent(void);
+bool y1_bt_get_airpods_battery(int *left_pct, int *right_pct, int *case_pct);
+void y1_cpu_set_dynamic_max_mhz(int mhz);
+int  y1_cpu_get_dynamic_max_mhz(void);
+void y1_power_set_fast_charge(bool enable);
+void y1_power_set_charge_limit(int pct);
+void y1_power_apply_charge_policy(void);
+void y1_audio_set_dma_buffer_kb(int kb);
+int  y1_audio_get_dma_buffer_kb(void);
 
 /* Multi-device Connection Management (up to Y1_BT_MAX_CONNECTIONS concurrent links) */
 #define Y1_BT_MAX_CONNECTIONS 4

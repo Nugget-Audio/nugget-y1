@@ -895,7 +895,7 @@ static void load_prefs(void)
             if (sscanf(line, "%63[^=]=%d", k, &v) == 2) {
                 if (strcmp(k, "lang") == 0) g_lang = (v == 1) ? 1 : 0;
                 else if (strcmp(k, "dark_mode") == 0) g_dark_mode = v ? 1 : 0;
-                else if (strcmp(k, "brightness_pct") == 0 && v >= 5 && v <= 100) g_brightness = v;
+                else if (strcmp(k, "brightness_pct") == 0 && v >= 1 && v <= 100) g_brightness = v;
             }
         }
         fclose(f);
@@ -4244,7 +4244,7 @@ static void handle_non_select_button(uint32_t btn, int ev_value)
             y1_backlight_set_percent(g_brightness);
         } else if (btn == Y1_BTN_SCROLL_BACK || btn == Y1_BTN_LEFT) {
             g_brightness -= 5;
-            if (g_brightness < 5) g_brightness = 5;
+            if (g_brightness < 1) g_brightness = 1;
             y1_backlight_set_percent(g_brightness);
         }
         return;
@@ -4775,7 +4775,7 @@ int main(void)
                 }
                 else if (strcmp(mcmd.cmd, "set_brightness") == 0) {
                     int b = mcmd.ival;
-                    if (b < 5) b = 5;
+                    if (b < 1) b = 1;
                     if (b > 100) b = 100;
                     g_brightness = b;
                     if (!g_screen_off) y1_backlight_set_percent(g_brightness);
@@ -4808,7 +4808,7 @@ int main(void)
         bool home_art_anim = (!g_screen_off && !g_usb_active && !g_wp_album_art &&
                               g_screen == SCR_HOME && st.playing && st.has_track);
         float modal_target = (g_ctx_open || g_pl_pick_open || g_vol_warn_open || g_slider_open || g_dd_open) ? 1.0f : 0.0f;
-        float slider_target = (float)(g_brightness - 5) / 95.0f;
+        float slider_target = (float)(g_brightness - 1) / 99.0f;
         bool anim_pending = (fabsf(g_trans_x) > 0.5f ||
                              fabsf(g_bg_blur_anim - target_blur) > 0.02f ||
                              fabsf(g_home_scroll_anim - (float)g_home_scroll) > 0.02f ||

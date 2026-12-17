@@ -18,6 +18,122 @@ static bool screen_off_clamped = false;
 static int conv_saved_mode = -1;
 static int conv_saved_dual = -1;
 static int conv_boost_ref = 0;
+static int dynamic_max_khz = 1001000;
+static int g_fast_charge = 0;
+static int g_charge_limit = 0;
+static bool g_charge_limit_tripped = false;
+
+static void cpu_load_dynamic_max_from_conf(void)
+{
+    FILE *f = fopen("/mnt/sdcard/.system/configapp/settings.conf", "r");
+    if (!f)
+        return;
+    char line[128];
+    while (fgets(line, sizeof(line), f)) {
+        char k[64];
+        int v = 0;
+        if (sscanf(line, "%63[^=]=%d", k, &v) == 2 && strcmp(k, "dynamic_max_mhz") == 0) {
+            if (v >= 299 && v <= 1300)
+                dynamic_max_khz = v * 1000;
+        }
+    }
+    fclose(f);
+}
+
+void y1_cpu_set_dynamic_max_mhz(int mhz)
+{
+    if (mhz < 299) mhz = 299;
+    if (mhz > 1300) mhz = 1300;
+    pthread_mutex_lock(&cpu_mtx);
+    dynamic_max_khz = mhz * 1000;
+    if (!screen_off_clamped && current_cpu_mode == Y1_CPU_MODE_DYNAMIC) {
+        current_cpu_mode = -1;
+        /* Re-apply dynamic bounds immediately */
+        char max_str[24];
+        snprintf(max_str, sizeof(max_str), "%d\n", dynamic_max_khz);
+        for (int cpu = 0; cpu < 2; cpu++) {
+            if (cpu == 1 && !y1_cpu_is_dual_core())
+                continue;
+            char p[128];
+            snprintf(p, sizeof(p), "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_max_freq", cpu);
+            y1_sysfs_write(p, max_str);
+        }
+        current_cpu_mode = Y1_CPU_MODE_DYNAMIC;
+    }
+    pthread_mutex_unlock(&cpu_mtx);
+}
+
+int y1_cpu_get_dynamic_max_mhz(void)
+{
+    return dynamic_max_khz / 1000;
+}
+
+void y1_power_set_fast_charge(bool enable)
+{
+    g_fast_charge = enable ? 1 : 0;
+    /* MT6323 CHR_CON4 (0x0008) RG_CS_VTH[3:0]: 0x07 = 800 mA (fast), 0x0C = 450 mA (std) */
+    y1_sysfs_write("/sys/devices/platform/mt-pmic/pmic_access",
+                   enable ? "0008 7\n" : "0008 c\n");
+}
+
+void y1_power_set_charge_limit(int pct)
+{
+    if (pct != 0 && pct < 50) pct = 50;
+    if (pct > 100) pct = 100;
+    g_charge_limit = pct;
+    if (pct == 0)
+        g_charge_limit_tripped = false;
+    y1_power_apply_charge_policy();
+}
+
+void y1_power_apply_charge_policy(void)
+{
+    /* Sync from settings.conf if present */
+    FILE *f = fopen("/mnt/sdcard/.system/configapp/settings.conf", "r");
+    if (f) {
+        char line[128];
+        while (fgets(line, sizeof(line), f)) {
+            char k[64];
+            int v = 0;
+            if (sscanf(line, "%63[^=]=%d", k, &v) == 2) {
+                if (strcmp(k, "fast_charge") == 0) g_fast_charge = v ? 1 : 0;
+                else if (strcmp(k, "charge_limit") == 0) g_charge_limit = v;
+            }
+        }
+        fclose(f);
+    }
+
+    int cap = -1;
+    y1_sysfs_read_int("/sys/class/power_supply/battery/capacity", &cap);
+
+    bool disable_chg = false;
+    if (g_charge_limit > 0 && cap >= 0) {
+        if (cap >= g_charge_limit)
+            g_charge_limit_tripped = true;
+        else if (cap <= g_charge_limit - 5)
+            g_charge_limit_tripped = false;
+        disable_chg = g_charge_limit_tripped;
+    } else {
+        g_charge_limit_tripped = false;
+    }
+
+    /* Read MT6323 CHR_CON0 (0x0000) and toggle RG_CHR_EN (bit 4 = 0x10) */
+    y1_sysfs_write("/sys/devices/platform/mt-pmic/pmic_access", "0000\n");
+    int con0 = 0;
+    if (y1_sysfs_read_int("/sys/devices/platform/mt-pmic/pmic_access", &con0)) {
+        int new_con0 = disable_chg ? (con0 & ~0x10) : (con0 | 0x10);
+        if (new_con0 != con0) {
+            char cmd[32];
+            snprintf(cmd, sizeof(cmd), "0000 %x\n", (unsigned int)new_con0);
+            y1_sysfs_write("/sys/devices/platform/mt-pmic/pmic_access", cmd);
+        }
+    }
+
+    if (!disable_chg) {
+        y1_sysfs_write("/sys/devices/platform/mt-pmic/pmic_access",
+                       g_fast_charge ? "0008 7\n" : "0008 c\n");
+    }
+}
 
 static void write_cpu_node(int cpu, const char *node, const char *val)
 {
@@ -95,11 +211,16 @@ static void cpu_set_mode_locked(int mode)
 
         case Y1_CPU_MODE_DYNAMIC:
         default:
-            /* Ondemand min_opp (299 MHz) - 1001 MHz */
+        {
+            /* Ondemand min_opp (299 MHz) - customizable dynamic_max_khz (default 1001 MHz) */
+            cpu_load_dynamic_max_from_conf();
+            char max_str[24];
+            snprintf(max_str, sizeof(max_str), "%d\n", dynamic_max_khz);
             y1_sysfs_write("/proc/cpufreq/usb_raise_freq", "0\n");
-            write_cpu_freq_bounds(cpu, min_f, "1001000\n");
+            write_cpu_freq_bounds(cpu, min_f, max_str);
             write_cpu_node(cpu, "scaling_governor", "ondemand\n");
             break;
+        }
         }
     }
 

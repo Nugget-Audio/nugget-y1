@@ -283,10 +283,11 @@ def patch_kernel(in_path: str, out_path: str) -> None:
             raise RuntimeError(f"SPT511X key patch @ {hex(va)}: expected {hex(expected_insn)}, got {hex(cur_insn)}")
         struct.pack_into("<I", image, off, new_insn)
 
-    # Lower lowest mt_cpufreq OPP [4] (598000 KHz @ 1150 mV -> 299000 KHz @ 1000 mV)
-    # for longer screen-off music playback battery life (1196 MHz ARMPLL VCO / 4).
+    # Lower & undervolt mt_cpufreq OPPs for longer screen-off music playback battery life:
+    #   OPP [3]: 806000 KHz @ 1150 mV -> 806000 KHz @ 1100 mV
+    #   OPP [4]: 598000 KHz @ 1150 mV -> 299000 KHz @  950 mV (1196 MHz ARMPLL VCO / 4)
     opp_old = struct.pack("<IIII", 806000, 1150, 598000, 1150)
-    opp_new = struct.pack("<IIII", 806000, 1150, 299000, 1000)
+    opp_new = struct.pack("<IIII", 806000, 1100, 299000, 950)
     opp_hits = 0
     search_pos = 0
     while True:

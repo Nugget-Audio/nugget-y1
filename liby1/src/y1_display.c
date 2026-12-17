@@ -551,6 +551,39 @@ bool y1_fb_display_raw_screen(const char *name, uint16_t *out_fb16,
 static pthread_mutex_t bl_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct timespec last_bl_write_ts = {0, 0};
 
+static int last_k_val = -1;
+static int last_isink_step = -1;
+static int last_isink_duty = -1;
+
+static void y1_pmic_set_isink_backlight(int step, int duty, bool force_step)
+{
+    /* MT6323 ISINK0 (0x0330/0x0334) + ISINK1 (0x0338/0x033C):
+     *   CON0 [12:8]  = DIM_DUTY (0..31 -> 1/32 .. 32/32 PWM duty)
+     *   CON2 [14:12] = CH_STEP  (0=4mA, 1=8mA, 2=12mA, 3=16mA, 4=20mA, 5=24mA) */
+    if (step < 0) step = 0;
+    if (step > 5) step = 5;
+    if (duty < 0) duty = 0;
+    if (duty > 31) duty = 31;
+
+    char cmd[32];
+    if (force_step || step != last_isink_step) {
+        unsigned int con2 = (unsigned int)(step << 12);
+        snprintf(cmd, sizeof(cmd), "0334 %x\n", con2);
+        y1_sysfs_write("/sys/devices/platform/mt-pmic/pmic_access", cmd);
+        snprintf(cmd, sizeof(cmd), "033c %x\n", con2);
+        y1_sysfs_write("/sys/devices/platform/mt-pmic/pmic_access", cmd);
+        last_isink_step = step;
+    }
+    if (force_step || duty != last_isink_duty) {
+        unsigned int con0 = (unsigned int)(duty << 8);
+        snprintf(cmd, sizeof(cmd), "0330 %x\n", con0);
+        y1_sysfs_write("/sys/devices/platform/mt-pmic/pmic_access", cmd);
+        snprintf(cmd, sizeof(cmd), "0338 %x\n", con0);
+        y1_sysfs_write("/sys/devices/platform/mt-pmic/pmic_access", cmd);
+        last_isink_duty = duty;
+    }
+}
+
 void y1_backlight_set_raw(int val)
 {
     if (val < 0) val = 0;
@@ -563,34 +596,72 @@ void y1_backlight_set_raw(int val)
         return;
     }
 
-    /* Rate-limit consecutive non-zero writes so rapid wheel adjustments
-     * never overwhelm the MT6572 PMIC/PWM backlight kernel driver. */
+    /* Rate-limit consecutive non-zero writes (25 ms) so rapid wheel adjustments
+     * in Quick Screen never overwhelm the MT6572 PMIC/PWRAP SPI bus. */
     if (val > 0 && last_bl_hw_val > 0 && last_bl_write_ts.tv_sec != 0) {
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
         long long elapsed_us =
             (long long)(now.tv_sec - last_bl_write_ts.tv_sec) * 1000000LL +
             (long long)(now.tv_nsec - last_bl_write_ts.tv_nsec) / 1000LL;
-        if (elapsed_us >= 0 && elapsed_us < 8000LL) {
-            usleep((useconds_t)(8000LL - elapsed_us));
+        if (elapsed_us >= 0 && elapsed_us < 25000LL) {
+            usleep((useconds_t)(25000LL - elapsed_us));
         }
+    }
+
+    /* Map extended 1..255 range onto stock kernel + MT6323 ISINK0/ISINK1:
+     *   0       : OFF
+     *   1..15   : Ultra-low (ISINK 4 mA, duty 0..5 -> 6x dimmer than stock min)
+     *   16..220 : Standard kernel curve (mapped cleanly across 1..255)
+     *   221..255: High-brightness boost (ISINK 20..24 mA, duty 24..31) */
+    int k_val = val;
+    if (val >= 1 && val <= 15) {
+        k_val = 1;
+    } else if (val >= 16 && val <= 220) {
+        k_val = 1 + ((val - 16) * 254) / 204;
+    } else if (val >= 221) {
+        k_val = 255;
     }
 
     if (bl_fd < 0) {
         bl_fd = open(Y1_BL_SYSFS_PATH, O_WRONLY | O_CLOEXEC);
     }
     if (bl_fd >= 0) {
-        char buf[16];
-        int len = snprintf(buf, sizeof(buf), "%d\n", val);
-        lseek(bl_fd, 0, SEEK_SET);
-        ssize_t w = write(bl_fd, buf, (size_t)len);
-        if (w < 0) {
-            close(bl_fd);
-            bl_fd = open(Y1_BL_SYSFS_PATH, O_WRONLY | O_CLOEXEC);
-            if (bl_fd >= 0)
-                w = write(bl_fd, buf, (size_t)len);
+        bool k_changed = (k_val != last_k_val || val == 0 || last_bl_hw_val <= 0);
+        ssize_t w = 0;
+        if (k_changed) {
+            char buf[16];
+            int len = snprintf(buf, sizeof(buf), "%d\n", k_val);
+            lseek(bl_fd, 0, SEEK_SET);
+            w = write(bl_fd, buf, (size_t)len);
+            if (w < 0) {
+                close(bl_fd);
+                bl_fd = open(Y1_BL_SYSFS_PATH, O_WRONLY | O_CLOEXEC);
+                if (bl_fd >= 0)
+                    w = write(bl_fd, buf, (size_t)len);
+            }
+            if (w >= 0) {
+                last_k_val = k_val;
+                if (val == 0 || (val >= 16 && val <= 220)) {
+                    last_isink_step = -1;
+                    last_isink_duty = -1;
+                }
+            }
         }
         if (w >= 0) {
+            if (val >= 1 && val <= 15) {
+                int duty = ((val - 1) * 5) / 14; /* 0..5 at 4 mA */
+                if (k_changed)
+                    usleep(2000);
+                y1_pmic_set_isink_backlight(0, duty, k_changed);
+            } else if (val >= 221) {
+                int step = (val >= 240) ? 5 : 4; /* 20 mA -> 24 mA */
+                int duty = (val >= 240) ? (24 + ((val - 240) * 7) / 15)
+                                        : (26 + ((val - 221) * 5) / 18);
+                if (k_changed)
+                    usleep(2000);
+                y1_pmic_set_isink_backlight(step, duty, k_changed);
+            }
             last_bl_hw_val = val;
             clock_gettime(CLOCK_MONOTONIC, &last_bl_write_ts);
         }
@@ -731,33 +802,39 @@ bool y1_display_is_early_suspended(void)
 
 void y1_power_set_idle_sleep(bool allow_suspend)
 {
-    pthread_mutex_lock(&disp_pwr_mtx);
-    if (allow_suspend) {
-        if (y1_usb_is_storage_attached() || y1_bt_is_receiver_mode() || !early_suspended) {
-            pthread_mutex_unlock(&disp_pwr_mtx);
-            return;
-        }
-        y1_audio_mark_suspended(true);
-        y1_sysfs_write("/sys/power/wake_unlock", "rockbox_active\n");
-        y1_sysfs_write("/sys/power/wake_unlock", "y1play\n");
-        mem_suspend_entered = true;
-        /* Enable kernel autosleep so if a transient kernel wakelock (PMIC/battery/MMC)
-         * blocks the immediate /sys/power/state write, the kernel still enters true
-         * mem suspend automatically as soon as that wakelock drops. */
-        y1_sysfs_write("/sys/power/autosleep", "mem\n");
-        y1_sysfs_write("/sys/power/state", "mem\n");
-        y1_log("[liby1-pwr] Released wakelocks for true mem suspend\n");
-    } else {
-        bool was_mem = mem_suspend_entered;
-        mem_suspend_entered = false;
+    if (!allow_suspend) {
+        /* Never block on disp_pwr_mtx when waking (may be called from tick_worker
+         * IRQ context while backlight_thread holds disp_pwr_mtx in early_suspend). */
         y1_sysfs_write("/sys/power/autosleep", "off\n");
         y1_sysfs_write("/sys/power/wake_lock", "rockbox_active\n");
-        pthread_mutex_unlock(&disp_pwr_mtx);
-        if (was_mem) {
-            y1_audio_reinit_if_open();
+        if (pthread_mutex_trylock(&disp_pwr_mtx) == 0) {
+            bool was_mem = mem_suspend_entered;
+            mem_suspend_entered = false;
+            pthread_mutex_unlock(&disp_pwr_mtx);
+            if (was_mem) {
+                y1_audio_reinit_if_open();
+            }
+        } else {
+            mem_suspend_entered = false;
         }
         return;
     }
+
+    pthread_mutex_lock(&disp_pwr_mtx);
+    if (y1_usb_is_storage_attached() || y1_bt_is_receiver_mode() || !early_suspended) {
+        pthread_mutex_unlock(&disp_pwr_mtx);
+        return;
+    }
+    y1_audio_mark_suspended(true);
+    y1_sysfs_write("/sys/power/wake_unlock", "rockbox_active\n");
+    y1_sysfs_write("/sys/power/wake_unlock", "y1play\n");
+    mem_suspend_entered = true;
+    /* Enable kernel autosleep so if a transient kernel wakelock (PMIC/battery/MMC)
+     * blocks the immediate /sys/power/state write, the kernel still enters true
+     * mem suspend automatically as soon as that wakelock drops. */
+    y1_sysfs_write("/sys/power/autosleep", "mem\n");
+    y1_sysfs_write("/sys/power/state", "mem\n");
+    y1_log("[liby1-pwr] Released wakelocks for true mem suspend\n");
     pthread_mutex_unlock(&disp_pwr_mtx);
 }
 

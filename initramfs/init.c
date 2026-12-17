@@ -1432,7 +1432,7 @@ static void ftu_apply_nugget_cfg(const char *cfg_path)
         }
         else if (strcasecmp(key, "brightness_pct") == 0 || strcasecmp(key, "brightness") == 0) {
             brightness_pct = atoi(val);
-            if (brightness_pct < 5) brightness_pct = 5;
+            if (brightness_pct < 1) brightness_pct = 1;
             if (brightness_pct > 100) brightness_pct = 100;
         }
         /* 7. Dark/Light mode Settings/MeUI */

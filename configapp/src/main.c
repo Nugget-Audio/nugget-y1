@@ -60,6 +60,11 @@ static struct {
     int  wheel_speed;      /* 1..5 (default 3 = Normal) */
     int  wheel_accel;      /* 0..3 (default 2 = Medium) */
     int  wheel_inertia;    /* 0..3 (default 1 = Low) */
+    int  fast_charge;      /* 0 = Off (450mA), 1 = On (800mA) */
+    int  charge_limit;     /* 0 = Off, 80, 85, 90, 95 (%) */
+    int  dynamic_max_mhz;  /* 299, 598, 806, 1001, 1209, 1300 */
+    int  audio_dma_kb;     /* 32, 64, 128, 256 (32 forced in Transparency Mode) */
+    int  screen_timeout;   /* 0 = Off, 1 = 1 min (Center to wake) */
 } g_cfg = {
     .lang             = 0,
     .dark_mode        = 0,
@@ -79,7 +84,12 @@ static struct {
     .wheel_touch_btn  = 0,
     .wheel_speed      = 3,
     .wheel_accel      = 2,
-    .wheel_inertia    = 1
+    .wheel_inertia    = 1,
+    .fast_charge      = 0,
+    .charge_limit     = 0,
+    .dynamic_max_mhz  = 1001,
+    .audio_dma_kb     = 64,
+    .screen_timeout   = 1
 };
 
 static bool g_should_exit = false;
@@ -170,6 +180,11 @@ static void save_settings_conf(void)
     fprintf(f, "wheel_speed=%d\n", g_cfg.wheel_speed);
     fprintf(f, "wheel_accel=%d\n", g_cfg.wheel_accel);
     fprintf(f, "wheel_inertia=%d\n", g_cfg.wheel_inertia);
+    fprintf(f, "fast_charge=%d\n", g_cfg.fast_charge);
+    fprintf(f, "charge_limit=%d\n", g_cfg.charge_limit);
+    fprintf(f, "dynamic_max_mhz=%d\n", g_cfg.dynamic_max_mhz);
+    fprintf(f, "audio_dma_kb=%d\n", g_cfg.audio_dma_kb);
+    fprintf(f, "screen_timeout=%d\n", g_cfg.screen_timeout);
     fclose(f);
     y1_wheel_reload_config();
 }
@@ -186,6 +201,10 @@ static void apply_all_settings(void)
         y1_cpu_set_dual_core(g_cfg.dual_core == 2);
     if (g_cfg.cpu_mode >= 0)
         y1_cpu_set_mode(g_cfg.cpu_mode);
+    y1_cpu_set_dynamic_max_mhz(g_cfg.dynamic_max_mhz);
+    y1_audio_set_dma_buffer_kb(g_cfg.audio_dma_kb);
+    y1_power_set_fast_charge(g_cfg.fast_charge != 0);
+    y1_power_set_charge_limit(g_cfg.charge_limit);
     if (g_cfg.usb_ipod_mode != 1)
         y1_usb_set_ipod_mode(g_cfg.usb_ipod_mode == 2);
     if (y1_usb_is_storage_attached())
@@ -208,7 +227,7 @@ static void load_settings_conf(void)
         if (sscanf(line, "%63[^=]=%d", key, &val) == 2) {
             if (strcmp(key, "lang") == 0) g_cfg.lang = (val == 1) ? 1 : 0;
             else if (strcmp(key, "dark_mode") == 0) g_cfg.dark_mode = val ? 1 : 0;
-            else if (strcmp(key, "brightness_pct") == 0) g_cfg.brightness_pct = val;
+            else if (strcmp(key, "brightness_pct") == 0) g_cfg.brightness_pct = (val < 1) ? 1 : (val > 100 ? 100 : val);
             else if (strcmp(key, "eco_mode") == 0) g_cfg.eco_mode = val;
             else if (strcmp(key, "touch_scan") == 0) g_cfg.touch_scan = val;
             else if (strcmp(key, "vibrate_ms") == 0) g_cfg.vibrate_ms = val;
@@ -225,6 +244,11 @@ static void load_settings_conf(void)
             else if (strcmp(key, "wheel_speed") == 0) g_cfg.wheel_speed = (val < 1) ? 1 : (val > 5 ? 5 : val);
             else if (strcmp(key, "wheel_accel") == 0) g_cfg.wheel_accel = (val < 0) ? 0 : (val > 3 ? 3 : val);
             else if (strcmp(key, "wheel_inertia") == 0) g_cfg.wheel_inertia = (val < 0) ? 0 : (val > 3 ? 3 : val);
+            else if (strcmp(key, "fast_charge") == 0) g_cfg.fast_charge = val ? 1 : 0;
+            else if (strcmp(key, "charge_limit") == 0) g_cfg.charge_limit = (val == 80 || val == 85 || val == 90 || val == 95) ? val : 0;
+            else if (strcmp(key, "dynamic_max_mhz") == 0) g_cfg.dynamic_max_mhz = (val >= 299 && val <= 1300) ? val : 1001;
+            else if (strcmp(key, "audio_dma_kb") == 0) g_cfg.audio_dma_kb = (val == 32 || val == 64 || val == 128 || val == 256) ? val : 64;
+            else if (strcmp(key, "screen_timeout") == 0) g_cfg.screen_timeout = val ? 1 : 0;
         }
     }
     fclose(f);
@@ -787,6 +811,10 @@ static void set_cpu_mode(int v)
     save_settings_conf();
     if (g_cfg.cpu_mode >= 0)
         y1_cpu_set_mode(g_cfg.cpu_mode);
+    y1_cpu_set_dynamic_max_mhz(g_cfg.dynamic_max_mhz);
+    y1_audio_set_dma_buffer_kb(g_cfg.audio_dma_kb);
+    y1_power_set_fast_charge(g_cfg.fast_charge != 0);
+    y1_power_set_charge_limit(g_cfg.charge_limit);
 }
 
 static int get_dual_core(void) { return g_cfg.dual_core; }
@@ -1974,7 +2002,7 @@ static struct cfg_item display_items[] = {
     { NULL,             STR_WALLPAPER_EN,        STR_WALLPAPER_KO,        NULL, NULL, "image",   CFG_TYPE_ACTION,   0, 0,   0, NULL, NULL, NULL, 0, NULL,             NULL,             NULL, act_open_wallpaper },
     { NULL,             "Boot Screen Image",     "부팅 화면 이미지",       NULL, NULL, "image",   CFG_TYPE_ACTION,   0, 0,   0, NULL, NULL, NULL, 0, NULL,             NULL,             NULL, act_open_boot_screen },
     { NULL,             STR_FONT_EN,             STR_FONT_KO,             NULL, NULL, "sliders", CFG_TYPE_ACTION,   0, 0,   0, NULL, NULL, NULL, 0, NULL,             NULL,             NULL, act_open_font },
-    { "brightness_pct", STR_BRIGHTNESS_EN,       STR_BRIGHTNESS_KO,       NULL, NULL, "sun",     CFG_TYPE_INT,      5, 100, 5, "%",  NULL, NULL, 0, get_brightness,   set_brightness,   NULL, NULL },
+    { "brightness_pct", STR_BRIGHTNESS_EN,       STR_BRIGHTNESS_KO,       NULL, NULL, "sun",     CFG_TYPE_INT,      1, 100, 5, "%",  NULL, NULL, 0, get_brightness,   set_brightness,   NULL, NULL },
     { "eco_mode",       STR_DISPLAY_ECO_MODE_EN, STR_DISPLAY_ECO_MODE_KO, STR_PANEL_LOW_POWER_MODE_EN, STR_PANEL_LOW_POWER_MODE_KO, "sliders", CFG_TYPE_TRISTATE, 0, 2, 1, NULL, NULL, NULL, 0, get_eco_mode, set_eco_mode, NULL, NULL },
     { "touch_scan",     STR_TOUCH_WHEEL_EN,      STR_TOUCH_WHEEL_KO,      NULL, NULL, "activity",CFG_TYPE_TRISTATE, 0, 2,   1, NULL, NULL, NULL, 0, get_touch_scan,   set_touch_scan,   NULL, NULL },
     { "smooth_wheel",   "Smooth Clickwheel",     "부드러운 클릭휠",        "High-resolution wheel scrolling", "고해상도 휠 스크롤", "disc", CFG_TYPE_TOGGLE, 0, 1, 1, NULL, NULL, NULL, 0, get_smooth_wheel, set_smooth_wheel, NULL, NULL },
@@ -1989,10 +2017,71 @@ static struct cfg_item clickwheel_items[] = {
     { "wheel_inertia",   "Inertia",                   "관성",             "Coast after lifting finger",          "손을 뗀 후 관성 스크롤",       "disc",     CFG_TYPE_CHOICE, 0, 3, 1, NULL, wheel_level_choices, wheel_level_choices_ko, 4, get_wheel_inertia, set_wheel_inertia, NULL, NULL },
 };
 
+static const char *dyn_max_choices[] = { "299 MHz", "598 MHz", "806 MHz", "1001 MHz", "1209 MHz", "1300 MHz" };
+static const int dyn_max_vals[] = { 299, 598, 806, 1001, 1209, 1300 };
+static int get_dynamic_max(void) {
+    for (int i = 0; i < 6; i++) if (g_cfg.dynamic_max_mhz == dyn_max_vals[i]) return i;
+    return 3;
+}
+static void set_dynamic_max(int idx) {
+    if (idx < 0) idx = 0;
+    if (idx > 5) idx = 5;
+    g_cfg.dynamic_max_mhz = dyn_max_vals[idx];
+    save_settings_conf();
+    y1_cpu_set_dynamic_max_mhz(g_cfg.dynamic_max_mhz);
+}
+
+static int get_fast_charge(void) { return g_cfg.fast_charge; }
+static void set_fast_charge(int v) {
+    g_cfg.fast_charge = v ? 1 : 0;
+    save_settings_conf();
+    y1_power_set_fast_charge(g_cfg.fast_charge != 0);
+}
+
+static const char *chg_limit_choices[] = { "Off (100%)", "80%", "85%", "90%", "95%" };
+static const char *chg_limit_choices_ko[] = { "꺼짐 (100%)", "80%", "85%", "90%", "95%" };
+static const int chg_limit_vals[] = { 0, 80, 85, 90, 95 };
+static int get_charge_limit(void) {
+    for (int i = 0; i < 5; i++) if (g_cfg.charge_limit == chg_limit_vals[i]) return i;
+    return 0;
+}
+static void set_charge_limit(int idx) {
+    if (idx < 0) idx = 0;
+    if (idx > 4) idx = 4;
+    g_cfg.charge_limit = chg_limit_vals[idx];
+    save_settings_conf();
+    y1_power_set_charge_limit(g_cfg.charge_limit);
+}
+
+static const char *dma_buf_choices[] = { "32 KB", "64 KB", "128 KB", "256 KB" };
+static const int dma_buf_vals[] = { 32, 64, 128, 256 };
+static int get_audio_dma_kb(void) {
+    for (int i = 0; i < 4; i++) if (g_cfg.audio_dma_kb == dma_buf_vals[i]) return i;
+    return 1;
+}
+static void set_audio_dma_kb(int idx) {
+    if (idx < 0) idx = 0;
+    if (idx > 3) idx = 3;
+    g_cfg.audio_dma_kb = dma_buf_vals[idx];
+    save_settings_conf();
+    y1_audio_set_dma_buffer_kb(g_cfg.audio_dma_kb);
+}
+
+static int get_screen_timeout(void) { return g_cfg.screen_timeout; }
+static void set_screen_timeout(int v) {
+    g_cfg.screen_timeout = v ? 1 : 0;
+    save_settings_conf();
+}
+
 static struct cfg_item cpu_items[] = {
     { "cpu_mode",         STR_CPU_GOVERNOR_EN,     STR_CPU_GOVERNOR_KO,     NULL, NULL, "cpu",     CFG_TYPE_CHOICE,   0, 5, 1, NULL, cpu_mode_choices, cpu_mode_choices_ko, 6, get_cpu_mode,     set_cpu_mode,     NULL, NULL },
+    { "dynamic_max_mhz",  "Dynamic Max Clock",     "동적 최대 클럭",         "Max frequency in Dynamic mode", "동적 모드 최대 CPU 클럭", "cpu", CFG_TYPE_CHOICE, 0, 5, 1, NULL, dyn_max_choices, dyn_max_choices, 6, get_dynamic_max, set_dynamic_max, NULL, NULL },
     { "dual_core",        STR_DUAL_CORE_EN,        STR_DUAL_CORE_KO,        NULL, NULL, "cpu",     CFG_TYPE_TRISTATE, 0, 2, 1, NULL, NULL,             NULL,                0, get_dual_core,    set_dual_core,    NULL, NULL },
     { "screen_off_clamp", STR_SCREEN_OFF_CLAMP_EN, STR_SCREEN_OFF_CLAMP_KO, STR_CLAMP_TO_390MHZ_OFF_SCREEN_EN, STR_CLAMP_TO_390MHZ_OFF_SCREEN_KO, "sliders", CFG_TYPE_TRISTATE, 0, 2, 1, NULL, NULL, NULL, 0, get_screen_clamp, set_screen_clamp, NULL, NULL },
+    { "fast_charge",      "Fast Charging (800mA)", "고속 충전 (800mA)",      "Boost MT6323 charger from 450mA to 800mA", "충전 전류를 450mA에서 800mA로 증가", "battery", CFG_TYPE_TOGGLE, 0, 1, 1, NULL, NULL, NULL, 0, get_fast_charge, set_fast_charge, NULL, NULL },
+    { "charge_limit",     "Charge Limit",          "충전 제한",              "Stop charging at target battery %", "목표 배터리 잔량에서 충전 중지", "battery", CFG_TYPE_CHOICE, 0, 4, 1, NULL, chg_limit_choices, chg_limit_choices_ko, 5, get_charge_limit, set_charge_limit, NULL, NULL },
+    { "audio_dma_kb",     "Audio DMA Buffer",      "오디오 DMA 버퍼",        "Larger saves battery (32KB in Transparency)", "클수록 배터리 절약 (주변소리 모드 32KB 고정)", "sliders", CFG_TYPE_CHOICE, 0, 3, 1, NULL, dma_buf_choices, dma_buf_choices, 4, get_audio_dma_kb, set_audio_dma_kb, NULL, NULL },
+    { "screen_timeout",   "Screen Timeout (1m)",   "화면 자동 꺼짐 (1분)",    "Sleep after 1 min; click Center to wake", "1분 후 화면 꺼짐, 센터 버튼으로 켜기", "clock", CFG_TYPE_TOGGLE, 0, 1, 1, NULL, NULL, NULL, 0, get_screen_timeout, set_screen_timeout, NULL, NULL },
     { NULL,               STR_LIVE_CLOCK_EN,       STR_LIVE_CLOCK_KO,       NULL, NULL, "activity",CFG_TYPE_INFO,     0, 0, 0, NULL, NULL,             NULL,                0, NULL,             NULL,             info_cpu, NULL },
 };
 
@@ -4922,7 +5011,7 @@ static int run_configapp_cli(int argc, char **argv)
         }
         if (strcmp(k, "lang") == 0) g_cfg.lang = (v == 1) ? 1 : 0;
         else if (strcmp(k, "dark_mode") == 0) g_cfg.dark_mode = v ? 1 : 0;
-        else if (strcmp(k, "brightness_pct") == 0) { g_cfg.brightness_pct = (v < 5) ? 5 : (v > 100 ? 100 : v); y1_backlight_set_percent(g_cfg.brightness_pct); }
+        else if (strcmp(k, "brightness_pct") == 0) { g_cfg.brightness_pct = (v < 1) ? 1 : (v > 100 ? 100 : v); y1_backlight_set_percent(g_cfg.brightness_pct); }
         else if (strcmp(k, "eco_mode") == 0) { g_cfg.eco_mode = v ? 1 : 0; y1_fb_set_eco_mode(g_cfg.eco_mode != 0); }
         else if (strcmp(k, "touch_scan") == 0) { g_cfg.touch_scan = v ? 1 : 0; y1_input_set_touch_scanning(g_cfg.touch_scan != 0); }
         else if (strcmp(k, "vibrate_ms") == 0) g_cfg.vibrate_ms = (v < 5) ? 5 : (v > 100 ? 100 : v);
@@ -5166,10 +5255,27 @@ int main(int argc, char **argv)
             if (rem < wait_ms) wait_ms = rem;
         }
 
+        static uint64_t last_activity_ms = 0;
+        static uint64_t last_chg_poll_ms = 0;
+        static bool cfg_screen_sleeping = false;
+        if (last_activity_ms == 0)
+            last_activity_ms = tnow;
+
         struct y1_input_event ev;
         if (y1_input_poll(&ev, wait_ms) > 0) {
             do {
                 if ((ev.value == 1 || ev.value == 2) && ev.button != Y1_BTN_NONE) {
+                    if (cfg_screen_sleeping) {
+                        if (ev.button == Y1_BTN_SELECT) {
+                            cfg_screen_sleeping = false;
+                            last_activity_ms = cfg_now_ms();
+                            y1_display_exit_early_suspend();
+                            y1_backlight_set_percent(g_cfg.brightness_pct);
+                            dirty = true;
+                        }
+                        continue;
+                    }
+                    last_activity_ms = cfg_now_ms();
                     if (ev.button == Y1_BTN_SELECT || ev.button == Y1_BTN_MENU)
                         g_abc_active = false;
                     handle_button(ev.button);
@@ -5179,6 +5285,15 @@ int main(int argc, char **argv)
         }
 
         tnow = cfg_now_ms();
+        if (last_chg_poll_ms == 0 || tnow - last_chg_poll_ms >= 15000ULL) {
+            last_chg_poll_ms = tnow;
+            y1_power_apply_charge_policy();
+        }
+        if (!cfg_screen_sleeping && g_cfg.screen_timeout &&
+            !y1_usb_is_storage_attached() && (tnow - last_activity_ms) >= 60000ULL) {
+            cfg_screen_sleeping = true;
+            y1_display_enter_early_suspend();
+        }
         if (g_abc_active) {
             if (y1_wheel_pads_is_enabled() && y1_wheel_pads_read_mask() > 0) {
                 g_abc_until_ms = tnow + 500;

@@ -450,7 +450,7 @@ static void browser_conf_load(void)
             snprintf(g_last_url, sizeof(g_last_url), "%.*s", (int)sizeof(g_last_url) - 1, line + 9);
         else if (sscanf(line, "audio_vol=%d", &val) == 1 && val >= 0 && val <= 100)
             g_audio_vol = val;
-        else if (sscanf(line, "brightness=%d", &val) == 1 && val >= 10 && val <= 100)
+        else if (sscanf(line, "brightness=%d", &val) == 1 && val >= 1 && val <= 100)
             g_brightness = val;
         else if (sscanf(line, "zoom_pct=%d", &val) == 1 && val >= 50 && val <= 150)
             g_saved_zoom_pct = val;
@@ -490,7 +490,7 @@ static void load_system_conf(void)
         int val = 0;
         if (sscanf(line, "lang=%d", &val) == 1) g_lang = (val == 1) ? 1 : 0;
         else if (sscanf(line, "dark_mode=%d", &val) == 1) g_dark_mode = (val != 0);
-        else if (sscanf(line, "brightness_pct=%d", &val) == 1 && val >= 10 && val <= 100) g_brightness = val;
+        else if (sscanf(line, "brightness_pct=%d", &val) == 1 && val >= 1 && val <= 100) g_brightness = val;
         else if (sscanf(line, "time_24h=%d", &val) == 1 || sscanf(line, "clock_24h=%d", &val) == 1) g_time_24h = (val != 0);
     }
     fclose(f);
@@ -498,7 +498,7 @@ static void load_system_conf(void)
 
 static void apply_brightness(int pct)
 {
-    if (pct < 10) pct = 10;
+    if (pct < 1) pct = 1;
     if (pct > 100) pct = 100;
     g_brightness = pct;
     y1_backlight_set_percent(g_brightness);
@@ -2142,7 +2142,7 @@ static void render_browser_screen(void)
     if (g_modal == MODAL_SLIDER_VOL) {
         render_meui_slider_modal(TR("Volume", "음량"), g_audio_vol, 0, 100, "%");
     } else if (g_modal == MODAL_SLIDER_BRIGHT) {
-        render_meui_slider_modal(TR("Brightness", "화면 밝기"), g_brightness, 10, 100, "%");
+        render_meui_slider_modal(TR("Brightness", "화면 밝기"), g_brightness, 1, 100, "%");
     } else if (g_modal == MODAL_CHOICE_FONT) {
         int cur = 0;
         int nf = (int)(sizeof(k_font_sizes) / sizeof(k_font_sizes[0]));

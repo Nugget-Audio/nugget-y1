@@ -387,6 +387,40 @@ int y1_audio_get_fd(void)
 }
 
 static bool audio_set_sample_rate_locked(unsigned long sampr);
+static int y1_audio_dma_buf_kb_cfg = 64;
+static int y1_audio_active_dma_bytes = 65536;
+
+static int y1_audio_load_dma_kb_from_conf(void)
+{
+    FILE *f = fopen("/mnt/sdcard/.system/configapp/settings.conf", "r");
+    if (!f)
+        return y1_audio_dma_buf_kb_cfg;
+    char line[128];
+    int kb = y1_audio_dma_buf_kb_cfg;
+    while (fgets(line, sizeof(line), f)) {
+        char k[64];
+        int v = 0;
+        if (sscanf(line, "%63[^=]=%d", k, &v) == 2 && strcmp(k, "audio_dma_kb") == 0) {
+            if (v == 32 || v == 64 || v == 128 || v == 256)
+                kb = v;
+        }
+    }
+    fclose(f);
+    y1_audio_dma_buf_kb_cfg = kb;
+    return kb;
+}
+
+void y1_audio_set_dma_buffer_kb(int kb)
+{
+    if (kb != 32 && kb != 64 && kb != 128 && kb != 256)
+        kb = 64;
+    y1_audio_dma_buf_kb_cfg = kb;
+}
+
+int y1_audio_get_dma_buffer_kb(void)
+{
+    return y1_audio_dma_buf_kb_cfg;
+}
 
 static int audio_open_locked(unsigned long sample_rate)
 {
@@ -416,9 +450,17 @@ static int audio_open_locked(unsigned long sample_rate)
     ioctl(eac_fd, AUDDRV_FREE_DL1_BUF, 0);
     ioctl(eac_fd, FREE_MEMIF_BUF, 0);
 
-    int ret_alloc = ioctl(eac_fd, AUDDRV_ALLOCATE_DL1_BUF, 65536);
-    y1_logf("[liby1-audio] AUDDRV_ALLOCATE_DL1_BUF(65536) returned %d (errno=%d %s)\n",
-            ret_alloc, errno, ret_alloc < 0 ? strerror(errno) : "OK");
+    /* Always use smallest DMA buffer (32 KB) in Transparency Mode for lowest latency */
+    int req_kb = y1_audio_get_transparency() ? 32 : y1_audio_load_dma_kb_from_conf();
+    int req_bytes = req_kb * 1024;
+    int ret_alloc = ioctl(eac_fd, AUDDRV_ALLOCATE_DL1_BUF, req_bytes);
+    if (ret_alloc < 0 && req_bytes != 65536) {
+        req_bytes = 65536;
+        ret_alloc = ioctl(eac_fd, AUDDRV_ALLOCATE_DL1_BUF, req_bytes);
+    }
+    y1_audio_active_dma_bytes = (ret_alloc >= 0) ? req_bytes : 65536;
+    y1_logf("[liby1-audio] AUDDRV_ALLOCATE_DL1_BUF(%d) returned %d (errno=%d %s)\n",
+            req_bytes, ret_alloc, errno, ret_alloc < 0 ? strerror(errno) : "OK");
 
     int ret_fp = ioctl(eac_fd, SET_MEMIF_FP, 0);
     y1_logf("[liby1-audio] SET_MEMIF_FP(0) returned %d (errno=%d %s)\n",
@@ -665,10 +707,14 @@ static bool audio_set_sample_rate_locked(unsigned long sampr)
     bool ok = true;
     if (set_afereg(eac_fd, 0x14, rate_code, 0x0f) < 0) ok = false;
     if (set_afereg(eac_fd, 0x3a0, (rate_code << 4) | 1, 0xf1) < 0) ok = false;
-    /* Program AFE IRQ1 counter to 6144 stereo frames (~139.3ms @ 44.1kHz, 3/8 of
-     * the 64KB DL1 DMA ring) to cut screen-off wired playback CPU & SPM dpidle wakeups
-     * while keeping 232ms of DMA underrun headroom. */
-    if (set_afereg(eac_fd, 0x3ac, 6144, ~0U) < 0) ok = false;
+    /* Program AFE IRQ1 counter to 3/8 of active DL1 DMA ring (or 1024 frames in
+     * Transparency Mode for minimal mic-to-headphone latency). */
+    unsigned int irq1_frames = y1_audio_get_transparency()
+                                   ? 1024U
+                                   : (unsigned int)((y1_audio_active_dma_bytes / 4) * 3 / 8);
+    if (irq1_frames < 1024U) irq1_frames = 1024U;
+    if (irq1_frames > 24576U) irq1_frames = 24576U;
+    if (set_afereg(eac_fd, 0x3ac, irq1_frames, ~0U) < 0) ok = false;
     if (set_anareg(eac_fd, 0x4024, (pmic_newif_rate << 12) | 0x330, 0xffff) < 0) ok = false;
     if (set_anareg(eac_fd, 0x4002, rate_code, 0x0f) < 0) ok = false;
     if (set_afereg(eac_fd, 0x34, (rate_code << 8) | 0x09, ~0U) < 0) ok = false;
