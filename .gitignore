@@ -23,6 +23,8 @@ tools/ffmpeg
 tools/ffmpeg-armv7l
 
 # Kernel blobs and scatter files
+bt_blobs/
+video/mtk_bionic/
 *.ko
 logo.bin
 *.scatter*.txt
