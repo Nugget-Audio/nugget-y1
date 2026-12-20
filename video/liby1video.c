@@ -84,57 +84,109 @@ static int g_mtk_hw_vdec_checked = 0;
 static int g_mtk_hw_vdec_avail   = 0;
 static uint32_t g_hw_shm_seq     = 0;
 
+static void ensure_char_dev_from_proc(const char *dev_path, const char *proc_name)
+{
+    if (access(dev_path, F_OK) == 0) {
+        (void)chmod(dev_path, 0666);
+        return;
+    }
+    FILE *fp = fopen("/proc/devices", "r");
+    if (!fp)
+        return;
+    char line[128];
+    int in_char = 0;
+    while (fgets(line, sizeof(line), fp)) {
+        if (strncmp(line, "Character devices:", 18) == 0) { in_char = 1; continue; }
+        if (strncmp(line, "Block devices:", 14) == 0) { in_char = 0; continue; }
+        if (in_char) {
+            int maj = 0;
+            char name[64] = {0};
+            if (sscanf(line, " %d %63s", &maj, name) == 2 &&
+                strcasecmp(name, proc_name) == 0) {
+                (void)mknod(dev_path, S_IFCHR | 0666, makedev((unsigned int)maj, 0));
+                (void)chmod(dev_path, 0666);
+                break;
+            }
+        }
+    }
+    fclose(fp);
+}
+
+static void ensure_misc_dev_from_proc(const char *dev_path, const char *misc_name)
+{
+    if (access(dev_path, F_OK) == 0) {
+        (void)chmod(dev_path, 0666);
+        return;
+    }
+    FILE *fp = fopen("/proc/misc", "r");
+    if (!fp)
+        return;
+    char line[128];
+    while (fgets(line, sizeof(line), fp)) {
+        int min = 0;
+        char name[64] = {0};
+        if (sscanf(line, " %d %63s", &min, name) == 2 &&
+            strcasecmp(name, misc_name) == 0) {
+            (void)mknod(dev_path, S_IFCHR | 0666, makedev(10, (unsigned int)min));
+            (void)chmod(dev_path, 0666);
+            break;
+        }
+    }
+    fclose(fp);
+}
+
 static void ensure_mtk_vcodec_module_loaded(void)
 {
-    if (access(MTK_VCODEC_DEV, F_OK) == 0)
-        return;
-
-    int kofd = open(MTK_VCODEC_KO, O_RDONLY | O_CLOEXEC);
-    if (kofd >= 0) {
-        struct stat st;
-        if (fstat(kofd, &st) == 0 && st.st_size > 0 && st.st_size < (2 * 1024 * 1024)) {
-            void *buf = malloc((size_t)st.st_size);
-            if (buf) {
-                ssize_t rd = read(kofd, buf, (size_t)st.st_size);
-                if (rd == st.st_size) {
-                    (void)syscall(SYS_init_module, buf, (unsigned long)st.st_size, "");
-                }
-                free(buf);
-            }
-        }
-        close(kofd);
-    }
-
-    /* If devtmpfs didn't auto-create /dev/Vcodec, look up its major in /proc/devices */
     if (access(MTK_VCODEC_DEV, F_OK) != 0) {
-        FILE *fp = fopen("/proc/devices", "r");
-        if (fp) {
-            char line[128];
-            int in_char = 0;
-            while (fgets(line, sizeof(line), fp)) {
-                if (strncmp(line, "Character devices:", 18) == 0) { in_char = 1; continue; }
-                if (strncmp(line, "Block devices:", 14) == 0) { in_char = 0; continue; }
-                if (in_char) {
-                    int maj = 0;
-                    char name[64] = {0};
-                    if (sscanf(line, " %d %63s", &maj, name) == 2 &&
-                        (strcmp(name, "Vcodec") == 0 || strcmp(name, "vcodec") == 0)) {
-                        (void)mknod(MTK_VCODEC_DEV, S_IFCHR | 0666, makedev((unsigned int)maj, 0));
-                        break;
+        int kofd = open(MTK_VCODEC_KO, O_RDONLY | O_CLOEXEC);
+        if (kofd >= 0) {
+            struct stat st;
+            if (fstat(kofd, &st) == 0 && st.st_size > 0 && st.st_size < (2 * 1024 * 1024)) {
+                void *buf = malloc((size_t)st.st_size);
+                if (buf) {
+                    ssize_t rd = read(kofd, buf, (size_t)st.st_size);
+                    if (rd == st.st_size) {
+                        (void)syscall(SYS_init_module, buf, (unsigned long)st.st_size, "");
                     }
+                    free(buf);
                 }
             }
-            fclose(fp);
+            close(kofd);
         }
     }
-    (void)chmod(MTK_VCODEC_DEV, 0666);
-    (void)chmod(MTK_M4U_DEV, 0666);
-    (void)chmod("/dev/ashmem", 0666);
+
+    /* Create all required MT6572 HW video / M4U / SMI / Bionic device nodes
+     * dynamically from /proc/devices and /proc/misc (Nugget has no ueventd). */
+    ensure_char_dev_from_proc(MTK_VCODEC_DEV, "Vcodec");
+    ensure_char_dev_from_proc(MTK_M4U_DEV,    "M4U_device");
+    ensure_char_dev_from_proc("/dev/MTK_SMI", "MTK_SMI");
+    ensure_char_dev_from_proc("/dev/sched",   "sched");
+    ensure_misc_dev_from_proc("/dev/ashmem",  "ashmem");
+    ensure_misc_dev_from_proc("/dev/ion",     "ion");
+    ensure_misc_dev_from_proc("/dev/binder",  "binder");
+    ensure_misc_dev_from_proc("/dev/pmem_multimedia", "pmem_multimedia");
     (void)chmod("/dev/devmap", 0666);
+
+    /* Ensure Android Bionic ELF interpreter exists at /system/bin/linker so
+     * execve(MTK_BIONIC_HELPER) succeeds on Nugget's minimal initramfs. */
+    if (access("/system/bin/linker", X_OK) != 0 && access(MTK_BIONIC_LINKER, X_OK) == 0) {
+        (void)mkdir("/system", 0755);
+        (void)mkdir("/system/bin", 0755);
+        (void)unlink("/system/bin/linker");
+        (void)symlink(MTK_BIONIC_LINKER, "/system/bin/linker");
+    }
 }
 
 int y1vid_has_hw_vdec(void)
 {
+    /* MT6572 vcodec_kernel_driver.ko / y1_vdec_hw panics the kernel outside
+     * Android's MediaServer/SMI stack. Keep disabled by default (opt-in via
+     * Y1_ENABLE_HW_VDEC=1 for driver bring-up) and use the stable built-in
+     * FFmpeg H.264 + FAAD2 AAC decoder instead. */
+    const char *env = getenv("Y1_ENABLE_HW_VDEC");
+    if (!env || env[0] != '1')
+        return 0;
+
     if (!g_mtk_hw_vdec_checked) {
         g_mtk_hw_vdec_checked = 1;
         ensure_mtk_vcodec_module_loaded();
@@ -2183,6 +2235,9 @@ static int hw_vdec_open(y1vid_ctx *ctx, const uint8_t *extradata, int extradata_
         hw_vdec_close(ctx);
         return -1;
     }
+
+    /* Never let a broken helper pipe kill the host player (Rockbox/MeUI) with SIGPIPE */
+    signal(SIGPIPE, SIG_IGN);
 
     pid_t pid = fork();
     if (pid < 0) {

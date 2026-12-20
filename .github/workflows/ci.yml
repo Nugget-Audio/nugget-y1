@@ -9,6 +9,10 @@ on:
 jobs:
   build-and-check:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        device: [y1]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -23,8 +27,10 @@ jobs:
       - name: Run repository & script checks
         run: |
           make check
-          shellcheck -S warning build.sh tools/qemu_emu/run_emu.sh || true
+          bash -n build.sh tools/make_dist.sh liby1/third_party/fdk-aac/build_fdk_aac_neon.sh
+          shellcheck -S warning build.sh tools/make_dist.sh tools/qemu_emu/run_emu.sh || true
 
-      - name: Cross-compile liby1, ConfigApp, MeUI, Browser & Applets
+      - name: Cross-compile liby1 (${{ matrix.device }}) & Nugget userspace
         run: |
-          make -j"$(nproc)" liby1 configapp meui browser applets
+          make -C liby1 DEVICE="${{ matrix.device }}" -j"$(nproc)"
+          make -j"$(nproc)" configapp meui browser applets

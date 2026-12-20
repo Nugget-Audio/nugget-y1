@@ -364,12 +364,31 @@ int main(int argc, char **argv)
         if (req.cmd == VDEC_CMD_INIT) {
             uint32_t sz = req.pkt_size;
             if (sz > VDEC_SHM_MAX_PKT) sz = VDEC_SHM_MAX_PKT;
-            memcpy(bs_init_buf, shm_pkt, sz);
+
+            /* Allocate M4U-mapped bitstream buffer BEFORE eVDecDrvInit so we
+             * never pass a raw userspace malloc VA as a physical/MVA address. */
+            if (!bs_mem_m4u && pMemAlloc) {
+                bs_mem.u4MemType   = VAL_MEM_TYPE_FOR_HW_CACHEABLE;
+                bs_mem.u4MemSize   = VDEC_SHM_MAX_PKT;
+                bs_mem.u4Alignment = 64;
+                if (pMemAlloc(&bs_mem, sizeof(bs_mem)) == VAL_RESULT_NO_ERROR &&
+                    bs_mem.pvAlignMemVa != 0 && bs_mem.pvAlignMemPa != 0) {
+                    bs_mem_m4u = 1;
+                }
+            }
+            if (!bs_mem_m4u) {
+                klog_str("[y1_vdec_hw] M4U bitstream alloc failed; aborting HW init safely\n");
+                rsp.status = -1;
+                write_full(1, &rsp, sizeof(rsp));
+                continue;
+            }
+
+            memcpy((void *)(uintptr_t)bs_mem.pvAlignMemVa, shm_pkt, sz);
 
             VDEC_DRV_RINGBUF_T rb;
             memset(&rb, 0, sizeof(rb));
-            rb.rBase.u4VA   = (uint32_t)(uintptr_t)bs_init_buf;
-            rb.rBase.u4PA   = rb.rBase.u4VA;
+            rb.rBase.u4VA   = bs_mem.pvAlignMemVa;
+            rb.rBase.u4PA   = bs_mem.pvAlignMemPa;
             rb.rBase.u4Size = VDEC_SHM_MAX_PKT;
             rb.u4Read       = rb.rBase.u4VA;
             rb.u4Write      = rb.rBase.u4VA + sz;
@@ -388,18 +407,7 @@ int main(int argc, char **argv)
                     klog_str("[y1_vdec_hw] frame too large for SHM\n");
                     rsp.status = -2;
                 } else {
-                    /* Allocate M4U-mapped bitstream buffer for HW DMA */
-                    if (pMemAlloc) {
-                        bs_mem.u4MemType   = VAL_MEM_TYPE_FOR_HW_CACHEABLE;
-                        bs_mem.u4MemSize   = VDEC_SHM_MAX_PKT;
-                        bs_mem.u4Alignment = 64;
-                        if (pMemAlloc(&bs_mem, sizeof(bs_mem)) == VAL_RESULT_NO_ERROR &&
-                            bs_mem.pvAlignMemVa != 0) {
-                            bs_mem_m4u = 1;
-                        }
-                    }
-
-                    /* Allocate M4U-mapped DPB frame pool */
+                    /* Allocate M4U-mapped DPB frame pool (never fall back to raw malloc VA) */
                     int alloc_ok = 1;
                     for (int i = 0; i < MAX_DPB_BUFS; i++) {
                         dpb_mem[i].u4MemType   = VAL_MEM_TYPE_FOR_HW_CACHEABLE;
@@ -407,16 +415,13 @@ int main(int argc, char **argv)
                         dpb_mem[i].u4Alignment = 64;
                         if (pMemAlloc &&
                             pMemAlloc(&dpb_mem[i], sizeof(dpb_mem[i])) == VAL_RESULT_NO_ERROR &&
-                            dpb_mem[i].pvAlignMemVa != 0) {
+                            dpb_mem[i].pvAlignMemVa != 0 && dpb_mem[i].pvAlignMemPa != 0) {
                             dpb_m4u[i]     = 1;
                             dpb[i].u4VA    = dpb_mem[i].pvAlignMemVa;
                             dpb[i].u4PA    = dpb_mem[i].pvAlignMemPa;
                         } else {
-                            void *p = malloc(dpb_frame_sz);
-                            if (!p) { alloc_ok = 0; break; }
-                            dpb_mem[i].pvMemVa = (uint32_t)(uintptr_t)p;
-                            dpb[i].u4VA        = dpb_mem[i].pvMemVa;
-                            dpb[i].u4PA        = dpb_mem[i].pvMemVa;
+                            alloc_ok = 0;
+                            break;
                         }
                         dpb[i].u4Size      = (uint32_t)dpb_frame_sz;
                         dpb[i].u4Width     = cur_w;

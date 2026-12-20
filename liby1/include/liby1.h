@@ -117,6 +117,32 @@ void y1_fb_flip(void);
 /** Enable/disable display controller eco_mode (/proc/dispsys/eco_mode). */
 void y1_fb_set_eco_mode(bool eco_on);
 
+/** Set display refresh FPS cap (<0 = uncapped, 0 = static/0 FPS, 1..60 = cap). */
+void y1_fb_set_fps_cap(int fps);
+int  y1_fb_get_fps_cap(void);
+
+/** Night Shift (mode: 0=Off, 1=On, 2=Auto; intensity: 0..100%; start/end: 0..23h). */
+void y1_display_set_night_shift(int mode, int intensity_pct, int start_hour, int end_hour);
+void y1_display_get_night_shift(int *mode, int *intensity_pct, int *start_hour, int *end_hour);
+
+/** Extra software dimming (0..80%) for lower brightness below hardware 1/255. */
+void y1_display_set_extra_dim(int pct);
+int  y1_display_get_extra_dim(void);
+
+/**
+ * Display accessibility & software picture controls (applied to RGB565 & XRGB8888):
+ * - invert: 0=Off, 1=Invert colors
+ * - color_filter: 0=Off, 1=Grayscale, 2=Protanopia, 3=Deuteranopia, 4=Tritanopia
+ * - overlay_mode: 0=Off, 1=Red, 2=Amber, 3=Green, 4=Blue, 5=Sepia
+ * - overlay_opacity: 0..80%
+ * - sw_contrast: 50..200% (100=normal)
+ * - sw_brightness: -50..+50 (0=normal)
+ */
+void y1_display_set_color_fx(int invert, int color_filter, int overlay_mode,
+                             int overlay_opacity, int sw_contrast, int sw_brightness);
+void y1_display_get_color_fx(int *invert, int *color_filter, int *overlay_mode,
+                             int *overlay_opacity, int *sw_contrast, int *sw_brightness);
+
 /** Convert 16-bit RGB565 pixel to 32-bit hardware XRGB8888 format via LUT. */
 uint32_t y1_fb_rgb565_to_xrgb8888(uint16_t px);
 

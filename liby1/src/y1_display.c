@@ -38,6 +38,9 @@ static int green_shift = 8;
 static int blue_shift = 0;
 
 static uint32_t rgb565_lut[65536] __attribute__((aligned(64)));
+static uint32_t fx_r_lut[256] __attribute__((aligned(64)));
+static uint32_t fx_g_lut[256] __attribute__((aligned(64)));
+static uint32_t fx_b_lut[256] __attribute__((aligned(64)));
 static bool lut_inited = false;
 static uint32_t sw_backbuf[Y1_FB_WIDTH * Y1_FB_HEIGHT] __attribute__((aligned(64)));
 static bool sw_backbuf_valid = false;
@@ -49,25 +52,261 @@ static bool mem_suspend_entered = false;
 static bool g_pads_restore_on_wake = false;
 static pthread_mutex_t disp_pwr_mtx = PTHREAD_MUTEX_INITIALIZER;
 
-static inline uint32_t rgb565_to_xrgb8888_calc(uint32_t px)
+/* Night Shift, Extra Dim (lower brightness), and FPS Cap state */
+static int  g_ns_mode = 0;         /* 0=Off, 1=On, 2=Auto */
+static int  g_ns_intensity = 50;   /* 0..100% */
+static int  g_ns_start_hour = 22;  /* 0..23 */
+static int  g_ns_end_hour = 7;     /* 0..23 */
+static int  g_extra_dim_pct = 0;   /* 0..80% */
+static int  g_invert_colors = 0;   /* 0=Off, 1=On */
+static int  g_color_filter = 0;    /* 0=Off, 1=Gray, 2=Protan, 3=Deutan, 4=Tritan */
+static int  g_overlay_mode = 0;    /* 0=Off, 1=Red, 2=Amber, 3=Green, 4=Blue, 5=Sepia */
+static int  g_overlay_opacity = 0; /* 0..80% */
+static int  g_sw_contrast = 100;   /* 50..200% */
+static int  g_sw_brightness = 0;   /* -50..+50 */
+static int  g_fps_cap = -1;        /* <0=uncapped, 0=0 FPS (static), 1..60=cap */
+static uint64_t g_last_flip_us = 0;
+static bool g_disp_conf_loaded = false;
+
+static bool night_shift_is_active_now(void)
+{
+    if (g_ns_mode == 1) return g_ns_intensity > 0;
+    if (g_ns_mode != 2 || g_ns_intensity <= 0) return false;
+    time_t now = time(NULL);
+    struct tm tmv;
+    if (!localtime_r(&now, &tmv))
+        return false;
+    int h = tmv.tm_hour;
+    if (g_ns_start_hour == g_ns_end_hour)
+        return true;
+    if (g_ns_start_hour < g_ns_end_hour)
+        return (h >= g_ns_start_hour && h < g_ns_end_hour);
+    return (h >= g_ns_start_hour || h < g_ns_end_hour);
+}
+
+static void display_get_rgb_scales(uint32_t *r_scale, uint32_t *g_scale, uint32_t *b_scale)
+{
+    uint32_t dim = (uint32_t)(100 - g_extra_dim_pct); /* 20..100 */
+    uint32_t rs = dim * 256U / 100U;
+    uint32_t gs = rs;
+    uint32_t bs = rs;
+    if (night_shift_is_active_now()) {
+        uint32_t inten = (uint32_t)g_ns_intensity;
+        gs = (gs * (1000U - inten * 22U / 10U)) / 1000U; /* up to -22% green */
+        bs = (bs * (1000U - inten * 55U / 10U)) / 1000U; /* up to -55% blue */
+    }
+    *r_scale = rs;
+    *g_scale = gs;
+    *b_scale = bs;
+}
+
+static void display_load_conf_once(void)
+{
+    if (g_disp_conf_loaded)
+        return;
+    g_disp_conf_loaded = true;
+    FILE *f = fopen("/mnt/sdcard/.system/configapp/settings.conf", "r");
+    if (!f)
+        return;
+    char line[128];
+    while (fgets(line, sizeof(line), f)) {
+        char k[64];
+        int v = 0;
+        if (sscanf(line, "%63[^=]=%d", k, &v) == 2) {
+            if (strcmp(k, "night_shift_mode") == 0) g_ns_mode = (v < 0 ? 0 : (v > 2 ? 2 : v));
+            else if (strcmp(k, "night_shift_intensity") == 0) g_ns_intensity = (v < 0 ? 0 : (v > 100 ? 100 : v));
+            else if (strcmp(k, "night_shift_start") == 0) g_ns_start_hour = (v < 0 ? 0 : (v > 23 ? 23 : v));
+            else if (strcmp(k, "night_shift_end") == 0) g_ns_end_hour = (v < 0 ? 0 : (v > 23 ? 23 : v));
+            else if (strcmp(k, "extra_dim_pct") == 0) g_extra_dim_pct = (v < 0 ? 0 : (v > 80 ? 80 : v));
+            else if (strcmp(k, "invert_colors") == 0) g_invert_colors = (v != 0) ? 1 : 0;
+            else if (strcmp(k, "color_filter") == 0) g_color_filter = (v < 0 ? 0 : (v > 4 ? 4 : v));
+            else if (strcmp(k, "color_overlay_mode") == 0) g_overlay_mode = (v < 0 ? 0 : (v > 5 ? 5 : v));
+            else if (strcmp(k, "color_overlay_opacity") == 0) g_overlay_opacity = (v < 0 ? 0 : (v > 80 ? 80 : v));
+            else if (strcmp(k, "sw_contrast") == 0) g_sw_contrast = (v < 50 ? 50 : (v > 200 ? 200 : v));
+            else if (strcmp(k, "sw_brightness") == 0) g_sw_brightness = (v < -50 ? -50 : (v > 50 ? 50 : v));
+        }
+    }
+    fclose(f);
+}
+
+static inline int clamp255(int v)
+{
+    return (v < 0) ? 0 : (v > 255 ? 255 : v);
+}
+
+static bool display_has_active_fx(uint32_t rs, uint32_t gs, uint32_t bs)
+{
+    return (rs != 256 || gs != 256 || bs != 256 ||
+            g_invert_colors != 0 || g_color_filter != 0 ||
+            (g_overlay_mode != 0 && g_overlay_opacity > 0) ||
+            g_sw_contrast != 100 || g_sw_brightness != 0);
+}
+
+static inline void display_apply_fx_rgb8(int *pr, int *pg, int *pb,
+                                         uint32_t rs, uint32_t gs, uint32_t bs)
+{
+    int r = *pr, g = *pg, b = *pb;
+
+    /* 1. Software Contrast & Brightness */
+    if (g_sw_contrast != 100 || g_sw_brightness != 0) {
+        int b_off = (g_sw_brightness * 255) / 100;
+        r = clamp255(((r - 128) * g_sw_contrast) / 100 + 128 + b_off);
+        g = clamp255(((g - 128) * g_sw_contrast) / 100 + 128 + b_off);
+        b = clamp255(((b - 128) * g_sw_contrast) / 100 + 128 + b_off);
+    }
+
+    /* 2. Color Blindness Filter (fixed-point /256) */
+    if (g_color_filter == 1) { /* Grayscale */
+        int y = (r * 77 + g * 150 + b * 29) >> 8;
+        r = g = b = y;
+    } else if (g_color_filter == 2) { /* Protanopia (red-green shift) */
+        int nr = (r * 145 + g * 111) >> 8;
+        int ng = (r * 143 + g * 113) >> 8;
+        int nb = (g * 62 + b * 194) >> 8;
+        r = clamp255(nr); g = clamp255(ng); b = clamp255(nb);
+    } else if (g_color_filter == 3) { /* Deuteranopia (green-red shift) */
+        int nr = (r * 160 + g * 96) >> 8;
+        int ng = (r * 77 + g * 179) >> 8;
+        int nb = (g * 77 + b * 179) >> 8;
+        r = clamp255(nr); g = clamp255(ng); b = clamp255(nb);
+    } else if (g_color_filter == 4) { /* Tritanopia (blue-yellow shift) */
+        int nr = (r * 243 + g * 13) >> 8;
+        int ng = (g * 111 + b * 145) >> 8;
+        int nb = (g * 121 + b * 135) >> 8;
+        r = clamp255(nr); g = clamp255(ng); b = clamp255(nb);
+    }
+
+    /* 3. Color Overlay */
+    if (g_overlay_mode != 0 && g_overlay_opacity > 0) {
+        static const uint8_t ov_rgb[6][3] = {
+            {0, 0, 0}, {255, 48, 48}, {255, 176, 48},
+            {48, 224, 96}, {64, 144, 255}, {210, 170, 120}
+        };
+        int a = (g_overlay_opacity * 256) / 100;
+        int ia = 256 - a;
+        r = (r * ia + ov_rgb[g_overlay_mode][0] * a) >> 8;
+        g = (g * ia + ov_rgb[g_overlay_mode][1] * a) >> 8;
+        b = (b * ia + ov_rgb[g_overlay_mode][2] * a) >> 8;
+    }
+
+    /* 4. Screen Inversion */
+    if (g_invert_colors) {
+        r = 255 - r;
+        g = 255 - g;
+        b = 255 - b;
+    }
+
+    /* 5. Night Shift + Extra Dim */
+    *pr = (int)(((uint32_t)r * rs) >> 8);
+    *pg = (int)(((uint32_t)g * gs) >> 8);
+    *pb = (int)(((uint32_t)b * bs) >> 8);
+}
+
+static inline uint32_t rgb565_to_xrgb8888_calc(uint32_t px, uint32_t rs, uint32_t gs, uint32_t bs)
 {
     uint32_t r = (px >> 11) & 0x1F;
     uint32_t g = (px >> 5) & 0x3F;
     uint32_t b = px & 0x1F;
 
-    uint32_t r8 = (r << 3) | (r >> 2);
-    uint32_t g8 = (g << 2) | (g >> 4);
-    uint32_t b8 = (b << 3) | (b >> 2);
+    int r8 = (int)((r << 3) | (r >> 2));
+    int g8 = (int)((g << 2) | (g >> 4));
+    int b8 = (int)((b << 3) | (b >> 2));
+    display_apply_fx_rgb8(&r8, &g8, &b8, rs, gs, bs);
 
-    return 0xFF000000U | (r8 << red_shift) | (g8 << green_shift) | (b8 << blue_shift);
+    return 0xFF000000U | ((uint32_t)r8 << red_shift) | ((uint32_t)g8 << green_shift) | ((uint32_t)b8 << blue_shift);
 }
 
 static void init_rgb565_lut(void)
 {
+    display_load_conf_once();
+    uint32_t rs, gs, bs;
+    display_get_rgb_scales(&rs, &gs, &bs);
     for (uint32_t i = 0; i < 65536; i++) {
-        rgb565_lut[i] = rgb565_to_xrgb8888_calc(i);
+        rgb565_lut[i] = rgb565_to_xrgb8888_calc(i, rs, gs, bs);
     }
+    /* Precompute per-channel 256-entry pre-shifted LUTs for fast XRGB8888 FX
+     * (Invert, Color Overlay, SW Contrast/Brightness, Night Shift, Extra Dim) */
+    int saved_filter = g_color_filter;
+    g_color_filter = 0;
+    for (int i = 0; i < 256; i++) {
+        int r = i, g = i, b = i;
+        display_apply_fx_rgb8(&r, &g, &b, rs, gs, bs);
+        fx_r_lut[i] = (uint32_t)r << red_shift;
+        fx_g_lut[i] = (uint32_t)g << green_shift;
+        fx_b_lut[i] = (uint32_t)b << blue_shift;
+    }
+    g_color_filter = saved_filter;
     lut_inited = true;
+}
+
+void y1_display_set_night_shift(int mode, int intensity_pct, int start_hour, int end_hour)
+{
+    g_disp_conf_loaded = true;
+    g_ns_mode       = (mode < 0) ? 0 : (mode > 2 ? 2 : mode);
+    g_ns_intensity  = (intensity_pct < 0) ? 0 : (intensity_pct > 100 ? 100 : intensity_pct);
+    g_ns_start_hour = (start_hour < 0) ? 0 : (start_hour > 23 ? 23 : start_hour);
+    g_ns_end_hour   = (end_hour < 0) ? 0 : (end_hour > 23 ? 23 : end_hour);
+    lut_inited = false;
+}
+
+void y1_display_get_night_shift(int *mode, int *intensity_pct, int *start_hour, int *end_hour)
+{
+    display_load_conf_once();
+    if (mode) *mode = g_ns_mode;
+    if (intensity_pct) *intensity_pct = g_ns_intensity;
+    if (start_hour) *start_hour = g_ns_start_hour;
+    if (end_hour) *end_hour = g_ns_end_hour;
+}
+
+void y1_display_set_extra_dim(int pct)
+{
+    g_disp_conf_loaded = true;
+    g_extra_dim_pct = (pct < 0) ? 0 : (pct > 80 ? 80 : pct);
+    lut_inited = false;
+}
+
+int y1_display_get_extra_dim(void)
+{
+    display_load_conf_once();
+    return g_extra_dim_pct;
+}
+
+void y1_display_set_color_fx(int invert, int color_filter, int overlay_mode,
+                             int overlay_opacity, int sw_contrast, int sw_brightness)
+{
+    g_disp_conf_loaded = true;
+    g_invert_colors   = (invert != 0) ? 1 : 0;
+    g_color_filter    = (color_filter < 0) ? 0 : (color_filter > 4 ? 4 : color_filter);
+    g_overlay_mode    = (overlay_mode < 0) ? 0 : (overlay_mode > 5 ? 5 : overlay_mode);
+    g_overlay_opacity = (overlay_opacity < 0) ? 0 : (overlay_opacity > 80 ? 80 : overlay_opacity);
+    g_sw_contrast     = (sw_contrast < 50) ? 50 : (sw_contrast > 200 ? 200 : sw_contrast);
+    g_sw_brightness   = (sw_brightness < -50) ? -50 : (sw_brightness > 50 ? 50 : sw_brightness);
+    lut_inited = false;
+}
+
+void y1_display_get_color_fx(int *invert, int *color_filter, int *overlay_mode,
+                             int *overlay_opacity, int *sw_contrast, int *sw_brightness)
+{
+    display_load_conf_once();
+    if (invert) *invert = g_invert_colors;
+    if (color_filter) *color_filter = g_color_filter;
+    if (overlay_mode) *overlay_mode = g_overlay_mode;
+    if (overlay_opacity) *overlay_opacity = g_overlay_opacity;
+    if (sw_contrast) *sw_contrast = g_sw_contrast;
+    if (sw_brightness) *sw_brightness = g_sw_brightness;
+}
+
+void y1_fb_set_fps_cap(int fps)
+{
+    if (fps > 60) fps = 60;
+    g_fps_cap = fps;
+    if (fps < 0)
+        g_last_flip_us = 0;
+}
+
+int y1_fb_get_fps_cap(void)
+{
+    return g_fps_cap;
 }
 
 uint32_t y1_fb_rgb565_to_xrgb8888(uint16_t px)
@@ -212,6 +451,20 @@ void y1_fb_flip(void)
 {
     if (fb_fd < 0)
         return;
+
+    /* FPS Capping (0 = static/paused, >0 = min interval between flips) */
+    if (g_fps_cap == 0)
+        return;
+    if (g_fps_cap > 0) {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        uint64_t now_us = (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000L);
+        uint64_t min_iv_us = 1000000ULL / (uint64_t)g_fps_cap;
+        if (g_last_flip_us != 0 && (now_us - g_last_flip_us) < min_iv_us)
+            return;
+        g_last_flip_us = now_us;
+    }
+
     for (int attempt = 0; attempt < 8; attempt++) {
         vinfo.yoffset = 0;
         vinfo.xoffset = 0;
@@ -425,15 +678,44 @@ void y1_fb_present_xrgb8888(const uint32_t *pixels_480x360)
     if (fb_fd < 0 || !mapped_fb || !pixels_480x360)
         return;
 
+    display_load_conf_once();
+    uint32_t rs, gs, bs;
+    display_get_rgb_scales(&rs, &gs, &bs);
+
     int stride = y1_fb_stride();
     if (vinfo.bits_per_pixel == 32) {
-        memcpy(sw_backbuf, pixels_480x360, Y1_FB_WIDTH * Y1_FB_HEIGHT * 4);
+        if (!display_has_active_fx(rs, gs, bs)) {
+            memcpy(sw_backbuf, pixels_480x360, Y1_FB_WIDTH * Y1_FB_HEIGHT * 4);
+        } else if (g_color_filter == 0) {
+            /* Fast 3-LUT path: zero branches, zero multiplies/divisions per pixel */
+            if (!lut_inited)
+                init_rgb565_lut();
+            const int total = Y1_FB_WIDTH * Y1_FB_HEIGHT;
+            const int rsh = red_shift, gsh = green_shift, bsh = blue_shift;
+            for (int i = 0; i < total; i++) {
+                uint32_t px = pixels_480x360[i];
+                sw_backbuf[i] = 0xFF000000U |
+                                fx_r_lut[(px >> rsh) & 0xFFU] |
+                                fx_g_lut[(px >> gsh) & 0xFFU] |
+                                fx_b_lut[(px >> bsh) & 0xFFU];
+            }
+        } else {
+            const int total = Y1_FB_WIDTH * Y1_FB_HEIGHT;
+            for (int i = 0; i < total; i++) {
+                uint32_t px = pixels_480x360[i];
+                int r = (int)((px >> red_shift) & 0xFFU);
+                int g = (int)((px >> green_shift) & 0xFFU);
+                int b = (int)((px >> blue_shift) & 0xFFU);
+                display_apply_fx_rgb8(&r, &g, &b, rs, gs, bs);
+                sw_backbuf[i] = 0xFF000000U | ((uint32_t)r << red_shift) | ((uint32_t)g << green_shift) | ((uint32_t)b << blue_shift);
+            }
+        }
         sw_backbuf_valid = true;
         if (stride == Y1_FB_WIDTH * 4) {
-            memcpy(mapped_fb, pixels_480x360, Y1_FB_WIDTH * Y1_FB_HEIGHT * 4);
+            memcpy(mapped_fb, sw_backbuf, Y1_FB_WIDTH * Y1_FB_HEIGHT * 4);
         } else {
             for (int r = 0; r < Y1_FB_HEIGHT; r++) {
-                memcpy(mapped_fb + r * stride, pixels_480x360 + r * Y1_FB_WIDTH, Y1_FB_WIDTH * 4);
+                memcpy(mapped_fb + r * stride, sw_backbuf + r * Y1_FB_WIDTH, Y1_FB_WIDTH * 4);
             }
         }
         y1_fb_flip();
@@ -713,12 +995,16 @@ void y1_display_enter_early_suspend(void)
      * - mali_early_suspend_handler: powers off Mali-400 GPU */
     y1_sysfs_write("/sys/power/wake_lock", "nugget_active\n");
 
-    if (!y1_bt_is_receiver_mode()) {
+    if (!y1_bt_is_receiver_mode() && !y1_bt_a2dp_is_streaming()) {
         y1_sysfs_write("/proc/spm_fs/dpidle", "1 infra_pdn\n");
         y1_sysfs_write("/sys/power/dpidle_state", "cpupdn 1\n");
         y1_sysfs_write("/sys/power/dpidle_state", "time 0\n");
         y1_sysfs_write("/sys/power/dpidle_state", "dpidle 1\n");
         y1_sysfs_write("/sys/power/rgidle_state", "rgidle 1\n");
+    } else {
+        /* Keep INFRA/CPU powered while BT audio is streaming so /dev/stpbt
+         * never stalls when the screen turns off. */
+        y1_sysfs_write("/sys/power/dpidle_state", "dpidle 0\n");
     }
 
     if (y1_sysfs_write("/sys/power/state", "mem\n")) {

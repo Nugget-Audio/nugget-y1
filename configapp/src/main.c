@@ -44,6 +44,17 @@ static struct {
     int  lang;             /* 0 = English, 1 = Korean */
     int  dark_mode;        /* 0 = Light, 1 = Dark */
     int  brightness_pct;
+    int  extra_dim_pct;
+    int  night_shift_mode;      /* 0=Off, 1=On, 2=Auto */
+    int  night_shift_intensity; /* 0..100% */
+    int  night_shift_start;     /* 0..23 */
+    int  night_shift_end;       /* 0..23 */
+    int  invert_colors;         /* 0=Off, 1=On */
+    int  color_filter;          /* 0=Off, 1=Gray, 2=Protan, 3=Deutan, 4=Tritan */
+    int  color_overlay_mode;    /* 0=Off, 1=Red, 2=Amber, 3=Green, 4=Blue, 5=Sepia */
+    int  color_overlay_opacity; /* 0..80% */
+    int  sw_contrast;           /* 50..200% */
+    int  sw_brightness;         /* -50..+50 */
     int  eco_mode;
     int  touch_scan;
     int  vibrate_ms;
@@ -69,6 +80,17 @@ static struct {
     .lang             = 0,
     .dark_mode        = 0,
     .brightness_pct   = 65,
+    .extra_dim_pct    = 0,
+    .night_shift_mode = 0,
+    .night_shift_intensity = 50,
+    .night_shift_start = 22,
+    .night_shift_end  = 7,
+    .invert_colors    = 0,
+    .color_filter     = 0,
+    .color_overlay_mode = 0,
+    .color_overlay_opacity = 25,
+    .sw_contrast      = 100,
+    .sw_brightness    = 0,
     .eco_mode         = 0,
     .touch_scan       = 1,
     .vibrate_ms       = 20,
@@ -164,6 +186,17 @@ static void save_settings_conf(void)
     fprintf(f, "lang=%d\n", g_cfg.lang);
     fprintf(f, "dark_mode=%d\n", g_cfg.dark_mode);
     fprintf(f, "brightness_pct=%d\n", g_cfg.brightness_pct);
+    fprintf(f, "extra_dim_pct=%d\n", g_cfg.extra_dim_pct);
+    fprintf(f, "night_shift_mode=%d\n", g_cfg.night_shift_mode);
+    fprintf(f, "night_shift_intensity=%d\n", g_cfg.night_shift_intensity);
+    fprintf(f, "night_shift_start=%d\n", g_cfg.night_shift_start);
+    fprintf(f, "night_shift_end=%d\n", g_cfg.night_shift_end);
+    fprintf(f, "invert_colors=%d\n", g_cfg.invert_colors);
+    fprintf(f, "color_filter=%d\n", g_cfg.color_filter);
+    fprintf(f, "color_overlay_mode=%d\n", g_cfg.color_overlay_mode);
+    fprintf(f, "color_overlay_opacity=%d\n", g_cfg.color_overlay_opacity);
+    fprintf(f, "sw_contrast=%d\n", g_cfg.sw_contrast);
+    fprintf(f, "sw_brightness=%d\n", g_cfg.sw_brightness);
     fprintf(f, "eco_mode=%d\n", g_cfg.eco_mode);
     fprintf(f, "touch_scan=%d\n", g_cfg.touch_scan);
     fprintf(f, "vibrate_ms=%d\n", g_cfg.vibrate_ms);
@@ -193,6 +226,12 @@ static void apply_all_settings(void)
 {
     gfx_set_dark_mode(g_cfg.dark_mode != 0);
     y1_backlight_set_percent(g_cfg.brightness_pct);
+    y1_display_set_extra_dim(g_cfg.extra_dim_pct);
+    y1_display_set_night_shift(g_cfg.night_shift_mode, g_cfg.night_shift_intensity,
+                               g_cfg.night_shift_start, g_cfg.night_shift_end);
+    y1_display_set_color_fx(g_cfg.invert_colors, g_cfg.color_filter,
+                            g_cfg.color_overlay_mode, g_cfg.color_overlay_opacity,
+                            g_cfg.sw_contrast, g_cfg.sw_brightness);
     if (g_cfg.eco_mode != 1)
         y1_fb_set_eco_mode(g_cfg.eco_mode == 2);
     if (g_cfg.touch_scan != 1)
@@ -228,6 +267,17 @@ static void load_settings_conf(void)
             if (strcmp(key, "lang") == 0) g_cfg.lang = (val == 1) ? 1 : 0;
             else if (strcmp(key, "dark_mode") == 0) g_cfg.dark_mode = val ? 1 : 0;
             else if (strcmp(key, "brightness_pct") == 0) g_cfg.brightness_pct = (val < 1) ? 1 : (val > 100 ? 100 : val);
+            else if (strcmp(key, "extra_dim_pct") == 0) g_cfg.extra_dim_pct = (val < 0) ? 0 : (val > 80 ? 80 : val);
+            else if (strcmp(key, "night_shift_mode") == 0) g_cfg.night_shift_mode = (val < 0) ? 0 : (val > 2 ? 2 : val);
+            else if (strcmp(key, "night_shift_intensity") == 0) g_cfg.night_shift_intensity = (val < 0) ? 0 : (val > 100 ? 100 : val);
+            else if (strcmp(key, "night_shift_start") == 0) g_cfg.night_shift_start = (val < 0) ? 0 : (val > 23 ? 23 : val);
+            else if (strcmp(key, "night_shift_end") == 0) g_cfg.night_shift_end = (val < 0) ? 0 : (val > 23 ? 23 : val);
+            else if (strcmp(key, "invert_colors") == 0) g_cfg.invert_colors = (val != 0) ? 1 : 0;
+            else if (strcmp(key, "color_filter") == 0) g_cfg.color_filter = (val < 0) ? 0 : (val > 4 ? 4 : val);
+            else if (strcmp(key, "color_overlay_mode") == 0) g_cfg.color_overlay_mode = (val < 0) ? 0 : (val > 5 ? 5 : val);
+            else if (strcmp(key, "color_overlay_opacity") == 0) g_cfg.color_overlay_opacity = (val < 0) ? 0 : (val > 80 ? 80 : val);
+            else if (strcmp(key, "sw_contrast") == 0) g_cfg.sw_contrast = (val < 50) ? 50 : (val > 200 ? 200 : val);
+            else if (strcmp(key, "sw_brightness") == 0) g_cfg.sw_brightness = (val < -50) ? -50 : (val > 50 ? 50 : val);
             else if (strcmp(key, "eco_mode") == 0) g_cfg.eco_mode = val;
             else if (strcmp(key, "touch_scan") == 0) g_cfg.touch_scan = val;
             else if (strcmp(key, "vibrate_ms") == 0) g_cfg.vibrate_ms = val;
@@ -404,6 +454,71 @@ static void set_brightness(int v)
     y1_backlight_set_percent(v);
     save_settings_conf();
 }
+
+static int get_extra_dim(void) { return g_cfg.extra_dim_pct; }
+static void set_extra_dim(int v)
+{
+    g_cfg.extra_dim_pct = (v < 0) ? 0 : (v > 80 ? 80 : v);
+    y1_display_set_extra_dim(g_cfg.extra_dim_pct);
+    save_settings_conf();
+}
+
+static int get_ns_mode(void) { return g_cfg.night_shift_mode; }
+static void set_ns_mode(int v)
+{
+    g_cfg.night_shift_mode = (v < 0) ? 0 : (v > 2 ? 2 : v);
+    y1_display_set_night_shift(g_cfg.night_shift_mode, g_cfg.night_shift_intensity,
+                               g_cfg.night_shift_start, g_cfg.night_shift_end);
+    save_settings_conf();
+}
+
+static int get_ns_intensity(void) { return g_cfg.night_shift_intensity; }
+static void set_ns_intensity(int v)
+{
+    g_cfg.night_shift_intensity = (v < 0) ? 0 : (v > 100 ? 100 : v);
+    y1_display_set_night_shift(g_cfg.night_shift_mode, g_cfg.night_shift_intensity,
+                               g_cfg.night_shift_start, g_cfg.night_shift_end);
+    save_settings_conf();
+}
+
+static int get_ns_start(void) { return g_cfg.night_shift_start; }
+static void set_ns_start(int v)
+{
+    g_cfg.night_shift_start = (v < 0) ? 0 : (v > 23 ? 23 : v);
+    y1_display_set_night_shift(g_cfg.night_shift_mode, g_cfg.night_shift_intensity,
+                               g_cfg.night_shift_start, g_cfg.night_shift_end);
+    save_settings_conf();
+}
+
+static int get_ns_end(void) { return g_cfg.night_shift_end; }
+static void set_ns_end(int v)
+{
+    g_cfg.night_shift_end = (v < 0) ? 0 : (v > 23 ? 23 : v);
+    y1_display_set_night_shift(g_cfg.night_shift_mode, g_cfg.night_shift_intensity,
+                               g_cfg.night_shift_start, g_cfg.night_shift_end);
+    save_settings_conf();
+}
+
+static void apply_color_fx(void)
+{
+    y1_display_set_color_fx(g_cfg.invert_colors, g_cfg.color_filter,
+                            g_cfg.color_overlay_mode, g_cfg.color_overlay_opacity,
+                            g_cfg.sw_contrast, g_cfg.sw_brightness);
+    save_settings_conf();
+}
+
+static int  get_invert_colors(void) { return g_cfg.invert_colors; }
+static void set_invert_colors(int v) { g_cfg.invert_colors = v ? 1 : 0; apply_color_fx(); }
+static int  get_color_filter(void) { return g_cfg.color_filter; }
+static void set_color_filter(int v) { g_cfg.color_filter = (v < 0 ? 0 : (v > 4 ? 4 : v)); apply_color_fx(); }
+static int  get_overlay_mode(void) { return g_cfg.color_overlay_mode; }
+static void set_overlay_mode(int v) { g_cfg.color_overlay_mode = (v < 0 ? 0 : (v > 5 ? 5 : v)); apply_color_fx(); }
+static int  get_overlay_opacity(void) { return g_cfg.color_overlay_opacity; }
+static void set_overlay_opacity(int v) { g_cfg.color_overlay_opacity = (v < 0 ? 0 : (v > 80 ? 80 : v)); apply_color_fx(); }
+static int  get_sw_contrast(void) { return g_cfg.sw_contrast; }
+static void set_sw_contrast(int v) { g_cfg.sw_contrast = (v < 50 ? 50 : (v > 200 ? 200 : v)); apply_color_fx(); }
+static int  get_sw_brightness(void) { return g_cfg.sw_brightness; }
+static void set_sw_brightness(int v) { g_cfg.sw_brightness = (v < -50 ? -50 : (v > 50 ? 50 : v)); apply_color_fx(); }
 
 static int get_eco_mode(void) { return g_cfg.eco_mode; }
 static void set_eco_mode(int v)
@@ -1997,12 +2112,23 @@ static struct cfg_item status_items[] = {
     { NULL, STR_UPTIME_EN,     STR_UPTIME_KO,     NULL, NULL, "refresh-cw",       CFG_TYPE_INFO, 0, 0, 0, NULL, NULL, NULL, 0, NULL, NULL, info_uptime,  NULL },
 };
 
+static const char *ns_mode_choices[]       = { "Off", "On", "Auto" };
+static const char *ns_mode_choices_ko[]    = { "끔", "켬", "자동" };
+static const char *color_filter_choices[]  = { "Off", "Grayscale", "Protanopia", "Deuteranopia", "Tritanopia" };
+static const char *color_filter_ko[]       = { "끔", "흑백", "적색맹", "녹색맹", "청색맹" };
+static const char *overlay_choices[]       = { "Off", "Red", "Amber", "Green", "Blue", "Sepia" };
+static const char *overlay_choices_ko[]    = { "끔", "빨강", "호박색", "초록", "파랑", "세피아" };
+
 static struct cfg_item display_items[] = {
     { "dark_mode",      STR_DARK_MODE_EN,        STR_DARK_MODE_KO,        NULL, NULL, "sliders", CFG_TYPE_TOGGLE,   0, 1,   1, NULL, NULL, NULL, 0, get_dark_mode,    set_dark_mode,    NULL, NULL },
     { NULL,             STR_WALLPAPER_EN,        STR_WALLPAPER_KO,        NULL, NULL, "image",   CFG_TYPE_ACTION,   0, 0,   0, NULL, NULL, NULL, 0, NULL,             NULL,             NULL, act_open_wallpaper },
     { NULL,             "Boot Screen Image",     "부팅 화면 이미지",       NULL, NULL, "image",   CFG_TYPE_ACTION,   0, 0,   0, NULL, NULL, NULL, 0, NULL,             NULL,             NULL, act_open_boot_screen },
     { NULL,             STR_FONT_EN,             STR_FONT_KO,             NULL, NULL, "sliders", CFG_TYPE_ACTION,   0, 0,   0, NULL, NULL, NULL, 0, NULL,             NULL,             NULL, act_open_font },
     { "brightness_pct", STR_BRIGHTNESS_EN,       STR_BRIGHTNESS_KO,       NULL, NULL, "sun",     CFG_TYPE_INT,      1, 100, 5, "%",  NULL, NULL, 0, get_brightness,   set_brightness,   NULL, NULL },
+    { "night_shift_mode", "Night Shift",         "나이트 시프트",          "Warm display colors at night", "야간에 화면 색감을 따뜻하게 조절", "sun", CFG_TYPE_CHOICE, 0, 2, 1, NULL, ns_mode_choices, ns_mode_choices_ko, 3, get_ns_mode, set_ns_mode, NULL, NULL },
+    { "night_shift_intensity", "Night Shift Intensity", "나이트 시프트 강도", "Warmth strength", "색온도 강도", "sliders", CFG_TYPE_INT, 0, 100, 10, "%", NULL, NULL, 0, get_ns_intensity, set_ns_intensity, NULL, NULL },
+    { "night_shift_start", "Night Shift Start",  "나이트 시프트 시작",     "Auto start hour (0-23)", "자동 시작 시간 (0-23시)", "clock", CFG_TYPE_INT, 0, 23, 1, ":00", NULL, NULL, 0, get_ns_start, set_ns_start, NULL, NULL },
+    { "night_shift_end", "Night Shift End",      "나이트 시프트 종료",     "Auto end hour (0-23)", "자동 종료 시간 (0-23시)", "clock", CFG_TYPE_INT, 0, 23, 1, ":00", NULL, NULL, 0, get_ns_end, set_ns_end, NULL, NULL },
     { "eco_mode",       STR_DISPLAY_ECO_MODE_EN, STR_DISPLAY_ECO_MODE_KO, STR_PANEL_LOW_POWER_MODE_EN, STR_PANEL_LOW_POWER_MODE_KO, "sliders", CFG_TYPE_TRISTATE, 0, 2, 1, NULL, NULL, NULL, 0, get_eco_mode, set_eco_mode, NULL, NULL },
     { "touch_scan",     STR_TOUCH_WHEEL_EN,      STR_TOUCH_WHEEL_KO,      NULL, NULL, "activity",CFG_TYPE_TRISTATE, 0, 2,   1, NULL, NULL, NULL, 0, get_touch_scan,   set_touch_scan,   NULL, NULL },
     { "smooth_wheel",   "Smooth Clickwheel",     "부드러운 클릭휠",        "High-resolution wheel scrolling", "고해상도 휠 스크롤", "disc", CFG_TYPE_TOGGLE, 0, 1, 1, NULL, NULL, NULL, 0, get_smooth_wheel, set_smooth_wheel, NULL, NULL },
@@ -2231,6 +2357,13 @@ static void set_a11y_mspd(int v)  { struct y1_a11y_config c; y1_a11y_get(&c); c.
 
 static struct cfg_item a11y_items[] = {
     { NULL, "High Contrast",               "고대비 모드",          "Light, Dark, Amber or Mono",     "라이트, 다크, 앰버, 흑백",       "eye",           CFG_TYPE_CHOICE, 0,    4,    1,   NULL, hc_choices, hc_choices_ko, 5, get_a11y_hc,    set_a11y_hc,    NULL, NULL },
+    { "extra_dim_pct",  "Extra Dim",       "추가 어둡게",          "Dim below minimum hardware brightness", "최소 하드웨어 밝기보다 더 어둡게", "sun", CFG_TYPE_INT, 0, 80, 10, "%", NULL, NULL, 0, get_extra_dim, set_extra_dim, NULL, NULL },
+    { "invert_colors",  "Invert Colors",   "화면 색상 반전",       "Invert all display colors",      "모든 화면 색상 반전",            "sliders",       CFG_TYPE_TOGGLE, 0,    1,    1,   NULL, NULL,       NULL,          0, get_invert_colors, set_invert_colors, NULL, NULL },
+    { "color_filter",   "Color Filter",    "색맹 필터",            "Color blindness correction filter", "색맹 보정 컬러 필터",         "sliders",       CFG_TYPE_CHOICE, 0,    4,    1,   NULL, color_filter_choices, color_filter_ko, 5, get_color_filter, set_color_filter, NULL, NULL },
+    { "color_overlay_mode", "Color Overlay", "컬러 오버레이",      "Apply a tinted screen overlay",  "화면에 색상 오버레이 적용",      "sliders",       CFG_TYPE_CHOICE, 0,    5,    1,   NULL, overlay_choices, overlay_choices_ko, 6, get_overlay_mode, set_overlay_mode, NULL, NULL },
+    { "color_overlay_opacity", "Overlay Opacity", "오버레이 투명도", "Overlay tint strength",        "오버레이 강도",                  "sliders",       CFG_TYPE_INT,    0,    80,   10,  "%",  NULL,       NULL,          0, get_overlay_opacity, set_overlay_opacity, NULL, NULL },
+    { "sw_contrast",    "Software Contrast", "소프트웨어 대비",    "Adjust display contrast in software", "소프트웨어 화면 대비 조절",  "sliders",       CFG_TYPE_INT,    50,   200,  10,  "%",  NULL,       NULL,          0, get_sw_contrast, set_sw_contrast, NULL, NULL },
+    { "sw_brightness",  "Software Brightness", "소프트웨어 밝기",  "Adjust display brightness in software", "소프트웨어 화면 밝기 조절", "sun",          CFG_TYPE_INT,    -50,  50,   5,   "%",  NULL,       NULL,          0, get_sw_brightness, set_sw_brightness, NULL, NULL },
     { NULL, "Reduce Motion",               "동작 줄이기",          "Crossfade instead of sliding",   "슬라이드 대신 페이드 전환",      "activity",      CFG_TYPE_TOGGLE, 0,    1,    1,   NULL, NULL,       NULL,          0, get_a11y_rm,    set_a11y_rm,    NULL, NULL },
     { NULL, "Highlight/Underline Buttons", "버튼 강조 및 밑줄",    "Underline interactive labels",   "버튼 텍스트에 밑줄 및 강조",     "type",          CFG_TYPE_TOGGLE, 0,    1,    1,   NULL, NULL,       NULL,          0, get_a11y_bs,    set_a11y_bs,    NULL, NULL },
     { NULL, "Font Size",                   "글꼴 크기",            "Global text scale (85% - 130%)", "전체 텍스트 크기 (85% - 130%)",  "type",          CFG_TYPE_INT,    85,   130,  5,   "%",  NULL,       NULL,          0, get_a11y_fsize, set_a11y_fsize, NULL, NULL },

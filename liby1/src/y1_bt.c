@@ -806,7 +806,17 @@ static void reinit_a2dp_aac(void)
         return;
     }
     uint32_t eff_br = aac_bitrate;
-    UINT afterburner = 1;
+    /* Cap AAC bitrate with ~8% headroom so LATM frames NEVER exceed remote L2CAP Media MTU
+     * (frames exceeding remote_med_mtu get dropped in drain_a2dp_aac_and_transmit, causing skips). */
+    if (remote_med_mtu >= 128 && aac_sample_rate_hz > 0) {
+        uint32_t max_au = (uint32_t)(remote_med_mtu - 24);
+        uint32_t mtu_br = (uint32_t)(((uint64_t)max_au * 8ULL * (uint64_t)aac_sample_rate_hz * 92ULL) / (1024ULL * 100ULL));
+        if (mtu_br >= 64000 && eff_br > mtu_br)
+            eff_br = mtu_br;
+    }
+    /* Keep afterburner OFF at >= 192 kbps (cuts ARMv7 CPU ~2x on single-core 299 MHz
+     * so bt_worker_thread never falls behind real-time); ON only below 192 kbps. */
+    UINT afterburner = (eff_br >= 192000) ? 0 : 1;
     UINT br_mode = 0; /* CBR by default */
     if (aac_vbr) {
         if (eff_br >= 224000)      br_mode = 5;
@@ -821,7 +831,7 @@ static void reinit_a2dp_aac(void)
         aacEncoder_SetParam(a2dp_aac_handle, AACENC_CHANNELORDER, 1) != AACENC_OK ||
         aacEncoder_SetParam(a2dp_aac_handle, AACENC_BITRATEMODE, br_mode) != AACENC_OK ||
         (!aac_vbr && aacEncoder_SetParam(a2dp_aac_handle, AACENC_BITRATE, (UINT)eff_br) != AACENC_OK) ||
-        (aac_vbr && aacEncoder_SetParam(a2dp_aac_handle, AACENC_PEAK_BITRATE, (UINT)eff_br) != AACENC_OK) ||
+        aacEncoder_SetParam(a2dp_aac_handle, AACENC_PEAK_BITRATE, (UINT)eff_br) != AACENC_OK ||
         aacEncoder_SetParam(a2dp_aac_handle, AACENC_TRANSMUX, TT_MP4_LATM_MCP1) != AACENC_OK ||
         aacEncoder_SetParam(a2dp_aac_handle, AACENC_HEADER_PERIOD, 1) != AACENC_OK ||
         aacEncoder_SetParam(a2dp_aac_handle, AACENC_AFTERBURNER, afterburner) != AACENC_OK ||
@@ -1265,8 +1275,9 @@ static bool avdtp_send_aac_configuration_mode(uint8_t seid, const uint8_t cap[6]
     uint32_t remote_br = ((uint32_t)(cap[3] & 0x7F) << 16) |
                          ((uint32_t)cap[4] << 8) |
                          (uint32_t)cap[5];
-    /* Uncapped bitrate: use remote's advertised bitrate if specified, else 256 kbps */
-    uint32_t target_br = (remote_br > 0) ? remote_br : 256000;
+    uint32_t target_br = 256000; /* Match iOS A2DP AAC 256 kbps cap for reliable MTU & CPU fit */
+    if (remote_br > 0 && remote_br < target_br)
+        target_br = remote_br;
     if (target_br < 64000)
         target_br = 64000;
 
@@ -4146,10 +4157,8 @@ static void drain_a2dp_aac_and_transmit(void)
     uint64_t frame_us = (aac_sample_rate_hz > 0) ? ((uint64_t)samples_per_frame * 1000000ULL) / aac_sample_rate_hz : 23220ULL;
     if (frame_us < 10000ULL) frame_us = 10000ULL;
     uint64_t now_us = bt_monotonic_us();
-    if (next_a2dp_tx_us == 0)
+    if (next_a2dp_tx_us == 0 || now_us > next_a2dp_tx_us + 60000ULL)
         next_a2dp_tx_us = now_us;
-    else if (now_us > next_a2dp_tx_us + 45000ULL)
-        next_a2dp_tx_us = now_us - 45000ULL;
 
     int pkts_sent = 0;
     while (pkts_sent < 2 && acl_inflight < acl_max_pkts)
@@ -4276,10 +4285,8 @@ static void drain_a2dp_pcm_and_transmit(void)
     uint64_t pkt_us = (sr > 0) ? ((uint64_t)samples_per_pkt * 1000000ULL) / sr : 14512ULL;
     if (pkt_us < 2000ULL) pkt_us = 2000ULL;
     uint64_t now_us = bt_monotonic_us();
-    if (next_a2dp_tx_us == 0)
+    if (next_a2dp_tx_us == 0 || now_us > next_a2dp_tx_us + 50000ULL)
         next_a2dp_tx_us = now_us;
-    else if (now_us > next_a2dp_tx_us + 35000ULL)
-        next_a2dp_tx_us = now_us - 35000ULL;
 
     int pkts_sent = 0;
     while (pkts_sent < 3 && acl_inflight < acl_max_pkts)
