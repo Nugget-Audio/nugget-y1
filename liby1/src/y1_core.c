@@ -147,6 +147,23 @@ void y1_log(const char *msg)
     y1_log_raw(msg, strlen(msg));
 }
 
+const char *y1_device_id(void)
+{
+#ifdef Y1_DEVICE_NAME
+    return Y1_DEVICE_NAME;
+#else
+    return "y1";
+#endif
+}
+
+const char *y1_device_name(void)
+{
+    const char *id = y1_device_id();
+    if (strcmp(id, "y2") == 0) return "Innioasis Y2";
+    if (strcmp(id, "y3") == 0) return "Innioasis Y3";
+    return "Innioasis Y1";
+}
+
 void y1_logf(const char *fmt, ...)
 {
     if (!g_log_enabled || !fmt)

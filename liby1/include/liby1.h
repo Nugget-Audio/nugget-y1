@@ -56,6 +56,10 @@ int  y1_init(void);
 /** Shut down liby1 subsystems cleanly. */
 void y1_shutdown(void);
 
+/** Runtime device identity (e.g. "y1"/"Innioasis Y1", "y2"/"Innioasis Y2"). */
+const char *y1_device_id(void);
+const char *y1_device_name(void);
+
 /** Low-level sysfs/procfs helpers. */
 bool y1_sysfs_write(const char *path, const char *val);
 bool y1_sysfs_write_int(const char *path, int val);
