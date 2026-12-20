@@ -75,7 +75,7 @@ sudo apt install -y build-essential gcc-arm-linux-gnueabihf g++-arm-linux-gnueab
 1. **Stock `boot.img` (for kernel & Android dual-boot ramdisk):**
    Download the Y1 Type A stock ROM ([rom.zip](https://github.com/y1-community/y1-stock-rom/releases/download/3.1.2/rom.zip)), extract `boot.img`, and place it at `stock_rom/boot.img` (or set `STOCK_BOOT=/path/to/boot.img`).
 2. **Rockbox Source (if building with Rockbox):**
-   Clone `https://github.com/norocoral/rockbox` next to this repository (`../rockbox`) or set `ROCKBOX_SRC=/path/to/rockbox`. To build only the ROM/SDK without Rockbox, run `./build.sh --no-rockbox`.
+   Clone `https://github.com/nugget-audio/rockbox` next to this repository (`../rockbox`) or set `ROCKBOX_SRC=/path/to/rockbox`. To build only the ROM/SDK without Rockbox, run `./build.sh --no-rockbox`.
 
 ### Build Command
 ```bash
@@ -122,7 +122,7 @@ Android partitions on the internal eMMC (`SYSTEM`, `DATA`, `CACHE`) are left unm
 ---
 
 ## Linked repositories 
-Rockbox: https://github.com/norocoral/rockbox
+Rockbox: https://github.com/nugget-audio/rockbox
 
 ---
 

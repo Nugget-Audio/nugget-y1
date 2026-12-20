@@ -216,7 +216,7 @@ static void bookmarks_load(void)
             { "YouTube Music", "https://music.youtube.com" },
             { "나무위키", "https://namu.wiki/w/%EB%82%98%EB%AC%B4%EC%9C%84%ED%82%A4:%EB%8C%80%EB%AC%B8" },
             { "디시인사이드", "https://www.dcinside.com" },
-            { "Nugget for Y1", "https://norocoral.github.io/y1" },
+            { "Nugget for Y1", "https://nugget-audio.github.io/y1" },
             { "Google", "https://www.google.com/" },
             { "DuckDuckGo Lite", "https://lite.duckduckgo.com/lite/" },
             { "Wikipedia", "https://en.m.wikipedia.org/" },

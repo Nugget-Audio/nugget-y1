@@ -1146,8 +1146,8 @@ static void ensure_ftu_html_file(int is_update_mode)
         return;
 
     const char *target_url = is_update_mode
-        ? "https://norocoral.github.io/y1/update/sdcard"
-        : "https://norocoral.github.io/y1/setup/sdcard?from=y1";
+        ? "https://nugget-audio.github.io/y1/update/sdcard"
+        : "https://nugget-audio.github.io/y1/setup/sdcard?from=y1";
     const char *title = is_update_mode ? "Nugget Y1 Update" : "Nugget Y1 Setup";
     const char *mode_str = is_update_mode ? "update" : "setup";
 
@@ -1199,8 +1199,8 @@ static void ensure_ftu_html_file(int is_update_mode)
     if (wrote_any) {
         sync();
         log_line(is_update_mode
-                 ? "Created !! START !!.html for Update Mode (https://norocoral.github.io/y1/update/sdcard).\n"
-                 : "Created !! START !!.html for Setup Mode (https://norocoral.github.io/y1/setup/sdcard?from=y1).\n");
+                 ? "Created !! START !!.html for Update Mode (https://nugget-audio.github.io/y1/update/sdcard).\n"
+                 : "Created !! START !!.html for Setup Mode (https://nugget-audio.github.io/y1/setup/sdcard?from=y1).\n");
     }
 }
 
@@ -2390,7 +2390,7 @@ static void run_usb_serial_shell(const char *tty_name, int tab_num)
             "                    #           #\r\n"
             "                #####       #####\r\n"
             "\r\n"
-            "         https://github.com/norocoral/nugget-y1\r\n"
+            "         https://github.com/nugget-audio/nugget-y1\r\n"
             "       Welcome! Root shell active on /dev/%s [Tab %d].\r\n"
             "       * Tip: Open Tab 1 (/dev/ttyGS0) & Tab 2 (/dev/ttyGS1) concurrently.\r\n"
             "       * Type 'menu' to return to the Bootloader Menu.\r\n\r\n",
