@@ -30,12 +30,11 @@ if [[ "${DIST_INCLUDE_LOGO:-1}" -eq 1 && -f "$SCRIPT_DIR/logo.bin" ]]; then
     cp "$SCRIPT_DIR/logo.bin" "$DIST_DIR/"
 fi
 if [[ "${PACKAGE_SDCARD:-1}" -eq 1 ]]; then
-    if [[ -f "$SCRIPT_DIR/rockbox_sdcard.zip" ]]; then
-        cp "$SCRIPT_DIR/rockbox_sdcard.zip" "$DIST_DIR/"
-    fi
-    if [[ -f "$SCRIPT_DIR/y1_sdcard.zip" ]]; then
-        cp "$SCRIPT_DIR/y1_sdcard.zip" "$DIST_DIR/"
-    fi
+    for pkg in allsdcard.zip nugget_system.zip meui_pkg.zip rockbox_pkg.zip; do
+        if [[ -f "$SCRIPT_DIR/$pkg" ]]; then
+            cp "$SCRIPT_DIR/$pkg" "$DIST_DIR/"
+        fi
+    done
 fi
 
 # 3b. Build Nugget Modules (nugget-modd + built-in Lua modules) and ensure they are in SD card zips
@@ -44,7 +43,7 @@ if [[ "${BUILD_MODULES:-1}" -eq 1 && -f "$SCRIPT_DIR/modules/Makefile" ]]; then
     MOD_STAGE="$(mktemp -d "$DIST_DIR/.mod-stage.XXXXXX")"
     make -C "$SCRIPT_DIR/modules" -j"${JOBS:-$(nproc)}" STAGE_DIR="$MOD_STAGE" stage
     if [[ "${PACKAGE_SDCARD:-1}" -eq 1 ]]; then
-        for sd_zip in "$DIST_DIR/rockbox_sdcard.zip" "$DIST_DIR/y1_sdcard.zip"; do
+        for sd_zip in "$DIST_DIR/allsdcard.zip" "$DIST_DIR/nugget_system.zip"; do
             if [[ -f "$sd_zip" ]]; then
                 (
                     cd "$MOD_STAGE"

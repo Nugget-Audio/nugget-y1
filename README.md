@@ -50,15 +50,15 @@ Subsystem specifications, architecture notes, and reverse-engineering documentat
 https://innioasis.app/firmware.html?brand=Innioasis&model=Y1&software=nugget-rock8ox-240p-360p-y1&type=A
 
 ### Manual Installation
-1. Obtain `boot_rockbox.img` and `rockbox_sdcard.zip`.
-2. Flash `boot_rockbox.img` to the `boot` partition using:
-   - SP Flash Tool: Load MT6572 scatter, check `BOOTIMG`, select `boot_rockbox.img`, click Download, press the reset pinhole at the bottom of the Y1 once (the Y1 has no physical POWER or VOLUME buttons), and plug the device into your PC via USB.
+1. Obtain `boot_nugget.img` and either the modular archives (`nugget_system.zip` + your chosen software packages such as `meui_pkg.zip`, `rockbox_pkg.zip`) or the combined `rockbox_sdcard.zip`.
+2. Flash `boot_nugget.img` to the `boot` partition using:
+   - SP Flash Tool: Load MT6572 scatter, check `BOOTIMG`, select `boot_nugget.img`, click Download, press the reset pinhole at the bottom of the Y1 once (the Y1 has no physical POWER or VOLUME buttons), and plug the device into your PC via USB.
    - Fastboot / python-mtk:
      ```bash
-     python mtk.py w bootimg boot_rockbox.img
+     python mtk.py w bootimg boot_nugget.img
      ```
 3. Format MicroSD card as FAT32 or exFAT.
-4. Extract `rockbox_sdcard.zip` directly to the card root so that `.rockbox` is located at the top level.
+4. Extract `nugget_system.zip` and any software packages (`meui_pkg.zip`, `rockbox_pkg.zip`, etc.) — or `rockbox_sdcard.zip` — directly to the card root so `.system` (and `.rockbox` / `.meui`) sit at the top level.
 5. Insert card into the Y1 and power on.
 
 ---
@@ -68,7 +68,7 @@ https://innioasis.app/firmware.html?brand=Innioasis&model=Y1&software=nugget-roc
 ### Prerequisites (Ubuntu / Debian / WSL)
 ```bash
 sudo apt update
-sudo apt install -y build-essential gcc-arm-linux-gnueabihf python3 python3-pip zip curl
+sudo apt install -y build-essential gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf autoconf automake libtool python3 python3-pip zip curl
 ```
 
 ### Required External Assets
@@ -86,14 +86,19 @@ sudo apt install -y build-essential gcc-arm-linux-gnueabihf python3 python3-pip 
 ```
 
 The build script will:
-1. Extract vendor kernel from `!stock_rom/boot.img` if not already present.
-2. Compile custom PID 1 C `/init`, `unmute_eac`, `liby1`, and `configapp` with ARM hard-float GCC.
-3. Convert `splash/bootorg.png` into raw 32-bit framebuffer splash assets using Wanted Sans with adaptive black/white contrast.
-4. Compile Hosted Rockbox for the Innioasis Y1 (`build_y1/`).
-5. Package `.rockbox` and `.system` SD card assets (including `configapp`, `bt_blobs/`, and `logo.bin` in `make_dist.sh` / scatter) into `rockbox_sdcard.zip`.
-6. Assemble minimal initramfs ramdisk and package flashable `boot.img` / `boot_nugget.img` with MediaTek headers.
+1. Extract vendor kernel from `stock_rom/boot.img` if not already present.
+2. Build NEON/Cortex-A7-tuned `libfdk-aac.a` (if `arm-linux-gnueabihf-g++` is installed; cached via `.neon_built`).
+3. Compile custom PID 1 C `/init`, `unmute_eac`, `liby1`, `meui`, and `configapp` with ARM hard-float GCC.
+4. Convert `splash/bootorg.png` into raw 32-bit framebuffer splash assets using Wanted Sans with adaptive black/white contrast.
+5. Compile Hosted Rockbox for the Innioasis Y1 (`build_y1/`) unless `--no-rockbox` is passed.
+6. Package decoupled modular SD card archives:
+   - `nugget_system.zip` (required `.system/`, `.applet/`, `.modules/`, `iPod_Control/`, `Playlists/`, `Videos/`)
+   - `meui_pkg.zip` (`.meui/`)
+   - `rockbox_pkg.zip` (`.rockbox/`)
+   - `rockbox_sdcard.zip` (combined backwards-compatible archive)
+7. Assemble minimal initramfs ramdisk and package flashable `boot.img` / `boot_nugget.img` with MediaTek headers.
 
-*Note: Proprietary MediaTek binaries (`bt_blobs/`, `stock_unpacked/`, `logo.bin`) are excluded from Git to maintain open-source compliance.*
+*Note: Proprietary MediaTek binaries (`bt_blobs/`, `stock_unpacked/`, `logo.bin`) are excluded from Git to maintain open-source compliance. Future devices (Innioasis Y2, Y3) will live in this same repository.*
 
 ---
 

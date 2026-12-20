@@ -16,7 +16,7 @@ BUILD_LIBY1=1
 BUILD_ROOTFS=1
 BUILD_BOOTIMG=1
 BUILD_VIDEO_LIB=1
-BUILD_ROCKBOX=1
+BUILD_ROCKBOX=0
 BUILD_MEUI=1
 BUILD_CONFIGAPP=1
 BUILD_BROWSER=1
@@ -26,7 +26,7 @@ DEFAULT_PLAYER="${DEFAULT_PLAYER:-}"
 PACKAGE_SDCARD=1
 BUILD_DIST=0
 BUILD_DIST_IUCE=0
-BUILD_Y1Y2=0
+DIST_DEVICES="y1"
 DIST_VERSION="${DIST_VERSION:-}"
 DIST_INCLUDE_SDK=1
 DIST_INCLUDE_LOGO=1
@@ -87,7 +87,7 @@ Options:
   --dist-config                      Interactively configure & save dist.conf without building
   --dist-conf <path>                 Use a custom dist configuration file instead of dist.conf
   --version <ver>                    Set distribution version string (overrides dist.conf)
-  --y1y2                             Package separated Y1 + Y2 distributions in dist/
+  --devices "y1 y2"                  Target devices to package in dist/<dev>/ (default: "y1")
   -y, --yes                          Skip interactive dist config confirmation prompt
   --only-liby1                       Build only liby1 (liby1.a, liby1.so, hello_y1)
   --only-rootfs                      Build only liby1 and initramfs rootfs utilities
@@ -148,9 +148,9 @@ while [[ $# -gt 0 ]]; do
             DIST_AUTO_YES=1
             shift
             ;;
-        --y1y2)
-            BUILD_Y1Y2=1
-            shift
+        --devices)
+            DIST_DEVICES="${2:-y1}"
+            shift 2
             ;;
         --version)
             DIST_VERSION="${2:-}"
@@ -284,6 +284,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --no-video)
             BUILD_VIDEO_LIB=0
+            shift
+            ;;
+        --with-rockbox)
+            BUILD_ROCKBOX=1
             shift
             ;;
         --no-rockbox)
@@ -513,7 +517,7 @@ PACKAGE_SDCARD=$PACKAGE_SDCARD
 # --- 2. Distribution & Packaging Options ---
 DIST_VERSION="$DIST_VERSION"
 BUILD_DIST_IUCE=$BUILD_DIST_IUCE
-BUILD_Y1Y2=$BUILD_Y1Y2
+DIST_DEVICES="$DIST_DEVICES"
 DIST_INCLUDE_SDK=$DIST_INCLUDE_SDK
 DIST_INCLUDE_LOGO=$DIST_INCLUDE_LOGO
 DIST_SHA256=$DIST_SHA256
@@ -536,7 +540,7 @@ print_dist_summary() {
     echo "    liby1=$BUILD_LIBY1  rootfs=$BUILD_ROOTFS  bootimg=$BUILD_BOOTIMG  video=$BUILD_VIDEO_LIB"
     echo "    rockbox=$BUILD_ROCKBOX  meui=$BUILD_MEUI  configapp=$BUILD_CONFIGAPP  browser=$BUILD_BROWSER  modules=$BUILD_MODULES  sdcard=$PACKAGE_SDCARD"
     echo "  Other options:"
-    echo "    version=${DIST_VERSION:-(prompt)}  iuce_rom_zip=$BUILD_DIST_IUCE  y1y2=$BUILD_Y1Y2"
+    echo "    version=${DIST_VERSION:-(prompt)}  iuce_rom_zip=$BUILD_DIST_IUCE  devices=$DIST_DEVICES"
     echo "    include_sdk=$DIST_INCLUDE_SDK  include_logo=$DIST_INCLUDE_LOGO  sha256=$DIST_SHA256"
     echo "    default_player=${DEFAULT_PLAYER:-(none)}  bt_blobs=$BUNDLE_BT_BLOBS  android_ramdisk=$BUNDLE_ANDROID_RAMDISK"
     echo "    ccache=$USE_CCACHE  jobs=${JOBS:-0}"
@@ -580,7 +584,8 @@ configure_dist_interactive() {
         [[ "$ans" == "-" ]] && DIST_VERSION="" || DIST_VERSION="$ans"
     fi
     prompt_toggle "Package dist/rom.zip (Innioasis Updater CE)" BUILD_DIST_IUCE
-    prompt_toggle "Package separated Y1 + Y2 distributions" BUILD_Y1Y2
+    read -r -p "  Target devices (space-separated, e.g. 'y1' or 'y1 y2') [${DIST_DEVICES}]: " _devs
+    [[ -n "$_devs" ]] && DIST_DEVICES="$_devs"
     prompt_toggle "Include liby1-sdk.zip in dist/" DIST_INCLUDE_SDK
     prompt_toggle "Include logo.bin in dist/" DIST_INCLUDE_LOGO
     prompt_toggle "Generate dist/sha256sums.txt" DIST_SHA256
@@ -679,6 +684,15 @@ fi
 # ---------------------------------------------------------------------------
 
 if [[ "$BUILD_LIBY1" -eq 1 ]]; then
+    FDK_AAC_DIR="$SCRIPT_DIR/liby1/third_party/fdk-aac"
+    if [[ ! -f "$FDK_AAC_DIR/lib/.neon_built" || "${REBUILD_FDK_AAC:-0}" -eq 1 ]]; then
+        if command -v "${CROSS_COMPILE}g++" >/dev/null 2>&1; then
+            echo "[1/6] Building NEON-tuned libfdk-aac.a for Cortex-A7..."
+            CROSS="${CROSS_COMPILE%-}" bash "$FDK_AAC_DIR/build_fdk_aac_neon.sh"
+        else
+            echo "[1/6] Skipping NEON libfdk-aac rebuild (${CROSS_COMPILE}g++ not found; install g++-arm-linux-gnueabihf to enable). Using prebuilt libfdk-aac.a."
+        fi
+    fi
     echo "[1/6] Building liby1 Hardware Layer (liby1.a, liby1.so, hello_y1)..."
     make -C "$SCRIPT_DIR/liby1" \
         CROSS_COMPILE="$CROSS_COMPILE" \
@@ -1293,9 +1307,24 @@ EOF_SYSINFO
         cp "$SCRIPT_DIR/dist/rockbox_sdcard/iPod_Control/Device/SysInfoExtended" "$SD_STAGE/iPod_Control/Device/SysInfoExtended"
     fi
 
+    # Always emit decoupled Nugget base system ZIP (without Rockbox or MeUI)
+    # so the web installer can let users pick which software to install
+    # (MeUI, Rockbox, YTm, PodBox).
+    rm -f "$SCRIPT_DIR/nugget_system.zip" "$SCRIPT_DIR/rockbox_pkg.zip" "$SCRIPT_DIR/meui_pkg.zip" "$SCRIPT_DIR/allsdcard.zip"
+    cd "$SD_STAGE"
+    SYS_ITEMS=(.system Videos iPod_Control Playlists)
+    [[ -d "$SD_STAGE/.applet" ]] && SYS_ITEMS+=(.applet)
+    [[ -d "$SD_STAGE/.modules" ]] && SYS_ITEMS+=(.modules)
+    zip -q -r "$SCRIPT_DIR/nugget_system.zip" "${SYS_ITEMS[@]}"
+    echo "[+] Created decoupled Nugget system archive: $SCRIPT_DIR/nugget_system.zip"
+    if [[ -d "$SD_STAGE/.meui" ]]; then
+        zip -q -r "$SCRIPT_DIR/meui_pkg.zip" .meui
+        echo "[+] Created MeUI package archive: $SCRIPT_DIR/meui_pkg.zip"
+    fi
+
     # Keep Rockbox files strictly inside .rockbox/
     if [[ "$BUILD_ROCKBOX" -eq 1 ]]; then
-        cp "$BUILD_DIR/rockbox.zip" "$SD_STAGE/rockbox_sdcard.zip"
+        cp "$BUILD_DIR/rockbox.zip" "$SD_STAGE/rockbox_pkg.zip"
         mkdir -p "$SD_STAGE/.rockbox"
         cp "$BUILD_DIR/rockbox" "$SD_STAGE/.rockbox/rockbox"
         "$STRIP" -s \
@@ -1311,26 +1340,30 @@ EOF_SYSINFO
         fi
 
         cd "$SD_STAGE"
-        zip -u -q "$SD_STAGE/rockbox_sdcard.zip" .rockbox/rockbox .rockbox/APP_MANIFEST.NUG .rockbox/APP_ICN.PNG
+        zip -u -q "$SD_STAGE/rockbox_pkg.zip" .rockbox/rockbox .rockbox/APP_MANIFEST.NUG .rockbox/APP_ICN.PNG
+        cp -f "$SD_STAGE/rockbox_pkg.zip" "$SCRIPT_DIR/rockbox_pkg.zip"
+        echo "[+] Created Rockbox package archive: $SCRIPT_DIR/rockbox_pkg.zip"
+
+        # Combined all-in-one SD card archive (allsdcard.zip)
+        mv -f "$SD_STAGE/rockbox_pkg.zip" "$SD_STAGE/allsdcard.zip"
         ZIP_EXTRAS=(.system Videos iPod_Control Playlists)
         [[ -d "$SD_STAGE/.meui" ]] && ZIP_EXTRAS+=(.meui)
         [[ -d "$SD_STAGE/.applet" ]] && ZIP_EXTRAS+=(.applet)
         [[ -d "$SD_STAGE/.modules" ]] && ZIP_EXTRAS+=(.modules)
-        zip -u -q -r "$SD_STAGE/rockbox_sdcard.zip" "${ZIP_EXTRAS[@]}"
-        mv -f "$SD_STAGE/rockbox_sdcard.zip" "$SCRIPT_DIR/rockbox_sdcard.zip"
+        zip -u -q -r "$SD_STAGE/allsdcard.zip" "${ZIP_EXTRAS[@]}"
+        mv -f "$SD_STAGE/allsdcard.zip" "$SCRIPT_DIR/allsdcard.zip"
         cd "$SCRIPT_DIR"
-        echo "[+] Created SD card archive: $SCRIPT_DIR/rockbox_sdcard.zip"
+        echo "[+] Created all-in-one SD card archive: $SCRIPT_DIR/allsdcard.zip"
     else
-        rm -f "$SCRIPT_DIR/y1_sdcard.zip"
         cd "$SD_STAGE"
         ZIP_EXTRAS=(.system Videos iPod_Control Playlists)
         [[ -d "$SD_STAGE/.meui" ]] && ZIP_EXTRAS+=(.meui)
         [[ -d "$SD_STAGE/.applet" ]] && ZIP_EXTRAS+=(.applet)
         [[ -d "$SD_STAGE/.modules" ]] && ZIP_EXTRAS+=(.modules)
-        zip -q -r "$SD_STAGE/y1_sdcard.zip" "${ZIP_EXTRAS[@]}"
-        mv -f "$SD_STAGE/y1_sdcard.zip" "$SCRIPT_DIR/y1_sdcard.zip"
+        zip -q -r "$SD_STAGE/allsdcard.zip" "${ZIP_EXTRAS[@]}"
+        mv -f "$SD_STAGE/allsdcard.zip" "$SCRIPT_DIR/allsdcard.zip"
         cd "$SCRIPT_DIR"
-        echo "[+] Created standalone SD card archive: $SCRIPT_DIR/y1_sdcard.zip"
+        echo "[+] Created all-in-one SD card archive: $SCRIPT_DIR/allsdcard.zip"
     fi
 
     chmod -R u+w "$SD_STAGE" 2>/dev/null || true
@@ -1459,7 +1492,63 @@ echo "=========================================================="
 if [[ "${BUILD_DIST:-0}" -eq 1 ]]; then
     echo
     bash "$SCRIPT_DIR/tools/make_dist.sh"
-    if [[ "${BUILD_Y1Y2:-0}" -eq 1 ]]; then
+    read -r -a _dist_dev_list <<< "${DIST_DEVICES:-y1}"
+    if [[ "${#_dist_dev_list[@]}" -gt 1 || "${_dist_dev_list[0]}" != "y1" ]]; then
+        echo
+        echo "=========================================================="
+        echo " Packaging multi-device distributions in dist/: ${DIST_DEVICES}"
+        echo "=========================================================="
+        # Stage Y1 outputs aside before populating per-device dist/<dev>/ directories
+        _y1_tmp="$(mktemp -d)"
+        for item in "$SCRIPT_DIR"/dist/*; do
+            [[ -e "$item" ]] || continue
+            mv "$item" "$_y1_tmp/"
+        done
+
+        for dev in "${_dist_dev_list[@]}"; do
+            mkdir -p "$SCRIPT_DIR/dist/$dev"
+            case "$dev" in
+                y1)
+                    cp -a "$_y1_tmp"/. "$SCRIPT_DIR/dist/y1/" 2>/dev/null || true
+                    echo "[+] Packaged Y1 distribution in dist/y1/"
+                    ;;
+                y2)
+                    Y2_RB_ROOT="${Y2_RB_ROOT:-$ROCKBOX_SRC}"
+                    Y2_RB_BUILD="$Y2_RB_ROOT/build_y2_reborn"
+                    Y2_REPACK_DIR="$SCRIPT_DIR/y2_repack/unpacked/Y2Linux-1.0.0-beta.9.3.55-first-install"
+                    if [[ -d "$Y2_RB_BUILD" ]]; then
+                        make -C "$Y2_RB_BUILD" -j"$JOBS" "$Y2_RB_BUILD/rockbox"
+                    fi
+                    if [[ -f "$Y2_RB_BUILD/rockbox" ]]; then
+                        Y2_STAGE="$(mktemp -d)"
+                        if [[ -f "$BUILD_DIR/rockbox.zip" ]]; then
+                            unzip -q -o "$BUILD_DIR/rockbox.zip" -d "$Y2_STAGE"
+                            rm -rf "$Y2_STAGE/.rockbox/rocks/games"
+                        fi
+                        mkdir -p "$Y2_STAGE/.rockbox/codecs" "$Y2_STAGE/.rockbox/langs"
+                        cp -f "$Y2_RB_BUILD/rockbox" "$Y2_STAGE/.rockbox/rockbox"
+                        chmod +x "$Y2_STAGE/.rockbox/rockbox"
+                        rm -f "$Y2_STAGE/.rockbox/codecs"/*.codec
+                        cp -f "$Y2_RB_BUILD"/lib/rbcodec/codecs/*.codec "$Y2_STAGE/.rockbox/codecs/" 2>/dev/null || true
+                        cp -f "$Y2_RB_BUILD"/apps/lang/*.lng "$Y2_STAGE/.rockbox/langs/" 2>/dev/null || true
+                        (cd "$Y2_STAGE" && zip -q -r "$SCRIPT_DIR/dist/y2/rockbox_pkg.zip" .rockbox)
+                        rm -rf "$Y2_STAGE"
+                        echo "[+] Created Y2 Rockbox package: $SCRIPT_DIR/dist/y2/rockbox_pkg.zip"
+                    fi
+                    if [[ "${BUILD_DIST_IUCE:-0}" -eq 1 && -d "$Y2_REPACK_DIR" ]]; then
+                        (cd "$Y2_REPACK_DIR" && zip -q -r "$SCRIPT_DIR/dist/y2/rom_y2.zip" \
+                            BOOTIMG.img RECOVERY.img Y2ROOT.img Y2DATA.img \
+                            2>/dev/null || true)
+                    fi
+                    ;;
+                *)
+                    echo "[!] No packager defined yet for device '$dev' (add a '$dev)' case in build.sh)."
+                    ;;
+            esac
+        done
+        rm -rf "$_y1_tmp"
+    fi
+    if false; then
         echo
         echo "=========================================================="
         echo " Packaging Y1 + Y2 separated distributions in dist/"
@@ -1476,7 +1565,7 @@ if [[ "${BUILD_DIST:-0}" -eq 1 ]]; then
         [[ -f "$SCRIPT_DIR/rockbox_sdcard.zip" ]] && cp -f "$SCRIPT_DIR/rockbox_sdcard.zip" "$SCRIPT_DIR/dist/y1/rockbox_sdcard.zip"
 
         # Build & package Y2 (innioasisy2-reborn, full .rockbox assets, no games) into dist/y2/
-        Y2_RB_ROOT="/mnt/c/Users/dakirb/Documents/rom/!rockbox_fromsource/rockbox-master/rockbox-master"
+        Y2_RB_ROOT="${Y2_RB_ROOT:-$ROCKBOX_SRC}"
         Y2_RB_BUILD="$Y2_RB_ROOT/build_y2_reborn"
         Y2_REPACK_DIR="$SCRIPT_DIR/y2_repack/unpacked/Y2Linux-1.0.0-beta.9.3.55-first-install"
 

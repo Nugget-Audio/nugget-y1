@@ -307,28 +307,35 @@ void y1_cpu_set_screen_off_clamp(bool screen_off)
         if (saved_cpu_mode == -1) {
             saved_cpu_mode = current_cpu_mode >= 0 ? current_cpu_mode : Y1_CPU_MODE_DYNAMIC;
         }
-        if (saved_cpu1_online == -1) {
+        bool audio_active = y1_audio_is_open() || y1_bt_a2dp_is_streaming();
+        if (!audio_active && saved_cpu1_online == -1) {
             saved_cpu1_online = y1_cpu_is_dual_core() ? 1 : 0;
         }
-        y1_log("[liby1-cpu] screen-off: clamping strictly to 390 MHz single-core (lowest VCORE)\n");
         screen_off_clamped = true;
         y1_sysfs_write("/proc/cpufreq/usb_raise_freq", "0\n");
         current_cpu_mode = -1;
-        cpu_set_dual_core_locked(false);
+        if (!audio_active) {
+            y1_log("[liby1-cpu] screen-off: clamping to powersave single-core\n");
+            cpu_set_dual_core_locked(false);
+        } else {
+            y1_log("[liby1-cpu] screen-off: audio active, skipping CPU1 hotplug to avoid stutter\n");
+        }
         cpu_set_mode_locked(Y1_CPU_MODE_POWERSAVE);
         y1_sysfs_write("/proc/cpufreq/cpufreq_cur_freq", cpu_min_freq_str());
     } else {
         screen_off_clamped = false;
-        if (saved_cpu1_online != -1) {
-            cpu_set_dual_core_locked(saved_cpu1_online != 0);
-            saved_cpu1_online = -1;
-        }
         if (saved_cpu_mode != -1) {
             int restore = saved_cpu_mode;
             saved_cpu_mode = -1;
             current_cpu_mode = -1;
             y1_logf("[liby1-cpu] screen awake: restoring CPU mode %d\n", restore);
             cpu_set_mode_locked(restore);
+        }
+        if (saved_cpu1_online != -1) {
+            bool want_dual = (saved_cpu1_online != 0);
+            saved_cpu1_online = -1;
+            if (want_dual != y1_cpu_is_dual_core())
+                cpu_set_dual_core_locked(want_dual);
         }
     }
     pthread_mutex_unlock(&cpu_mtx);

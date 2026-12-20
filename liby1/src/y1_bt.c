@@ -225,6 +225,28 @@ static struct bt_aux_conn aux_conns[Y1_BT_MAX_CONNECTIONS];
 static struct y1_bt_ble_device ble_devices[Y1_BT_BLE_MAX_DEVICES];
 static int ble_num_devices = 0;
 static volatile bool ble_scanning = false;
+static void bt_log(const char *msg);
+static int hci_send_cmd(uint16_t opcode, const void *param, uint8_t plen);
+
+static void bt_enter_streaming_power_save(void)
+{
+    if (bt_receiver_mode)
+        return;
+
+    /* 1. Turn off Inquiry/Page Scan while streaming */
+    uint8_t scan_off = 0x00;
+    hci_send_cmd(0x0C1A, &scan_off, 1);
+
+    /* 2. Stop BLE scanning during BT audio */
+    if (ble_scanning)
+        y1_bt_ble_stop_scan();
+
+    /* 3. Ensure /dev/eac & MT6323 analog amp are fully powered down during BT audio */
+    if (y1_audio_is_open()) {
+        y1_audio_close();
+        bt_log("Closed /dev/eac & MT6323 analog amp during Bluetooth audio\n");
+    }
+}
 static uint8_t ble_connecting_bdaddr[6];
 static uint8_t ble_connecting_addr_type = 0;
 static volatile bool ble_connecting = false;
@@ -254,8 +276,15 @@ static bool avdtp_start_sent = false;
 static bool avdtp_sig_conn_requested = false;
 static uint32_t acl_connect_ms = 0;
 static uint32_t avdtp_sig_ready_ms = 0;
+static uint32_t avdtp_discover_ms = 0;
+static int avdtp_discover_retries = 0;
+static int avdtp_sig_conn_retries = 0;
+static uint32_t avdtp_start_ms = 0;
+static int avdtp_start_retries = 0;
 static uint32_t avdtp_open_ms = 0;
 static uint32_t last_sniff_req_ms = 0;
+static uint32_t last_l2cap_echo_ms = 0;
+static uint32_t pending_switch_ms = 0;
 static int sniff_exit_count = 0;
 static int bt_autoconnect_retries = 0;
 static uint32_t bt_autoconnect_retry_ms = 0;
@@ -658,8 +687,14 @@ static void reset_bt_session(void)
     avdtp_sig_conn_requested = false;
     acl_connect_ms = 0;
     avdtp_sig_ready_ms = 0;
+    avdtp_discover_ms = 0;
+    avdtp_discover_retries = 0;
+    avdtp_sig_conn_retries = 0;
+    avdtp_start_ms = 0;
+    avdtp_start_retries = 0;
     avdtp_open_ms = 0;
     last_sniff_req_ms = 0;
+    last_l2cap_echo_ms = 0;
     sniff_exit_count = 0;
     remote_seid = 1;
     memset(remote_sink_seids, 0, sizeof(remote_sink_seids));
@@ -771,16 +806,7 @@ static void reinit_a2dp_aac(void)
         return;
     }
     uint32_t eff_br = aac_bitrate;
-    /* Cap AAC bitrate with ~5% headroom so LATM frames never exceed remote L2CAP Media MTU */
-    if (remote_med_mtu >= 128 && aac_sample_rate_hz > 0) {
-        uint32_t max_au = (uint32_t)(remote_med_mtu - 24);
-        uint32_t mtu_br = (uint32_t)(((uint64_t)max_au * 8ULL * (uint64_t)aac_sample_rate_hz * 95ULL) / (1024ULL * 100ULL));
-        if (mtu_br >= 64000 && eff_br > mtu_br)
-            eff_br = mtu_br;
-    }
-    /* Keep afterburner ON only at lower bitrates (<192 kbps); at >=192 kbps
-     * disabling it cuts ARMv7 CPU load roughly in half with negligible loss. */
-    UINT afterburner = (eff_br >= 192000) ? 0 : 1;
+    UINT afterburner = 1;
     UINT br_mode = 0; /* CBR by default */
     if (aac_vbr) {
         if (eff_br >= 224000)      br_mode = 5;
@@ -795,7 +821,7 @@ static void reinit_a2dp_aac(void)
         aacEncoder_SetParam(a2dp_aac_handle, AACENC_CHANNELORDER, 1) != AACENC_OK ||
         aacEncoder_SetParam(a2dp_aac_handle, AACENC_BITRATEMODE, br_mode) != AACENC_OK ||
         (!aac_vbr && aacEncoder_SetParam(a2dp_aac_handle, AACENC_BITRATE, (UINT)eff_br) != AACENC_OK) ||
-        aacEncoder_SetParam(a2dp_aac_handle, AACENC_PEAK_BITRATE, (UINT)eff_br) != AACENC_OK ||
+        (aac_vbr && aacEncoder_SetParam(a2dp_aac_handle, AACENC_PEAK_BITRATE, (UINT)eff_br) != AACENC_OK) ||
         aacEncoder_SetParam(a2dp_aac_handle, AACENC_TRANSMUX, TT_MP4_LATM_MCP1) != AACENC_OK ||
         aacEncoder_SetParam(a2dp_aac_handle, AACENC_HEADER_PERIOD, 1) != AACENC_OK ||
         aacEncoder_SetParam(a2dp_aac_handle, AACENC_AFTERBURNER, afterburner) != AACENC_OK ||
@@ -1212,7 +1238,7 @@ static void avdtp_send_sbc_configuration(uint8_t seid, uint8_t sup_o0, uint8_t s
     avdtp_send_cmd(AVDTP_SET_CONFIGURATION, set_cfg, sizeof(set_cfg));
 }
 
-static bool avdtp_send_aac_configuration(uint8_t seid, const uint8_t cap[6])
+static bool avdtp_send_aac_configuration_mode(uint8_t seid, const uint8_t cap[6], bool use_vbr)
 {
     uint8_t obj_type = (cap[0] & 0x80) ? 0x80 :
                        (cap[0] & 0x40) ? 0x40 : 0;
@@ -1239,29 +1265,32 @@ static bool avdtp_send_aac_configuration(uint8_t seid, const uint8_t cap[6])
     uint32_t remote_br = ((uint32_t)(cap[3] & 0x7F) << 16) |
                          ((uint32_t)cap[4] << 8) |
                          (uint32_t)cap[5];
-    uint32_t target_br = 256000; /* Match iOS A2DP AAC 256 kbps cap */
-    if (remote_br > 0 && remote_br < target_br)
-        target_br = remote_br;
+    /* Uncapped bitrate: use remote's advertised bitrate if specified, else 256 kbps */
+    uint32_t target_br = (remote_br > 0) ? remote_br : 256000;
     if (target_br < 64000)
         target_br = 64000;
 
     bool remote_vbr = (cap[3] & 0x80) != 0;
+    bool vbr = use_vbr && remote_vbr;
 
     remote_seid = seid;
     a2dp_active_codec = Y1_BT_CODEC_AAC;
     aac_sample_rate_hz = hz;
     aac_channels = (ch_bit == 0x04) ? 2 : 1;
     aac_bitrate = target_br;
-    aac_vbr = remote_vbr;
+    aac_vbr = vbr;
 
     aac_cfg_caps[0] = obj_type;
     aac_cfg_caps[1] = sr1;
     aac_cfg_caps[2] = (uint8_t)(sr2 | ch_bit);
-    aac_cfg_caps[3] = (uint8_t)((remote_vbr ? 0x80 : 0x00) | ((target_br >> 16) & 0x7F));
+    aac_cfg_caps[3] = (uint8_t)((vbr ? 0x80 : 0x00) | ((target_br >> 16) & 0x7F));
     aac_cfg_caps[4] = (uint8_t)((target_br >> 8) & 0xFF);
     aac_cfg_caps[5] = (uint8_t)(target_br & 0xFF);
 
-    bt_log("Negotiating A2DP MPEG-2,4 AAC\n");
+    char msg[96];
+    snprintf(msg, sizeof(msg), "Negotiating A2DP MPEG-2,4 AAC (%s %u bps, %lu Hz, afterburner=1)\n",
+             vbr ? "VBR" : "CBR", (unsigned)target_br, hz);
+    bt_log(msg);
     reinit_a2dp_encoder();
 
     uint8_t set_cfg[14] = {
@@ -1274,6 +1303,12 @@ static bool avdtp_send_aac_configuration(uint8_t seid, const uint8_t cap[6])
     };
     avdtp_send_cmd(AVDTP_SET_CONFIGURATION, set_cfg, sizeof(set_cfg));
     return true;
+}
+
+static bool avdtp_send_aac_configuration(uint8_t seid, const uint8_t cap[6])
+{
+    /* Prefer CBR first; fall back to VBR if remote rejects CBR */
+    return avdtp_send_aac_configuration_mode(seid, cap, false);
 }
 
 static void avdtp_configure_best_endpoint(void)
@@ -1429,6 +1464,7 @@ static void handle_avdtp_sig_pdu(const uint8_t *pdu, uint16_t len)
                 a2dp_streaming = true;
                 bt_state = Y1_BT_STATE_STREAMING;
                 bt_log("A2DP STREAMING STARTED (remote initiated)\n");
+                bt_enter_streaming_power_save();
                 if (!was_streaming && !bt_receiver_mode) {
                     y1_bt_audio_connect_hook();
                 }
@@ -1482,6 +1518,17 @@ static void handle_avdtp_sig_pdu(const uint8_t *pdu, uint16_t len)
                     if (!in_use && is_sink && media_type == 0 && seid > 0 &&
                         remote_sink_count < sizeof(remote_sink_seids))
                         remote_sink_seids[remote_sink_count++] = seid;
+                }
+                /* Fallback: some multipoint headsets report in_use on idle sink SEIDs */
+                if (remote_sink_count == 0) {
+                    for (int i = 2; i + 1 < len; i += 2) {
+                        uint8_t seid = pdu[i] >> 2;
+                        bool is_sink = (pdu[i + 1] & 0x08) != 0;
+                        uint8_t media_type = pdu[i + 1] >> 4;
+                        if (is_sink && media_type == 0 && seid > 0 &&
+                            remote_sink_count < sizeof(remote_sink_seids))
+                            remote_sink_seids[remote_sink_count++] = seid;
+                    }
                 }
                 avdtp_request_next_sink_capabilities();
                 break;
@@ -1555,6 +1602,7 @@ static void handle_avdtp_sig_pdu(const uint8_t *pdu, uint16_t len)
                 a2dp_streaming = true;
                 bt_state = Y1_BT_STATE_STREAMING;
                 bt_log("A2DP STREAMING STARTED (local initiated)\n");
+                bt_enter_streaming_power_save();
                 if (!was_streaming) {
                     y1_bt_audio_connect_hook();
                 }
@@ -1566,12 +1614,25 @@ static void handle_avdtp_sig_pdu(const uint8_t *pdu, uint16_t len)
     }
     else if (msg_type == 0x03 || msg_type == 0x01) /* Response Reject or General Reject */
     {
-        if (sig_id == AVDTP_GET_ALL_CAPABILITIES && remote_seid != 0) {
+        if (sig_id == AVDTP_DISCOVER) {
+            bt_log("AVDTP_DISCOVER rejected by remote; scheduling retry\n");
+            avdtp_discover_sent = false;
+            avdtp_sig_ready_ms = bt_monotonic_ms();
+        } else if (sig_id == AVDTP_OPEN) {
+            bt_log("AVDTP_OPEN rejected by remote; resetting endpoint discovery\n");
+            avdtp_endpoint_configured = false;
+            avdtp_discover_sent = false;
+            avdtp_sig_ready_ms = bt_monotonic_ms();
+        } else if (sig_id == AVDTP_GET_ALL_CAPABILITIES && remote_seid != 0) {
             uint8_t param[1] = { (uint8_t)(remote_seid << 2) };
             avdtp_send_cmd(AVDTP_GET_CAPABILITIES, param, sizeof(param));
         } else if (sig_id == AVDTP_SET_CONFIGURATION) {
             bt_log("AVDTP_SET_CONFIGURATION rejected by remote\n");
-            if (a2dp_active_codec == Y1_BT_CODEC_AAC && best_sbc_seid != 0) {
+            if (a2dp_active_codec == Y1_BT_CODEC_AAC && !aac_vbr &&
+                best_aac_seid != 0 && (aac_remote_caps[3] & 0x80) != 0) {
+                bt_log("AAC CBR rejected; falling back to AAC VBR\n");
+                avdtp_send_aac_configuration_mode(best_aac_seid, aac_remote_caps, true);
+            } else if (a2dp_active_codec == Y1_BT_CODEC_AAC && best_sbc_seid != 0) {
                 bt_log("Falling back from AAC to SBC\n");
                 avdtp_send_sbc_configuration(best_sbc_seid, best_sbc_o0, best_sbc_o1,
                                              best_sbc_min_bp, best_sbc_max_bp, false);
@@ -4420,6 +4481,8 @@ static void *bt_worker_thread(void *arg)
                     continue;
 
                 pending_switch_connect = true;
+                pending_switch_ms = bt_monotonic_ms();
+                y1_bt_audio_disconnect_hook();
                 uint8_t disc[3] = {
                     (uint8_t)(acl_handle & 0xFF),
                     (uint8_t)(acl_handle >> 8),
@@ -4481,6 +4544,17 @@ static void *bt_worker_thread(void *arg)
                 request_receiver_play_status();
         }
 
+        /* Timeout fallback if old device never completes HCI_Disconnect during device switch */
+        if (pending_switch_connect && pending_switch_ms != 0 &&
+            (bt_monotonic_ms() - pending_switch_ms) >= 3000) {
+            bt_log("Disconnect timed out during device switch; forcing switch to new audio device\n");
+            pending_switch_connect = false;
+            pending_switch_ms = 0;
+            reset_bt_session();
+            memcpy(req_connect_bdaddr, pending_switch_bdaddr, sizeof(req_connect_bdaddr));
+            req_connect = true;
+        }
+
         /* If an incoming connection on first boot did not start A2DP signaling
          * on its own, proactively open AVDTP / send AVDTP_DISCOVER so codec
          * negotiation and audio streaming start reliably. */
@@ -4493,13 +4567,30 @@ static void *bt_worker_thread(void *arg)
                 avdtp_initiator = true;
                 l2cap_send_conn_req(PSM_AVDTP, CID_AVDTP_SIG_LOCAL);
                 bt_log("A2DP signaling idle after ACL connect; opening AVDTP\n");
+            } else if (cid_avdtp_sig_remote == 0 && avdtp_sig_conn_requested &&
+                       avdtp_sig_conn_retries < 2 && acl_connect_ms != 0 &&
+                       now_ms - acl_connect_ms >= (uint32_t)(3000 + avdtp_sig_conn_retries * 2500)) {
+                avdtp_sig_conn_retries++;
+                avdtp_initiator = true;
+                l2cap_send_conn_req(PSM_AVDTP, CID_AVDTP_SIG_LOCAL);
+                bt_log("AVDTP signaling connect retry\n");
             } else if (avdtp_sig_local_conf_done && avdtp_sig_remote_conf_done &&
                        !avdtp_discover_sent && avdtp_sig_ready_ms != 0 &&
                        now_ms - avdtp_sig_ready_ms >= 400) {
                 avdtp_discover_sent = true;
+                avdtp_discover_ms = now_ms;
                 avdtp_initiator = true;
                 avdtp_send_cmd(AVDTP_DISCOVER, NULL, 0);
                 bt_log("A2DP signaling ready; sending AVDTP_DISCOVER\n");
+            } else if (avdtp_sig_local_conf_done && avdtp_sig_remote_conf_done &&
+                       avdtp_discover_sent && !avdtp_endpoint_configured &&
+                       avdtp_discover_retries < 4 && avdtp_discover_ms != 0 &&
+                       now_ms - avdtp_discover_ms >= 2500) {
+                avdtp_discover_retries++;
+                avdtp_discover_ms = now_ms;
+                avdtp_initiator = true;
+                avdtp_send_cmd(AVDTP_DISCOVER, NULL, 0);
+                bt_log("AVDTP codec negotiation stalled; retrying AVDTP_DISCOVER\n");
             } else if (!avdtp_endpoint_configured && avdtp_cap_query_ms != 0 &&
                        (best_sbc_seid != 0 || best_aac_seid != 0) &&
                        now_ms - avdtp_cap_query_ms >= 1200) {
@@ -4514,6 +4605,28 @@ static void *bt_worker_thread(void *arg)
                 avdtp_med_remote_conf_done = false;
                 l2cap_send_conn_req(PSM_AVDTP, CID_AVDTP_MED_LOCAL);
                 bt_log("Opening A2DP media channel after remote AVDTP_OPEN\n");
+            } else if (avdtp_endpoint_configured && cid_avdtp_med_remote != 0 &&
+                       avdtp_med_local_conf_done && avdtp_med_remote_conf_done &&
+                       avdtp_start_retries < 3 &&
+                       (avdtp_start_ms == 0 || now_ms - avdtp_start_ms >= 2000)) {
+                avdtp_start_retries++;
+                avdtp_start_ms = now_ms;
+                uint8_t start_param[1] = { (uint8_t)(remote_seid << 2) };
+                avdtp_send_cmd(AVDTP_START, start_param, 1);
+                bt_log("Retrying AVDTP_START on open media channel\n");
+            }
+        }
+
+        /* Periodic L2CAP Echo keepalive when connected & idle so speakers like
+         * Echo Show 8 / Android/FireOS sinks do not drop idle ACL links. */
+        if (acl_handle != 0xFFFF && !bt_receiver_mode && !a2dp_streaming &&
+            !in_sniff_mode && !req_connect && !req_scan && !resolving_names) {
+            uint32_t now_ms = bt_monotonic_ms();
+            if (acl_connect_ms != 0 && (now_ms - acl_connect_ms) >= 15000 &&
+                (last_l2cap_echo_ms == 0 || (now_ms - last_l2cap_echo_ms) >= 20000)) {
+                last_l2cap_echo_ms = now_ms;
+                uint8_t echo_payload[4] = { 'N', 'U', 'G', 'G' };
+                l2cap_send_sig(L2CAP_ECHO_REQ, l2cap_ident++, echo_payload, sizeof(echo_payload));
             }
         }
 
@@ -4531,12 +4644,12 @@ static void *bt_worker_thread(void *arg)
         /* Do not throttle receiver links, active media streams, or initial A2DP/AVRCP setup;
          * rate-limit Sniff Mode requests and back off if the headset rejects/exits Sniff Mode. */
         if (acl_handle != 0xFFFF && !bt_receiver_mode && !a2dp_streaming &&
-            avdtp_endpoint_configured && sniff_exit_count < 2 &&
+            avdtp_endpoint_configured && sniff_exit_count < 1 &&
             !in_sniff_mode && !req_connect && !req_scan && !resolving_names) {
             uint32_t now_ms = bt_monotonic_ms();
-            if (acl_connect_ms != 0 && (now_ms - acl_connect_ms) >= 10000 &&
-                (now_ms - last_pcm_time_ms) >= 5000 &&
-                (last_sniff_req_ms == 0 || (now_ms - last_sniff_req_ms) >= 15000) &&
+            if (acl_connect_ms != 0 && (now_ms - acl_connect_ms) >= 30000 &&
+                (now_ms - last_pcm_time_ms) >= 30000 &&
+                (last_sniff_req_ms == 0 || (now_ms - last_sniff_req_ms) >= 30000) &&
                 pcm_ring_r == pcm_ring_w) {
                 last_sniff_req_ms = now_ms;
                 in_sniff_mode = true;
@@ -4545,8 +4658,8 @@ static void *bt_worker_thread(void *arg)
                 sniff_cmd[1] = (uint8_t)(acl_handle >> 8);
                 sniff_cmd[2] = 0x20; sniff_cmd[3] = 0x03; /* Max Interval = 800 slots = 500ms */
                 sniff_cmd[4] = 0x90; sniff_cmd[5] = 0x01; /* Min Interval = 400 slots = 250ms */
-                sniff_cmd[6] = 0x04; sniff_cmd[7] = 0x00; /* Attempt = 4 slots */
-                sniff_cmd[8] = 0x01; sniff_cmd[9] = 0x00; /* Timeout = 1 slot */
+                sniff_cmd[6] = 0x08; sniff_cmd[7] = 0x00; /* Attempt = 8 slots */
+                sniff_cmd[8] = 0x04; sniff_cmd[9] = 0x00; /* Timeout = 4 slots */
                 hci_send_cmd(0x0803, sniff_cmd, 10);      /* HCI_Sniff_Mode */
                 bt_log("Bluetooth idle: entered low-power Sniff Mode\n");
             }
@@ -5330,7 +5443,7 @@ void y1_bt_disconnect_device(const uint8_t bdaddr[6])
 
 int y1_bt_ble_start_scan(void)
 {
-    if (stpbt_fd < 0)
+    if (stpbt_fd < 0 || (a2dp_streaming && !bt_receiver_mode))
         return -1;
 
     pthread_mutex_lock(&bt_mtx);

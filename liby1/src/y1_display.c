@@ -137,7 +137,7 @@ int y1_fb_init(void)
      * MTKFB_POWERON re-enables CG_MMSYS1 clocks while later "mem" writes become
      * a 3->3 no-op, preventing mtkfb_early_suspend() from gating CG_MMSYS1 and
      * permanently blocking SPM Deep Idle. */
-    y1_sysfs_write("/sys/power/wake_lock", "rockbox_active\n");
+    y1_sysfs_write("/sys/power/wake_lock", "nugget_active\n");
     y1_sysfs_write("/sys/power/state", "on\n");
     early_suspended = false;
 
@@ -711,7 +711,7 @@ void y1_display_enter_early_suspend(void)
      *   and gates off all 25 MMSYS0/MMSYS1/DBI display clocks
      * - tpd_suspend: puts APT32F touch controller into low-power sleep
      * - mali_early_suspend_handler: powers off Mali-400 GPU */
-    y1_sysfs_write("/sys/power/wake_lock", "rockbox_active\n");
+    y1_sysfs_write("/sys/power/wake_lock", "nugget_active\n");
 
     if (!y1_bt_is_receiver_mode()) {
         y1_sysfs_write("/proc/spm_fs/dpidle", "1 infra_pdn\n");
@@ -740,7 +740,7 @@ void y1_display_exit_early_suspend(void)
     mem_suspend_entered = false;
 
     y1_sysfs_write("/sys/power/autosleep", "off\n");
-    y1_sysfs_write("/sys/power/wake_lock", "rockbox_active\n");
+    y1_sysfs_write("/sys/power/wake_lock", "nugget_active\n");
     y1_cpu_set_screen_off_clamp(false);
 
     if (y1_sysfs_write("/sys/power/state", "on\n")) {
@@ -806,7 +806,7 @@ void y1_power_set_idle_sleep(bool allow_suspend)
         /* Never block on disp_pwr_mtx when waking (may be called from tick_worker
          * IRQ context while backlight_thread holds disp_pwr_mtx in early_suspend). */
         y1_sysfs_write("/sys/power/autosleep", "off\n");
-        y1_sysfs_write("/sys/power/wake_lock", "rockbox_active\n");
+        y1_sysfs_write("/sys/power/wake_lock", "nugget_active\n");
         if (pthread_mutex_trylock(&disp_pwr_mtx) == 0) {
             bool was_mem = mem_suspend_entered;
             mem_suspend_entered = false;
@@ -826,7 +826,7 @@ void y1_power_set_idle_sleep(bool allow_suspend)
         return;
     }
     y1_audio_mark_suspended(true);
-    y1_sysfs_write("/sys/power/wake_unlock", "rockbox_active\n");
+    y1_sysfs_write("/sys/power/wake_unlock", "nugget_active\n");
     y1_sysfs_write("/sys/power/wake_unlock", "y1play\n");
     mem_suspend_entered = true;
     /* Enable kernel autosleep so if a transient kernel wakelock (PMIC/battery/MMC)

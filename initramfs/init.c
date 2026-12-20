@@ -1247,13 +1247,12 @@ static void ftu_set_rtc_epoch64(int64_t epoch)
         }
     }
 
-    /* 3. Persist 64-bit epoch to /mnt/sdcard/.rockbox/rtc.dat (Y2038-safe) */
-    mkdir("/mnt/sdcard/.rockbox", 0777);
-    int fd = open("/mnt/sdcard/.rockbox/rtc.dat", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
-    if (fd >= 0) {
-        (void)!write(fd, &epoch, sizeof(epoch));
-        fsync(fd);
-        close(fd);
+    /* 3. Persist 64-bit epoch to /mnt/sdcard/.system/rtc.dat (Y2038-safe) */
+    int sfd = open("/mnt/sdcard/.system/rtc.dat", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+    if (sfd >= 0) {
+        (void)!write(sfd, &epoch, sizeof(epoch));
+        fsync(sfd);
+        close(sfd);
     }
 }
 
@@ -1902,7 +1901,7 @@ static void optimize_power_and_battery(void)
     write_sysfs("/sys/power/rgidle_state", "rgidle 1\n");
     /* Hold a userspace wakelock so kernel autosleep does not freeze userspace
      * threads when we trigger early_suspend ('mem' -> /sys/power/state) */
-    write_sysfs("/sys/power/wake_lock", "rockbox_active\n");
+    write_sysfs("/sys/power/wake_lock", "nugget_active\n");
 
     /* 3. Pin unused Mali-400 GPU to lowest MT6572 OPP (299 MHz).
      *    Do NOT unbind mali-utgard.0: mali_remove() frees Mali subsystems and
@@ -4496,20 +4495,20 @@ static void battery_mode_enter_sleep(int allow_full_mem_suspend)
     write_sysfs("/proc/tpd_keys_enable", "0\n");
     battery_mode_enable_keypad_wakeup();
     if (allow_full_mem_suspend) {
-        write_sysfs("/sys/power/wake_unlock", "rockbox_active\n");
+        write_sysfs("/sys/power/wake_unlock", "nugget_active\n");
         write_sysfs("/sys/power/wake_unlock", "y1play\n");
     } else {
         /* Keep wakelock held while USB/charger is connected so kernel enters
          * early_suspend (LCD/touch/GPU off + SPM deep idle) without a USB
          * full-mem-suspend crash/reboot on MT6572. */
-        write_sysfs("/sys/power/wake_lock", "rockbox_active\n");
+        write_sysfs("/sys/power/wake_lock", "nugget_active\n");
     }
     write_sysfs("/sys/power/state", "mem\n");
 }
 
 static void battery_mode_wake_display(int pct, int mode)
 {
-    write_sysfs("/sys/power/wake_lock", "rockbox_active\n");
+    write_sysfs("/sys/power/wake_lock", "nugget_active\n");
     write_sysfs("/sys/power/state", "on\n");
     usleep(120000);
     draw_battery_screen(pct, mode);
@@ -4656,7 +4655,7 @@ static int run_charger_mode(void)
                 log_line("[charger] Boot key held; continuing normal boot.\n");
                 write_sysfs("/sys/class/timed_output/vibrator/enable", "35\n");
                 close_battery_input_fds(fds);
-                write_sysfs("/sys/power/wake_lock", "rockbox_active\n");
+                write_sysfs("/sys/power/wake_lock", "nugget_active\n");
                 write_sysfs("/sys/power/state", "on\n");
                 return 1;
             } else {
