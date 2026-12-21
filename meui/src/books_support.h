@@ -296,4 +296,45 @@ static bool book_open(int idx, int max_cols)
     return true;
 }
 
+#define GENRE_MAX_ENTRIES 256
+
+struct genre_entry {
+    char name[64];
+    int  track_count;
+};
+
+static struct genre_entry g_genres[GENRE_MAX_ENTRIES];
+static int g_genre_count = 0;
+
+static int genre_cmp(const void *a, const void *b)
+{
+    const struct genre_entry *ga = (const struct genre_entry *)a;
+    const struct genre_entry *gb = (const struct genre_entry *)b;
+    return strcasecmp(ga->name, gb->name);
+}
+
+static void genres_rebuild(const struct ipod_db *db)
+{
+    g_genre_count = 0;
+    if (!db || !db->tracks) return;
+    for (int i = 0; i < db->track_count; i++) {
+        const char *g = (db->tracks[i].genre && db->tracks[i].genre[0])
+                            ? db->tracks[i].genre
+                            : "Unknown Genre";
+        int found = -1;
+        for (int j = 0; j < g_genre_count; j++) {
+            if (strcasecmp(g_genres[j].name, g) == 0) { found = j; break; }
+        }
+        if (found >= 0) {
+            g_genres[found].track_count++;
+        } else if (g_genre_count < GENRE_MAX_ENTRIES) {
+            snprintf(g_genres[g_genre_count].name, sizeof(g_genres[g_genre_count].name), "%s", g);
+            g_genres[g_genre_count].track_count = 1;
+            g_genre_count++;
+        }
+    }
+    if (g_genre_count > 1)
+        qsort(g_genres, (size_t)g_genre_count, sizeof(g_genres[0]), genre_cmp);
+}
+
 #endif /* BOOKS_SUPPORT_H */

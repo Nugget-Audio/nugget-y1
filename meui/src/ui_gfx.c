@@ -1909,7 +1909,6 @@ void gfx_draw_text_ellipsize(int x, int y, int max_w, const char *utf8, float si
     memcpy(buf, utf8, best);
     memcpy(buf + best, "...", 4);
     gfx_draw_text(x, y, buf, size_px, weight, color);
-    gfx_draw_text(x, y, "...", size_px, weight, color);
 }
 
 static const struct icon_entry *get_icon(const char *name, int size_px)

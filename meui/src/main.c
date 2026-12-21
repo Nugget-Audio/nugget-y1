@@ -57,7 +57,8 @@ enum screen_id {
     SCR_FM_RADIO,
     SCR_VOICE_REC,
     SCR_BOOKS,
-    SCR_BOOK_READ
+    SCR_BOOK_READ,
+    SCR_GENRES
 };
 
 static int  g_lang = 0;
@@ -1504,6 +1505,19 @@ static void format_mmss(uint32_t ms, char *buf, size_t len)
     snprintf(buf, len, "%u:%02u", sec / 60, sec % 60);
 }
 
+static void open_genre_tracks(const char *genre_name)
+{
+    snprintf(g_filter_title, sizeof(g_filter_title), "%s", genre_name);
+    reset_filter_list();
+    for (int i = 0; i < g_db.track_count; i++) {
+        const char *g = (g_db.tracks[i].genre && g_db.tracks[i].genre[0])
+                            ? g_db.tracks[i].genre
+                            : "Unknown Genre";
+        if (strcasecmp(g, genre_name) == 0) push_filter_index(i);
+    }
+    push_screen(SCR_FILTERED_SONGS);
+}
+
 static void open_audiobooks(void)
 {
     snprintf(g_filter_title, sizeof(g_filter_title), "%s", TR("Audiobooks", "오디오북"));
@@ -2034,6 +2048,7 @@ static int current_list_count(void)
     if (g_screen == SCR_FAV_RATINGS) return NUM_FAV_RATING_ITEMS;
     if (g_screen == SCR_FILTERED_SONGS) return g_filter_count;
     if (g_screen == SCR_BOOKS) return g_book_count;
+    if (g_screen == SCR_GENRES) return g_genre_count;
     if (g_screen == SCR_QUEUE) {
         struct player_status st;
         player_get_status(&st);
@@ -2064,6 +2079,7 @@ static void render_list_screen(const struct player_status *st, int ox)
     else if (g_screen == SCR_VIDEOS) { hdr = TR_ID(STR_VIDEOS); ico = "film"; }
     else if (g_screen == SCR_FILTERED_SONGS) { hdr = g_filter_title; ico = "music"; }
     else if (g_screen == SCR_BOOKS) { hdr = TR("Books", "전자책"); ico = "book-open"; }
+    else if (g_screen == SCR_GENRES) { hdr = TR("Genres", "장르"); ico = "music"; }
     else if (g_screen == SCR_QUEUE) { hdr = TR_ID(STR_QUEUE); ico = "list-ordered"; }
     else if (g_screen == SCR_SETTINGS) { hdr = TR_ID(STR_SETTINGS); ico = "settings"; }
     else if (g_screen == SCR_ADVANCED_SETTINGS) { hdr = TR_ID(STR_ADVANCED); ico = "sliders"; }
@@ -2215,6 +2231,13 @@ static void render_list_screen(const struct player_status *st, int ox)
             gfx_draw_icon("book-open", x + 12, y + 10, 24, fg);
             gfx_set_marquee_active(sel);
             gfx_draw_text_ellipsize(x + 44, y + 10, w - 64, g_books[idx].name,
+                                    21.0f, sel ? UI_FONT_SEMIBOLD : UI_FONT_REGULAR, fg);
+            gfx_set_marquee_active(false);
+        } else if (g_screen == SCR_GENRES) {
+            uint32_t fg = sel ? COL_SEL_TEXT : COL_TEXT;
+            gfx_draw_icon("music", x + 12, y + 10, 24, fg);
+            gfx_set_marquee_active(sel);
+            gfx_draw_text_ellipsize(x + 44, y + 10, w - 64, g_genres[idx].name,
                                     21.0f, sel ? UI_FONT_SEMIBOLD : UI_FONT_REGULAR, fg);
             gfx_set_marquee_active(false);
         } else if (g_screen == SCR_VIDEOS) {
@@ -4023,7 +4046,11 @@ static void handle_short_select(const struct player_status *st)
             book_scan();
             push_screen(SCR_BOOKS);
         }
-        else if (g_home_sel == 16) push_screen(SCR_SETTINGS);
+        else if (g_home_sel == 16) {
+            genres_rebuild(&g_db);
+            push_screen(SCR_GENRES);
+        }
+        else if (g_home_sel == 17) push_screen(SCR_SETTINGS);
         return;
     }
 
@@ -4095,6 +4122,9 @@ static void handle_short_select(const struct player_status *st)
     } else if (g_screen == SCR_BOOKS) {
         if (book_open(g_list_sel, 42))
             push_screen(SCR_BOOK_READ);
+    } else if (g_screen == SCR_GENRES) {
+        if (g_list_sel >= 0 && g_list_sel < g_genre_count)
+            open_genre_tracks(g_genres[g_list_sel].name);
     } else if (g_screen == SCR_QUEUE) {
         if (y1_bt_is_receiver_mode()) y1_bt_set_receiver_mode(false);
         player_jump_queue_pos(g_list_sel);

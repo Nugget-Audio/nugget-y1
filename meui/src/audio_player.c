@@ -1423,7 +1423,7 @@ void player_prev(void)
     pthread_mutex_lock(&g_mtx);
     if (g_queue_len > 0) {
         if (g_pos_ms > 3000) {
-            g_seek_req_ms = -(int)g_pos_ms;
+            g_seek_req_ms = -(int)g_pos_ms - 60000;
             g_has_seek_req = true;
         } else {
             g_queue_pos = (g_queue_pos + g_queue_len - 1) % g_queue_len;

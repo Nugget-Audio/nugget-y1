@@ -46,6 +46,7 @@ struct ipod_playlist {
     char name[96];
     int *track_indices;
     int  track_count;
+    bool is_smart;
 };
 
 struct ipod_db {

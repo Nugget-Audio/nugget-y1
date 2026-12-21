@@ -1191,7 +1191,9 @@ static bool load_itunesdb_stream(struct ipod_db *db, FILE *f, const char *db_pat
                             uint32_t ml = rd32(mh + 8);
                             uint32_t mt = rd32(mh + 12);
                             if (ml == 0 || mp + ml > p_end) break;
-                            if (mt == 1 && ml <= 4096) {
+                            if (mt == 50 || mt == 51) {
+                                pl->is_smart = true;
+                            } else if (mt == 1 && ml <= 4096) {
                                 if (ml > chunk_cap) {
                                     uint8_t *nb = realloc(chunk, ml);
                                     if (nb) { chunk = nb; chunk_cap = ml; }
