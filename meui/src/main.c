@@ -1827,32 +1827,16 @@ static void render_usb_screen(void)
                               : TR_ID(STR_USB_STORAGE),
                 "usb", NULL);
 
-    gfx_fill_round_rect(18, 66, UI_W - 36, UI_H - 80, 36, COL_SURFACE);
-    gfx_stroke_round_rect(18, 66, UI_W - 36, UI_H - 80, 36, 2, COL_BORDER_HI);
-
     int badge = 92;
     int bx = (UI_W - badge) / 2;
-    int by = 92;
+    int by = 112;
     gfx_fill_round_rect(bx, by, badge, badge, 30, COL_ACCENT);
     gfx_draw_icon("usb", bx + (badge - 50) / 2, by + (badge - 50) / 2, 50, COL_ACCENT_TEXT);
 
     const char *title = g_use_ipod_db ? TR_ID(STR_IPOD_MODE_CONNECTED)
                                       : TR_ID(STR_USB_MASS_STORAGE);
-    int tw = gfx_text_width(title, 26.0f, UI_FONT_SEMIBOLD);
-    gfx_draw_text((UI_W - tw) / 2, by + badge + 18, title, 26.0f, UI_FONT_SEMIBOLD, COL_TEXT);
-
-    const char *sub = TR_ID(STR_DO_NOT_DISCONNECT_WHILE_SYNCING);
-    int sw = gfx_text_width(sub, 19.0f, UI_FONT_REGULAR);
-    gfx_draw_text((UI_W - sw) / 2, by + badge + 54, sub, 19.0f, UI_FONT_REGULAR, COL_TEXT_DIM);
-
-    const char *hint = TR_ID(STR_PRESS_ANY_BUTTON_FOR_CHARGE_ONLY);
-    int hw = gfx_text_width(hint, 19.5f, UI_FONT_SEMIBOLD);
-    int pw = hw + 36;
-    if (pw > UI_W - 60) pw = UI_W - 60;
-    int px = (UI_W - pw) / 2;
-    int py = UI_H - 68;
-    gfx_fill_round_rect(px, py, pw, 42, 21, COL_SURFACE_HI);
-    gfx_draw_text_ellipsize(px + 18, py + 10, pw - 36, hint, 19.5f, UI_FONT_SEMIBOLD, COL_TEXT);
+    int tw = gfx_text_width(title, 28.0f, UI_FONT_SEMIBOLD);
+    gfx_draw_text((UI_W - tw) / 2, by + badge + 24, title, 28.0f, UI_FONT_SEMIBOLD, COL_TEXT);
 }
 
 /* =========================================================================
@@ -2158,7 +2142,8 @@ static void render_list_screen(const struct player_status *st, int ox)
                               is_cur ? COL_SUCCESS : COL_TEXT_DIM);
                 text_x = x + 52;
             } else {
-                const struct art_bitmap *art = album_art_get_for_track(tr);
+                bool scrolling_fast = fabsf(g_list_scroll_anim - (float)g_list_scroll) > 2.5f;
+                const struct art_bitmap *art = scrolling_fast ? NULL : album_art_get_for_track(tr);
                 if (art) {
                     gfx_blit_rgb565_squircle(x + 11, y + 11, 46, 46, 12, art->rgb565, art->w, art->h);
                 } else {
@@ -2190,7 +2175,8 @@ static void render_list_screen(const struct player_status *st, int ox)
             if ((g_screen == SCR_ALBUMS || g_screen == SCR_ARTIST_ALBUMS) &&
                 g->first_track_idx >= 0 && g->first_track_idx < g_db.track_count) {
                 const struct ipod_track *ft = &g_db.tracks[g->first_track_idx];
-                const struct art_bitmap *art = album_art_get_for_track(ft);
+                bool scrolling_fast = fabsf(g_list_scroll_anim - (float)g_list_scroll) > 2.5f;
+                const struct art_bitmap *art = scrolling_fast ? NULL : album_art_get_for_track(ft);
                 if (art) {
                     gfx_blit_rgb565_squircle(x + 11, y + 11, 46, 46, 12, art->rgb565, art->w, art->h);
                 } else {

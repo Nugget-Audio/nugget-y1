@@ -954,16 +954,19 @@ void gfx_draw_wallpaper(float blur_t)
             uint32_t fa = (uint32_t)(e * 256.0f);
             uint32_t finv = 256 - fa;
             g_wp_fade_fa = fa;
-            const uint32_t *psh = g_wp_prev_sharp;
-            const uint32_t *pbl = g_wp_prev_blur;
-            const uint32_t *csh = g_wp_sharp;
-            const uint32_t *cbl = g_wp_blur;
-            for (int i = 0; i < n; i++) {
-                uint32_t pc = sample_wp_pair(psh, pbl, i, ba, binv, bg_c);
-                uint32_t cc = sample_wp_pair(csh, cbl, i, ba, binv, bg_c);
-                uint32_t rb = ((((pc & 0x00FF00FFU) * finv) + ((cc & 0x00FF00FFU) * fa)) >> 8) & 0x00FF00FFU;
-                uint32_t g  = ((((pc & 0x0000FF00U) * finv) + ((cc & 0x0000FF00U) * fa)) >> 8) & 0x0000FF00U;
-                fb[i] = 0xFF000000U | rb | g;
+            const uint32_t *psrc = (ba >= 128 && g_wp_prev_blur) ? g_wp_prev_blur : g_wp_prev_sharp;
+            const uint32_t *csrc = (ba >= 128 && g_wp_blur) ? g_wp_blur : g_wp_sharp;
+            if (psrc && csrc) {
+                for (int i = 0; i < n; i++) {
+                    uint32_t pc = psrc[i], cc = csrc[i];
+                    uint32_t rb = ((((pc & 0x00FF00FFU) * finv) + ((cc & 0x00FF00FFU) * fa)) >> 8) & 0x00FF00FFU;
+                    uint32_t g  = ((((pc & 0x0000FF00U) * finv) + ((cc & 0x0000FF00U) * fa)) >> 8) & 0x0000FF00U;
+                    fb[i] = 0xFF000000U | rb | g;
+                }
+            } else if (csrc) {
+                memcpy(fb, csrc, (size_t)n * 4);
+            } else {
+                gfx_clear(COL_BG);
             }
             return;
         }
@@ -1684,6 +1687,10 @@ static void draw_text_pass(int x, int y, const char *utf8, float size_px,
     uint8_t base_a = (uint8_t)((color >> 24) & 0xFF);
     if (base_a == 0) base_a = 255;
 
+    uint32_t solid_col = color | 0xFF000000U;
+    uint32_t src_rb = color & 0x00FF00FFU;
+    uint32_t src_g  = color & 0x0000FF00U;
+
     int pen_x = x;
     const char *p = utf8;
     while (*p) {
@@ -1694,15 +1701,39 @@ static void draw_text_pass(int x, int y, const char *utf8, float size_px,
         if (ge->alpha && ge->w > 0 && ge->h > 0) {
             int gx0 = pen_x + ge->xoff;
             int gy0 = baseline + ge->yoff;
-            for (int r = 0; r < ge->h; r++) {
-                int dy = gy0 + r;
-                if (dy < g_clip_y0 || dy >= g_clip_y1) continue;
-                const uint8_t *arow = ge->alpha + r * ge->w;
-                for (int c = 0; c < ge->w; c++) {
-                    uint8_t a = arow[c];
-                    if (a > 0) {
-                        uint8_t ea = (base_a == 255) ? a : (uint8_t)div255((uint32_t)a * base_a);
-                        if (ea > 0) blend_pixel(gx0 + c, dy, color, ea);
+            int r0 = (gy0 < g_clip_y0) ? (g_clip_y0 - gy0) : 0;
+            int r1 = (gy0 + ge->h > g_clip_y1) ? (g_clip_y1 - gy0) : ge->h;
+            int c0 = (gx0 < g_clip_x0) ? (g_clip_x0 - gx0) : 0;
+            int c1 = (gx0 + ge->w > g_clip_x1) ? (g_clip_x1 - gx0) : ge->w;
+            if (r0 < r1 && c0 < c1) {
+                for (int r = r0; r < r1; r++) {
+                    const uint8_t *arow = ge->alpha + r * ge->w + c0;
+                    uint32_t *dst = fb + (gy0 + r) * UI_W + gx0 + c0;
+                    int cnt = c1 - c0;
+                    if (base_a == 255) {
+                        for (int i = 0; i < cnt; i++) {
+                            uint32_t a = arow[i];
+                            if (a == 0) continue;
+                            if (a == 255) {
+                                dst[i] = solid_col;
+                            } else {
+                                uint32_t dp = dst[i];
+                                uint32_t ia = 256U - a;
+                                uint32_t rb = ((src_rb * a + (dp & 0x00FF00FFU) * ia) >> 8) & 0x00FF00FFU;
+                                uint32_t g  = ((src_g  * a + (dp & 0x0000FF00U) * ia) >> 8) & 0x0000FF00U;
+                                dst[i] = 0xFF000000U | rb | g;
+                            }
+                        }
+                    } else {
+                        for (int i = 0; i < cnt; i++) {
+                            uint32_t a = (arow[i] * (uint32_t)base_a) >> 8;
+                            if (a == 0) continue;
+                            uint32_t dp = dst[i];
+                            uint32_t ia = 256U - a;
+                            uint32_t rb = ((src_rb * a + (dp & 0x00FF00FFU) * ia) >> 8) & 0x00FF00FFU;
+                            uint32_t g  = ((src_g  * a + (dp & 0x0000FF00U) * ia) >> 8) & 0x0000FF00U;
+                            dst[i] = 0xFF000000U | rb | g;
+                        }
                     }
                 }
             }
@@ -1810,7 +1841,7 @@ void gfx_draw_text(int x, int y, const char *utf8, float size_px,
     size_px *= y1_a11y_font_scale();
     if (g_text_shadow && g_wp_sharp && g_wp_blur) {
         uint32_t sh_rgb = g_dark_enabled ? 0x00000000U : 0x00FFFFFFU;
-        draw_text_shadow_blurred(x, y, utf8, size_px, weight, sh_rgb);
+        draw_text_pass(x + 1, y + 1, utf8, size_px, weight, sh_rgb | 0x90000000U);
     }
     draw_text_pass(x, y, utf8, size_px, weight, color);
 }
@@ -1855,23 +1886,29 @@ void gfx_draw_text_ellipsize(int x, int y, int max_w, const char *utf8, float si
         g_clip_x1 = prev_x1;
         return;
     }
+    /* Fast binary-search ellipsize (O(log N) instead of O(N^2)) */
     char buf[192];
     size_t len = strlen(utf8);
     if (len >= sizeof(buf) - 4) len = sizeof(buf) - 5;
-    memcpy(buf, utf8, len);
-    buf[len] = '\0';
-
-    while (len > 0) {
-        len--;
-        while (len > 0 && ((unsigned char)buf[len] & 0xC0) == 0x80) len--;
-        buf[len] = '\0';
-        char cand[200];
-        snprintf(cand, sizeof(cand), "%s...", buf);
-        if (gfx_text_width(cand, size_px, weight) <= max_w) {
-            gfx_draw_text(x, y, cand, size_px, weight, color);
-            return;
+    size_t lo = 0, hi = len, best = 0;
+    while (lo <= hi) {
+        size_t mid = (lo + hi) / 2;
+        while (mid > 0 && ((unsigned char)utf8[mid] & 0xC0) == 0x80) mid--;
+        memcpy(buf, utf8, mid);
+        memcpy(buf + mid, "...", 4);
+        if (gfx_text_width(buf, size_px, weight) <= max_w) {
+            best = mid;
+            if (mid == hi) break;
+            lo = mid + 1;
+            while (lo < hi && ((unsigned char)utf8[lo] & 0xC0) == 0x80) lo++;
+        } else {
+            if (mid == 0) break;
+            hi = mid - 1;
         }
     }
+    memcpy(buf, utf8, best);
+    memcpy(buf + best, "...", 4);
+    gfx_draw_text(x, y, buf, size_px, weight, color);
     gfx_draw_text(x, y, "...", size_px, weight, color);
 }
 
@@ -1946,13 +1983,30 @@ void gfx_draw_icon(const char *name, int x, int y, int size_px, uint32_t color)
 {
     const struct icon_entry *ic = get_icon(name, size_px);
     if (!ic || !ic->alpha) return;
-    for (int r = 0; r < size_px; r++) {
-        int dy = y + r;
-        if (dy < g_clip_y0 || dy >= g_clip_y1) continue;
-        const uint8_t *arow = ic->alpha + r * size_px;
-        for (int c = 0; c < size_px; c++) {
-            uint8_t a = arow[c];
-            if (a > 0) blend_pixel(x + c, dy, color, a);
+    int r0 = (y < g_clip_y0) ? (g_clip_y0 - y) : 0;
+    int r1 = (y + size_px > g_clip_y1) ? (g_clip_y1 - y) : size_px;
+    int c0 = (x < g_clip_x0) ? (g_clip_x0 - x) : 0;
+    int c1 = (x + size_px > g_clip_x1) ? (g_clip_x1 - x) : size_px;
+    if (r0 >= r1 || c0 >= c1) return;
+    uint32_t solid_col = color | 0xFF000000U;
+    uint32_t src_rb = color & 0x00FF00FFU;
+    uint32_t src_g  = color & 0x0000FF00U;
+    int cnt = c1 - c0;
+    for (int r = r0; r < r1; r++) {
+        const uint8_t *arow = ic->alpha + r * size_px + c0;
+        uint32_t *dst = fb + (y + r) * UI_W + x + c0;
+        for (int i = 0; i < cnt; i++) {
+            uint32_t a = arow[i];
+            if (a == 0) continue;
+            if (a == 255) {
+                dst[i] = solid_col;
+            } else {
+                uint32_t dp = dst[i];
+                uint32_t ia = 256U - a;
+                uint32_t rb = ((src_rb * a + (dp & 0x00FF00FFU) * ia) >> 8) & 0x00FF00FFU;
+                uint32_t g  = ((src_g  * a + (dp & 0x0000FF00U) * ia) >> 8) & 0x0000FF00U;
+                dst[i] = 0xFF000000U | rb | g;
+            }
         }
     }
 }
