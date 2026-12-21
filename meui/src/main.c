@@ -947,19 +947,25 @@ static int cf_album_at(int pos)
 
 static const char *list_item_sort_name(int idx)
 {
-    if (g_screen == SCR_SONGS && idx < g_db.track_count)
-        return g_db.tracks[idx].title;
-    if (g_screen == SCR_FILTERED_SONGS && idx < g_filter_count)
+    if (g_screen == SCR_SONGS && idx >= 0 && idx < g_db.track_count)
+        return g_db.tracks[idx].artist[0] ? g_db.tracks[idx].artist : g_db.tracks[idx].title;
+    if (g_screen == SCR_FILTERED_SONGS && idx >= 0 && idx < g_filter_count)
         return g_db.tracks[g_filter_indices[idx]].title;
-    if (g_screen == SCR_ARTISTS && idx < g_db.artist_count)
+    if (g_screen == SCR_ARTISTS && idx >= 0 && idx < g_db.artist_count)
         return g_db.artists[idx].name;
-    if (g_screen == SCR_ARTIST_ALBUMS && idx < g_artist_album_count)
+    if (g_screen == SCR_ARTIST_ALBUMS && idx >= 0 && idx < g_artist_album_count) {
+        if (g_artist_album_mode != 0) {
+            int ti = g_artist_album_groups[idx].first_track_idx;
+            if (ti >= 0 && ti < g_db.track_count && g_db.tracks[ti].artist[0])
+                return g_db.tracks[ti].artist;
+        }
         return g_artist_album_groups[idx].name;
-    if (g_screen == SCR_COVERFLOW && idx < g_db.album_count)
+    }
+    if (g_screen == SCR_COVERFLOW && idx >= 0 && idx < g_db.album_count)
         return cf_album_artist(cf_album_at(idx));
-    if (g_screen == SCR_ALBUMS && idx < g_db.album_count)
-        return g_db.albums[idx].name;
-    if (g_screen == SCR_PLAYLISTS && idx < g_db.playlist_count)
+    if (g_screen == SCR_ALBUMS && idx >= 0 && idx < g_db.album_count)
+        return cf_album_artist(idx);
+    if (g_screen == SCR_PLAYLISTS && idx >= 0 && idx < g_db.playlist_count)
         return g_db.playlists[idx].name;
     return "";
 }
