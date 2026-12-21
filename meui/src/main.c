@@ -1558,14 +1558,9 @@ static void open_album_tracks(const char *album_name)
 
 static int find_album_group_index(const char *album_name)
 {
-    int lo = 0;
-    int hi = g_db.album_count;
-    while (lo < hi) {
-        int mid = lo + (hi - lo) / 2;
-        int cmp = strcasecmp(g_db.albums[mid].name, album_name);
-        if (cmp == 0) return mid;
-        if (cmp < 0) lo = mid + 1;
-        else hi = mid;
+    for (int i = 0; i < g_db.album_count; i++) {
+        if (strcasecmp(g_db.albums[i].name, album_name) == 0)
+            return i;
     }
     return -1;
 }
@@ -2225,9 +2220,8 @@ static void render_list_screen(const struct player_status *st, int ox)
                     gfx_draw_icon(ico, x + 20, y + 20, 28, COL_TEXT);
                 }
                 text_x = x + 66;
-                char ystr[16] = "";
-                if (ft->year > 0) snprintf(ystr, sizeof(ystr), "%u", ft->year);
-                format_meta_pair(sub, sizeof(sub), ft->genre, ystr);
+                if (ft->artist[0])
+                    snprintf(sub, sizeof(sub), "%s", ft->artist);
             } else {
                 gfx_draw_icon(ico, x + 14, y + 20, 28, COL_TEXT);
             }
