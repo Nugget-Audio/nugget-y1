@@ -97,6 +97,8 @@ Options:
   --only-video                       Build only liby1video.so
   --only-rockbox                     Build only Rockbox (rockbox + rockbox.zip)
   --only-meui                        Build only liby1 + MeUI standalone player
+  --only-pear                        Build only liby1 + Pear (iPod Classic 7G player)
+  --only-mylunch                     Build only liby1 + MyLunch (Innioasis theme player)
   --only-configapp                   Build only liby1 + ConfigApp
   --only-browser                     Build only liby1 + Y1 Web Browser
   --only-modules                     Build only Nugget Modules daemon & built-ins
@@ -106,6 +108,10 @@ Options:
   --no-video                         Skip building liby1video.so
   --no-rockbox                       Skip building/packaging Rockbox
   --no-meui                          Skip building/staging MeUI
+  --with-pear                        Include Pear (pear_pkg.zip)
+  --no-pear                          Skip building/packaging Pear
+  --with-mylunch                     Include MyLunch (mylunch_pkg.zip)
+  --no-mylunch                       Skip building/packaging MyLunch
   --no-configapp                     Skip building/staging ConfigApp
   --no-browser                       Skip building/staging Y1 Web Browser
   --no-modules                       Skip building/staging Nugget Modules
@@ -114,7 +120,7 @@ Options:
   --no-sdk                           Exclude liby1-sdk.zip from dist/
   --no-logo                          Exclude logo.bin from dist/
   --no-sha256                        Skip generating dist/sha256sums.txt
-  --default-player <name>            Set default_player (rockbox, meui, configapp)
+  --default-player <name>            Set default_player (rockbox, meui, pear, mylunch, configapp)
   --custom-app <path>                Bundle custom ARM binary at /.system/app on SD card
   -j, --jobs <N>                     Number of parallel build jobs (0 = auto-detect)
   -h, --help                         Show this help message
@@ -225,8 +231,40 @@ while [[ $# -gt 0 ]]; do
             BUILD_VIDEO_LIB=0
             BUILD_ROCKBOX=0
             BUILD_MEUI=1
+            BUILD_PEAR=0
+            BUILD_MYLUNCH=0
             BUILD_CONFIGAPP=0
             BUILD_BROWSER=0
+            PACKAGE_SDCARD=0
+            shift
+            ;;
+        --only-pear)
+            BUILD_LIBY1=1
+            BUILD_ROOTFS=0
+            BUILD_BOOTIMG=0
+            BUILD_VIDEO_LIB=0
+            BUILD_ROCKBOX=0
+            BUILD_MEUI=0
+            BUILD_PEAR=1
+            BUILD_MYLUNCH=0
+            BUILD_CONFIGAPP=0
+            BUILD_BROWSER=0
+            BUILD_MODULES=0
+            PACKAGE_SDCARD=0
+            shift
+            ;;
+        --only-mylunch)
+            BUILD_LIBY1=1
+            BUILD_ROOTFS=0
+            BUILD_BOOTIMG=0
+            BUILD_VIDEO_LIB=0
+            BUILD_ROCKBOX=0
+            BUILD_MEUI=0
+            BUILD_PEAR=0
+            BUILD_MYLUNCH=1
+            BUILD_CONFIGAPP=0
+            BUILD_BROWSER=0
+            BUILD_MODULES=0
             PACKAGE_SDCARD=0
             shift
             ;;
@@ -298,6 +336,22 @@ while [[ $# -gt 0 ]]; do
             ;;
         --no-meui)
             BUILD_MEUI=0
+            shift
+            ;;
+        --with-pear)
+            BUILD_PEAR=1
+            shift
+            ;;
+        --no-pear)
+            BUILD_PEAR=0
+            shift
+            ;;
+        --with-mylunch)
+            BUILD_MYLUNCH=1
+            shift
+            ;;
+        --no-mylunch)
+            BUILD_MYLUNCH=0
             shift
             ;;
         --no-configapp)
@@ -1468,6 +1522,20 @@ if [[ "$BUILD_BOOTIMG" -eq 1 ]]; then
     fi
 else
     echo "[6/6] Skipping boot image packaging (BUILD_BOOTIMG=0)."
+fi
+
+# Standalone Pear / MyLunch builds (when not deferred to make_dist.sh)
+if [[ "${BUILD_DIST:-0}" -eq 0 ]]; then
+    PEAR_DIR="${PEAR_DIR:-$SCRIPT_DIR/../../!Pear}"
+    if [[ "${BUILD_PEAR:-0}" -eq 1 && -f "$PEAR_DIR/build.sh" ]]; then
+        echo "[*] Building Pear ($PEAR_DIR)..."
+        bash "$PEAR_DIR/build.sh"
+    fi
+    MYLUNCH_DIR="${MYLUNCH_DIR:-$SCRIPT_DIR/../../!mylunchport}"
+    if [[ "${BUILD_MYLUNCH:-0}" -eq 1 && -f "$MYLUNCH_DIR/build.sh" ]]; then
+        echo "[*] Building MyLunch ($MYLUNCH_DIR)..."
+        bash "$MYLUNCH_DIR/build.sh"
+    fi
 fi
 
 # ---------------------------------------------------------------------------
