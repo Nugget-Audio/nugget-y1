@@ -1898,11 +1898,12 @@ void gfx_draw_text_ellipsize(int x, int y, int max_w, const char *utf8, float si
         memcpy(buf + mid, "...", 4);
         if (gfx_text_width(buf, size_px, weight) <= max_w) {
             best = mid;
-            if (mid == hi) break;
-            lo = mid + 1;
-            while (lo < hi && ((unsigned char)utf8[lo] & 0xC0) == 0x80) lo++;
+            size_t next = mid + 1;
+            while (next <= len && ((unsigned char)utf8[next] & 0xC0) == 0x80) next++;
+            if (next > hi) break;
+            lo = next;
         } else {
-            if (mid == 0) break;
+            if (mid <= lo) break;
             hi = mid - 1;
         }
     }
