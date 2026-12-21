@@ -65,9 +65,7 @@ if [[ "${BUILD_PEAR:-1}" -eq 1 && -f "$PEAR_DIR/build.sh" ]]; then
         mkdir -p "$PEAR_STAGE/.pear"
         cp -f "$PEAR_DIR/build/pear" "$PEAR_STAGE/.pear/pear"
         chmod +x "$PEAR_STAGE/.pear/pear"
-        [[ -d "$PEAR_DIR/assets" ]] && cp -a "$PEAR_DIR/assets" "$PEAR_STAGE/.pear/"
-        [[ -f "$PEAR_DIR/assets/APP_MANIFEST.NUG" ]] && cp -f "$PEAR_DIR/assets/APP_MANIFEST.NUG" "$PEAR_STAGE/.pear/"
-        [[ -f "$PEAR_DIR/assets/APP_ICN.PNG" ]] && cp -f "$PEAR_DIR/assets/APP_ICN.PNG" "$PEAR_STAGE/.pear/"
+        [[ -d "$PEAR_DIR/assets" ]] && cp -a "$PEAR_DIR/assets/." "$PEAR_STAGE/.pear/"
         (
             cd "$PEAR_STAGE"
             zip -q -r "$DIST_DIR/pear_pkg.zip" .pear
@@ -86,9 +84,7 @@ if [[ "${BUILD_MYLUNCH:-1}" -eq 1 && -f "$MYLUNCH_DIR/build.sh" ]]; then
         mkdir -p "$ML_STAGE/.mylunch"
         cp -f "$MYLUNCH_DIR/build/mylunch" "$ML_STAGE/.mylunch/mylunch"
         chmod +x "$ML_STAGE/.mylunch/mylunch"
-        [[ -d "$MYLUNCH_DIR/assets" ]] && cp -a "$MYLUNCH_DIR/assets" "$ML_STAGE/.mylunch/"
-        [[ -f "$MYLUNCH_DIR/assets/APP_MANIFEST.NUG" ]] && cp -f "$MYLUNCH_DIR/assets/APP_MANIFEST.NUG" "$ML_STAGE/.mylunch/"
-        [[ -f "$MYLUNCH_DIR/assets/APP_ICN.PNG" ]] && cp -f "$MYLUNCH_DIR/assets/APP_ICN.PNG" "$ML_STAGE/.mylunch/"
+        [[ -d "$MYLUNCH_DIR/assets" ]] && cp -a "$MYLUNCH_DIR/assets/." "$ML_STAGE/.mylunch/"
         [[ -d "$MYLUNCH_DIR/InnioasisTheme" ]] && cp -a "$MYLUNCH_DIR/InnioasisTheme" "$ML_STAGE/.mylunch/"
         (
             cd "$ML_STAGE"
