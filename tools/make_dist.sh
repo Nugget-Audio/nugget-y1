@@ -55,6 +55,46 @@ if [[ "${BUILD_MODULES:-1}" -eq 1 && -f "$SCRIPT_DIR/modules/Makefile" ]]; then
     rm -rf "$MOD_STAGE"
 fi
 
+# 3c. Build & package Pear (pear_pkg.zip) and MyLunch (mylunch_pkg.zip) if present
+PEAR_DIR="${PEAR_DIR:-$SCRIPT_DIR/../../!Pear}"
+if [[ "${BUILD_PEAR:-1}" -eq 1 && -f "$PEAR_DIR/build.sh" ]]; then
+    echo "[*] Building & packaging Pear (pear_pkg.zip)..."
+    bash "$PEAR_DIR/build.sh"
+    if [[ -f "$PEAR_DIR/build/pear" ]]; then
+        PEAR_STAGE="$(mktemp -d "$DIST_DIR/.pear-stage.XXXXXX")"
+        mkdir -p "$PEAR_STAGE/.pear"
+        cp -f "$PEAR_DIR/build/pear" "$PEAR_STAGE/.pear/pear"
+        chmod +x "$PEAR_STAGE/.pear/pear"
+        [[ -d "$PEAR_DIR/assets" ]] && cp -a "$PEAR_DIR/assets" "$PEAR_STAGE/.pear/"
+        (
+            cd "$PEAR_STAGE"
+            zip -q -r "$DIST_DIR/pear_pkg.zip" .pear
+        )
+        rm -rf "$PEAR_STAGE"
+        echo "[+] Packaged $DIST_DIR/pear_pkg.zip"
+    fi
+fi
+
+MYLUNCH_DIR="${MYLUNCH_DIR:-$SCRIPT_DIR/../../!mylunchport}"
+if [[ "${BUILD_MYLUNCH:-1}" -eq 1 && -f "$MYLUNCH_DIR/build.sh" ]]; then
+    echo "[*] Building & packaging MyLunch (mylunch_pkg.zip)..."
+    bash "$MYLUNCH_DIR/build.sh"
+    if [[ -f "$MYLUNCH_DIR/build/mylunch" ]]; then
+        ML_STAGE="$(mktemp -d "$DIST_DIR/.mylunch-stage.XXXXXX")"
+        mkdir -p "$ML_STAGE/.mylunch"
+        cp -f "$MYLUNCH_DIR/build/mylunch" "$ML_STAGE/.mylunch/mylunch"
+        chmod +x "$ML_STAGE/.mylunch/mylunch"
+        [[ -d "$MYLUNCH_DIR/assets" ]] && cp -a "$MYLUNCH_DIR/assets" "$ML_STAGE/.mylunch/"
+        [[ -d "$MYLUNCH_DIR/InnioasisTheme" ]] && cp -a "$MYLUNCH_DIR/InnioasisTheme" "$ML_STAGE/.mylunch/"
+        (
+            cd "$ML_STAGE"
+            zip -q -r "$DIST_DIR/mylunch_pkg.zip" .mylunch
+        )
+        rm -rf "$ML_STAGE"
+        echo "[+] Packaged $DIST_DIR/mylunch_pkg.zip"
+    fi
+fi
+
 # 4. Package standalone liby1 SDK archive
 if [[ "${DIST_INCLUDE_SDK:-1}" -eq 1 ]]; then
     echo "[*] Assembling liby1-sdk.zip for developers..."

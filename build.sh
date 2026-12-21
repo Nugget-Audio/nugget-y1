@@ -18,6 +18,8 @@ BUILD_BOOTIMG=1
 BUILD_VIDEO_LIB=1
 BUILD_ROCKBOX=0
 BUILD_MEUI=1
+BUILD_PEAR=1
+BUILD_MYLUNCH=1
 BUILD_CONFIGAPP=1
 BUILD_BROWSER=1
 BUILD_MODULES=1
@@ -509,6 +511,8 @@ BUILD_BOOTIMG=$BUILD_BOOTIMG
 BUILD_VIDEO_LIB=$BUILD_VIDEO_LIB
 BUILD_ROCKBOX=$BUILD_ROCKBOX
 BUILD_MEUI=$BUILD_MEUI
+BUILD_PEAR=$BUILD_PEAR
+BUILD_MYLUNCH=$BUILD_MYLUNCH
 BUILD_CONFIGAPP=$BUILD_CONFIGAPP
 BUILD_BROWSER=$BUILD_BROWSER
 BUILD_MODULES=$BUILD_MODULES
@@ -538,7 +542,7 @@ print_dist_summary() {
     echo "=========================================================="
     echo "  Build components:"
     echo "    liby1=$BUILD_LIBY1  rootfs=$BUILD_ROOTFS  bootimg=$BUILD_BOOTIMG  video=$BUILD_VIDEO_LIB"
-    echo "    rockbox=$BUILD_ROCKBOX  meui=$BUILD_MEUI  configapp=$BUILD_CONFIGAPP  browser=$BUILD_BROWSER  modules=$BUILD_MODULES  sdcard=$PACKAGE_SDCARD"
+    echo "    rockbox=$BUILD_ROCKBOX  meui=$BUILD_MEUI  pear=$BUILD_PEAR  mylunch=$BUILD_MYLUNCH  configapp=$BUILD_CONFIGAPP  browser=$BUILD_BROWSER  modules=$BUILD_MODULES  sdcard=$PACKAGE_SDCARD"
     echo "  Other options:"
     echo "    version=${DIST_VERSION:-(prompt)}  iuce_rom_zip=$BUILD_DIST_IUCE  devices=$DIST_DEVICES"
     echo "    include_sdk=$DIST_INCLUDE_SDK  include_logo=$DIST_INCLUDE_LOGO  sha256=$DIST_SHA256"
@@ -571,6 +575,8 @@ configure_dist_interactive() {
     prompt_toggle "Build liby1video.so" BUILD_VIDEO_LIB
     prompt_toggle "Build Rockbox (.rockbox/)" BUILD_ROCKBOX
     prompt_toggle "Build MeUI (.meui/)" BUILD_MEUI
+    prompt_toggle "Build Pear (pear_pkg.zip)" BUILD_PEAR
+    prompt_toggle "Build MyLunch (mylunch_pkg.zip)" BUILD_MYLUNCH
     prompt_toggle "Build ConfigApp (.system/configapp/)" BUILD_CONFIGAPP
     prompt_toggle "Build Y1 Web Browser (WPE WebKit)" BUILD_BROWSER
     prompt_toggle "Build Nugget Modules (nugget-modd & .modules/)" BUILD_MODULES
@@ -637,7 +643,7 @@ if [[ "${BUILD_DIST:-0}" -eq 1 ]]; then
         fi
     fi
 fi
-export DIST_VERSION BUILD_DIST_IUCE DIST_INCLUDE_SDK DIST_INCLUDE_LOGO DIST_SHA256 BUILD_BOOTIMG BUILD_MODULES PACKAGE_SDCARD
+export DIST_VERSION BUILD_DIST_IUCE DIST_INCLUDE_SDK DIST_INCLUDE_LOGO DIST_SHA256 BUILD_BOOTIMG BUILD_MODULES PACKAGE_SDCARD BUILD_PEAR BUILD_MYLUNCH
 
 NUGGET_BUILD_DATE="${NUGGET_BUILD_DATE:-$(date -u '+%Y-%m-%d %H:%M:%S UTC')}"
 NUGGET_GIT_REV="$(git -C "$SCRIPT_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
