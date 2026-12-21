@@ -337,4 +337,48 @@ static void genres_rebuild(const struct ipod_db *db)
         qsort(g_genres, (size_t)g_genre_count, sizeof(g_genres[0]), genre_cmp);
 }
 
+#define YEAR_MAX_ENTRIES 128
+
+struct year_entry {
+    uint16_t year;
+    char     label[24];
+    int      track_count;
+};
+
+static struct year_entry g_years[YEAR_MAX_ENTRIES];
+static int g_year_count = 0;
+
+static int year_cmp(const void *a, const void *b)
+{
+    const struct year_entry *ya = (const struct year_entry *)a;
+    const struct year_entry *yb = (const struct year_entry *)b;
+    if (ya->year == 0 && yb->year != 0) return 1;
+    if (yb->year == 0 && ya->year != 0) return -1;
+    return (int)yb->year - (int)ya->year;
+}
+
+static void years_rebuild(const struct ipod_db *db)
+{
+    g_year_count = 0;
+    if (!db || !db->tracks) return;
+    for (int i = 0; i < db->track_count; i++) {
+        uint16_t yr = db->tracks[i].year;
+        int found = -1;
+        for (int j = 0; j < g_year_count; j++) {
+            if (g_years[j].year == yr) { found = j; break; }
+        }
+        if (found >= 0) {
+            g_years[found].track_count++;
+        } else if (g_year_count < YEAR_MAX_ENTRIES) {
+            g_years[g_year_count].year = yr;
+            if (yr > 0) snprintf(g_years[g_year_count].label, sizeof(g_years[g_year_count].label), "%u", (unsigned)yr);
+            else snprintf(g_years[g_year_count].label, sizeof(g_years[g_year_count].label), "Unknown Year");
+            g_years[g_year_count].track_count = 1;
+            g_year_count++;
+        }
+    }
+    if (g_year_count > 1)
+        qsort(g_years, (size_t)g_year_count, sizeof(g_years[0]), year_cmp);
+}
+
 #endif /* BOOKS_SUPPORT_H */

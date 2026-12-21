@@ -284,6 +284,64 @@ static bool try_m4a_covr(const char *path, struct art_bitmap *out)
     return ok;
 }
 
+static bool try_flac_picture(const char *path, struct art_bitmap *out)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    uint8_t magic[4];
+    if (fread(magic, 1, 4, f) != 4 || memcmp(magic, "fLaC", 4) != 0) {
+        fclose(f);
+        return false;
+    }
+    bool ok = false;
+    for (int guard = 0; guard < 64; guard++) {
+        uint8_t bh[4];
+        if (fread(bh, 1, 4, f) != 4) break;
+        bool is_last = (bh[0] & 0x80) != 0;
+        uint8_t btype = bh[0] & 0x7F;
+        uint32_t blen = ((uint32_t)bh[1] << 16) | ((uint32_t)bh[2] << 8) | (uint32_t)bh[3];
+        if (btype == 6 && blen > 32 && blen <= 8 * 1024 * 1024) {
+            uint8_t *buf = malloc(blen);
+            if (buf) {
+                if (fread(buf, 1, blen, f) == blen) {
+                    size_t pos = 4; /* skip picture type */
+                    if (pos + 4 <= blen) {
+                        uint32_t mime_len = art_rd32_be(buf + pos);
+                        pos += 4;
+                        if (mime_len <= blen - pos) {
+                            pos += mime_len;
+                            if (pos + 4 <= blen) {
+                                uint32_t desc_len = art_rd32_be(buf + pos);
+                                pos += 4;
+                                if (desc_len <= blen - pos) {
+                                    pos += desc_len;
+                                    if (pos + 20 <= blen) {
+                                        pos += 16; /* w, h, depth, colors */
+                                        uint32_t dlen = art_rd32_be(buf + pos);
+                                        pos += 4;
+                                        if (dlen > 0 && dlen <= blen - pos) {
+                                            ok = decode_mem_to_rgb565(buf + pos, dlen, out);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                free(buf);
+                if (ok) break;
+            } else {
+                if (fseek(f, (long)blen, SEEK_CUR) != 0) break;
+            }
+        } else {
+            if (fseek(f, (long)blen, SEEK_CUR) != 0) break;
+        }
+        if (is_last) break;
+    }
+    fclose(f);
+    return ok;
+}
+
 static bool try_folder_cover(const char *mp3_path, struct art_bitmap *out)
 {
     const char *sl = strrchr(mp3_path, '/');
@@ -354,8 +412,10 @@ const struct art_bitmap *album_art_get_for_track(const struct ipod_track *tr)
         slot->has_art = true;
         return &slot->bmp;
     }
-    /* 2. Embedded ID3v2 APIC or M4A covr */
-    if (try_id3v2_apic(tr->fs_path, &slot->bmp) || try_m4a_covr(tr->fs_path, &slot->bmp)) {
+    /* 2. Embedded ID3v2 APIC, M4A covr, or FLAC PICTURE */
+    if (try_id3v2_apic(tr->fs_path, &slot->bmp) ||
+        try_m4a_covr(tr->fs_path, &slot->bmp) ||
+        try_flac_picture(tr->fs_path, &slot->bmp)) {
         slot->has_art = true;
         return &slot->bmp;
     }

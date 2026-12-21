@@ -19,6 +19,10 @@
 #include <libavutil/opt.h>
 #include <libavutil/channel_layout.h>
 
+#define DR_FLAC_IMPLEMENTATION
+#define DR_FLAC_NO_OGG
+#include "dr_flac.h"
+
 static pthread_mutex_t g_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t       g_thread;
 static bool            g_running = false;
@@ -88,6 +92,9 @@ static int64_t mem_avio_seek(void *opaque, int64_t offset, int whence)
 }
 
 struct ff_track {
+    drflac          *flac;
+    uint32_t         flac_in_sr;
+    uint32_t         flac_in_ch;
     AVFormatContext *fmt;
     AVIOContext     *avio;
     struct mem_avio *mem_io;
@@ -110,6 +117,7 @@ struct ff_track {
 static void ff_track_close(struct ff_track *t)
 {
     if (!t) return;
+    if (t->flac) drflac_close(t->flac);
     if (t->pkt) av_packet_free(&t->pkt);
     if (t->frm) av_frame_free(&t->frm);
     if (t->swr) swr_free(&t->swr);
@@ -144,6 +152,40 @@ static bool ff_track_open(struct ff_track *t, const char *path)
 {
     memset(t, 0, sizeof(*t));
     if (!path || !*path) return false;
+
+    const char *dot = strrchr(path, '.');
+    if (dot && strcasecmp(dot, ".flac") == 0) {
+        drflac *fl = drflac_open_file(path, NULL);
+        if (!fl) return false;
+        t->flac = fl;
+        uint32_t in_sr = fl->sampleRate > 0 ? fl->sampleRate : 44100;
+        uint32_t in_ch_cnt = fl->channels > 0 ? fl->channels : 2;
+        t->flac_in_sr = in_sr;
+        t->flac_in_ch = in_ch_cnt;
+        t->sample_rate = hw_rate_for_input(in_sr);
+        if (fl->totalPCMFrameCount > 0 && in_sr > 0)
+            t->dur_ms = (uint32_t)((fl->totalPCMFrameCount * 1000ULL) / in_sr);
+        if (in_ch_cnt != 2 || in_sr != t->sample_rate) {
+            AVChannelLayout out_ch = AV_CHANNEL_LAYOUT_STEREO;
+            AVChannelLayout in_ch;
+            av_channel_layout_default(&in_ch, (int)in_ch_cnt);
+            if (swr_alloc_set_opts2(&t->swr,
+                                    &out_ch, AV_SAMPLE_FMT_S16, (int)t->sample_rate,
+                                    &in_ch, AV_SAMPLE_FMT_S16, (int)in_sr,
+                                    0, NULL) < 0 ||
+                swr_init(t->swr) < 0) {
+                ff_track_close(t);
+                return false;
+            }
+            t->pcm_cap = 16384;
+            t->pcm = malloc(t->pcm_cap * 2 * sizeof(int16_t));
+            if (!t->pcm) {
+                ff_track_close(t);
+                return false;
+            }
+        }
+        return true;
+    }
 
     /* Pre-load tracks <= 24 MB into RAM so MicroSD (msdc1) stays asleep
      * for the entire song during screen-off playback. */
@@ -295,6 +337,53 @@ static bool ff_track_append_pcm(struct ff_track *t, AVFrame *frm)
 
 static size_t ff_track_read_frames(struct ff_track *t, int16_t *out_stereo, size_t want_frames)
 {
+    if (t->flac) {
+        if (!t->swr) {
+            drflac_uint64 got = drflac_read_pcm_frames_s16(t->flac, (drflac_uint64)want_frames, out_stereo);
+            if (got == 0) t->eof = true;
+            t->frames_out += got;
+            return (size_t)got;
+        }
+        while ((t->pcm_len - t->pcm_rd) < want_frames && !t->eof) {
+            uint32_t ch = t->flac_in_ch > 0 ? t->flac_in_ch : 2;
+            if (ch > 8) ch = 8;
+            int16_t tmp[1024 * 8];
+            drflac_uint64 got = drflac_read_pcm_frames_s16(t->flac, 1024, tmp);
+            if (got == 0) {
+                t->eof = true;
+                break;
+            }
+            int out_s = swr_get_out_samples(t->swr, (int)got);
+            if (out_s <= 0) continue;
+            if (t->pcm_rd > 0) {
+                size_t rem = t->pcm_len - t->pcm_rd;
+                if (rem > 0) memmove(t->pcm, t->pcm + t->pcm_rd * 2, rem * 2 * sizeof(int16_t));
+                t->pcm_len = rem;
+                t->pcm_rd = 0;
+            }
+            if (t->pcm_len + (size_t)out_s > t->pcm_cap) {
+                size_t nc = t->pcm_cap * 2;
+                while (nc < t->pcm_len + (size_t)out_s) nc *= 2;
+                int16_t *np = realloc(t->pcm, nc * 2 * sizeof(int16_t));
+                if (!np) { t->eof = true; break; }
+                t->pcm = np;
+                t->pcm_cap = nc;
+            }
+            uint8_t *dst[1] = { (uint8_t *)(t->pcm + t->pcm_len * 2) };
+            const uint8_t *src[1] = { (const uint8_t *)tmp };
+            int conv = swr_convert(t->swr, dst, out_s, src, (int)got);
+            if (conv > 0) t->pcm_len += (size_t)conv;
+        }
+        size_t avail = t->pcm_len - t->pcm_rd;
+        size_t got = avail < want_frames ? avail : want_frames;
+        if (got > 0) {
+            memcpy(out_stereo, t->pcm + t->pcm_rd * 2, got * 2 * sizeof(int16_t));
+            t->pcm_rd += got;
+            t->frames_out += got;
+        }
+        return got;
+    }
+
     while ((t->pcm_len - t->pcm_rd) < want_frames && !t->eof) {
         int rc = avcodec_receive_frame(t->ctx, t->frm);
         if (rc == 0) {
@@ -339,7 +428,18 @@ static size_t ff_track_read_frames(struct ff_track *t, int16_t *out_stereo, size
 
 static void ff_track_seek_ms(struct ff_track *t, uint32_t target_ms)
 {
-    if (!t || !t->fmt) return;
+    if (!t) return;
+    if (t->flac) {
+        drflac_uint64 target_frame = ((drflac_uint64)target_ms * (drflac_uint64)t->flac_in_sr) / 1000ULL;
+        drflac_seek_to_pcm_frame(t->flac, target_frame);
+        if (t->swr) swr_init(t->swr);
+        t->pcm_rd = 0;
+        t->pcm_len = 0;
+        t->eof = false;
+        t->frames_out = ((uint64_t)target_ms * (uint64_t)t->sample_rate) / 1000ULL;
+        return;
+    }
+    if (!t->fmt) return;
     AVStream *st = t->fmt->streams[t->stream_idx];
     int64_t ts = av_rescale_q((int64_t)target_ms, (AVRational){1, 1000}, st->time_base);
     av_seek_frame(t->fmt, t->stream_idx, ts, AVSEEK_FLAG_BACKWARD);
