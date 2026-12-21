@@ -1540,6 +1540,105 @@ static void ftu_apply_nugget_cfg(const char *cfg_path)
 
 static void display_screen(const char *name);
 
+static void dbg_draw_text(uint8_t *fb, int stride, int w, int h, int bpp,
+                          int px, int py, const char *s, uint32_t fg);
+
+static void ftu_draw_pct_overlay(int pct)
+{
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    const char *devs[] = {"/dev/graphics/fb0", "/dev/fb0", NULL};
+    int fbfd = -1;
+    for (int i = 0; devs[i]; i++) {
+        fbfd = open(devs[i], O_RDWR | O_CLOEXEC);
+        if (fbfd >= 0) break;
+    }
+    if (fbfd < 0) return;
+
+    struct fb_var_screeninfo vinfo;
+    struct fb_fix_screeninfo finfo;
+    if (ioctl(fbfd, FBIOGET_VSCREENINFO, &vinfo) != 0 ||
+        ioctl(fbfd, FBIOGET_FSCREENINFO, &finfo) != 0) {
+        close(fbfd);
+        return;
+    }
+    size_t fb_size = (size_t)finfo.line_length * (size_t)vinfo.yres;
+    uint8_t *fb = mmap(NULL, fb_size, PROT_READ | PROT_WRITE, MAP_SHARED, fbfd, 0);
+    if (fb == MAP_FAILED) {
+        close(fbfd);
+        return;
+    }
+
+    int w = (int)vinfo.xres;
+    int h = (int)vinfo.yres;
+    int bpp = (int)vinfo.bits_per_pixel;
+    int stride = (int)finfo.line_length;
+
+    /* Clear small top-left badge background so updated percentage never smears */
+    for (int y = 8; y < 24 && y < h; y++) {
+        for (int x = 8; x < 64 && x < w; x++) {
+            uint8_t *p = fb + y * stride + x * (bpp / 8);
+            if (bpp == 32) {
+                p[0] = 0; p[1] = 0; p[2] = 0; p[3] = 0xFF;
+            } else if (bpp == 16) {
+                p[0] = 0; p[1] = 0;
+            }
+        }
+    }
+
+    char txt[16];
+    snprintf(txt, sizeof(txt), "%d%%", pct);
+    dbg_draw_text(fb, stride, w, h, bpp, 12, 12, txt, 0xFFFFFFFFU);
+
+    munmap(fb, fb_size);
+    close(fbfd);
+}
+
+static int ftu_unzip_with_progress(const char *zip_path, const char *dest_dir,
+                                   int pct_start, int pct_end)
+{
+    char cmd[640];
+    int total = 0;
+
+    snprintf(cmd, sizeof(cmd), "/bin/busybox unzip -l \"%s\" 2>/dev/null", zip_path);
+    FILE *lf = popen(cmd, "r");
+    if (lf) {
+        char line[512];
+        while (fgets(line, sizeof(line), lf)) {
+            if (line[0] == ' ' && line[1] != '-' && strstr(line, "Length") == NULL &&
+                strstr(line, "files") == NULL)
+                total++;
+        }
+        pclose(lf);
+    }
+    if (total < 1) total = 1;
+
+    ftu_draw_pct_overlay(pct_start);
+
+    snprintf(cmd, sizeof(cmd), "/bin/busybox unzip -o \"%s\" -d \"%s\" 2>&1", zip_path, dest_dir);
+    FILE *uf = popen(cmd, "r");
+    if (!uf) return -1;
+
+    char line[512];
+    int done = 0;
+    int last_pct = pct_start;
+    while (fgets(line, sizeof(line), uf)) {
+        if (strstr(line, "inflating:") || strstr(line, "extracting:") || strstr(line, "creating:")) {
+            done++;
+            int pct = pct_start + (int)(((long long)done * (pct_end - pct_start)) / total);
+            if (pct > pct_end) pct = pct_end;
+            if (pct != last_pct) {
+                last_pct = pct;
+                ftu_draw_pct_overlay(pct);
+            }
+        }
+    }
+    int rc = pclose(uf);
+    if (rc == 0 && last_pct != pct_end)
+        ftu_draw_pct_overlay(pct_end);
+    return rc;
+}
+
 /* Detects and applies drag_to_device.zip, drag_to_device/, or SD-root setup files.
  * Returns 1 if a setup package was processed (caller should sync & reboot), 0 otherwise. */
 static int process_ftu_setup_package(void)
@@ -1552,20 +1651,21 @@ static int process_ftu_setup_package(void)
     int from_dir = 0;
     char cfg_path[320] = "";
 
-    /* Case A: /mnt/sdcard/drag_to_device.zip */
+    /* Case A: /mnt/sdcard/drag_to_device.zip (extract on SD card, NOT tmpfs/RAM!) */
     if (access("/mnt/sdcard/drag_to_device.zip", F_OK) == 0) {
         display_screen("startf");
-        log_line("FTU: Found /mnt/sdcard/drag_to_device.zip; extracting...\n");
-        (void)!system("/bin/busybox rm -rf /tmp/ftu_pkg && /bin/busybox mkdir -p /tmp/ftu_pkg");
-        if (system("/bin/busybox unzip -o /mnt/sdcard/drag_to_device.zip -d /tmp/ftu_pkg >/dev/null 2>&1") == 0) {
+        log_line("FTU: Found /mnt/sdcard/drag_to_device.zip; extracting to /mnt/sdcard/.ftu_pkg...\n");
+        (void)!system("/bin/busybox rm -rf /mnt/sdcard/.ftu_pkg && /bin/busybox mkdir -p /mnt/sdcard/.ftu_pkg");
+        if (ftu_unzip_with_progress("/mnt/sdcard/drag_to_device.zip", "/mnt/sdcard/.ftu_pkg", 0, 15) == 0) {
             struct stat st;
-            if (stat("/tmp/ftu_pkg/drag_to_device", &st) == 0 && S_ISDIR(st.st_mode))
-                snprintf(pkg_root, sizeof(pkg_root), "/tmp/ftu_pkg/drag_to_device");
+            if (stat("/mnt/sdcard/.ftu_pkg/drag_to_device", &st) == 0 && S_ISDIR(st.st_mode))
+                snprintf(pkg_root, sizeof(pkg_root), "/mnt/sdcard/.ftu_pkg/drag_to_device");
             else
-                snprintf(pkg_root, sizeof(pkg_root), "/tmp/ftu_pkg");
+                snprintf(pkg_root, sizeof(pkg_root), "/mnt/sdcard/.ftu_pkg");
             from_zip = 1;
         } else {
             log_line("FTU: ERROR extracting drag_to_device.zip!\n");
+            (void)!system("/bin/busybox rm -rf /mnt/sdcard/.ftu_pkg");
             unlink("/mnt/sdcard/drag_to_device.zip");
             sync();
             return 0;
@@ -1591,16 +1691,15 @@ static int process_ftu_setup_package(void)
         return 0;
 
     /* Show startf immediately before extraction begins */
-    display_screen("startf");
+    if (!from_zip)
+        display_screen("startf");
 
     /* 1. Extract rockbox_sdcard.zip if present */
     char rb_zip[320];
     snprintf(rb_zip, sizeof(rb_zip), "%s/rockbox_sdcard.zip", pkg_root);
     if (access(rb_zip, F_OK) == 0) {
         log_line("FTU: Extracting rockbox_sdcard.zip to /mnt/sdcard...\n");
-        char cmd[512];
-        snprintf(cmd, sizeof(cmd), "/bin/busybox unzip -o \"%s\" -d /mnt/sdcard >/dev/null 2>&1", rb_zip);
-        (void)!system(cmd);
+        (void)ftu_unzip_with_progress(rb_zip, "/mnt/sdcard", from_zip ? 15 : 0, 100);
     }
 
     /* 2. Apply Nugget .cfg (items 1, 2, 3, 4, 7, 8, 9, 12) */
@@ -1643,7 +1742,7 @@ static int process_ftu_setup_package(void)
     /* 6. Always delete update/setup files once extraction completes */
     if (from_zip) {
         unlink("/mnt/sdcard/drag_to_device.zip");
-        (void)!system("/bin/busybox rm -rf /tmp/ftu_pkg");
+        (void)!system("/bin/busybox rm -rf /mnt/sdcard/.ftu_pkg");
     }
     if (from_dir) {
         (void)!system("/bin/busybox rm -rf /mnt/sdcard/drag_to_device");
