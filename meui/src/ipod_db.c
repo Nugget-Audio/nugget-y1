@@ -113,6 +113,8 @@ static void parse_mhod_string(const uint8_t *mhod, size_t max_len, char *out, si
     }
 }
 
+static const struct ipod_db *g_sort_db = NULL;
+
 static int cmp_group(const void *a, const void *b)
 {
     const struct ipod_group *ga = (const struct ipod_group *)a;
@@ -120,10 +122,31 @@ static int cmp_group(const void *a, const void *b)
     return strcasecmp(ga->name, gb->name);
 }
 
+static int cmp_album_group_artist(const void *a, const void *b)
+{
+    const struct ipod_group *ga = (const struct ipod_group *)a;
+    const struct ipod_group *gb = (const struct ipod_group *)b;
+    const char *aa = (g_sort_db && ga->first_track_idx >= 0 && ga->first_track_idx < g_sort_db->track_count &&
+                      g_sort_db->tracks[ga->first_track_idx].artist[0])
+                         ? g_sort_db->tracks[ga->first_track_idx].artist : "";
+    const char *ab = (g_sort_db && gb->first_track_idx >= 0 && gb->first_track_idx < g_sort_db->track_count &&
+                      g_sort_db->tracks[gb->first_track_idx].artist[0])
+                         ? g_sort_db->tracks[gb->first_track_idx].artist : "";
+    int c = strcasecmp(aa, ab);
+    if (c != 0) return c;
+    return strcasecmp(ga->name, gb->name);
+}
+
 static int cmp_track(const void *a, const void *b)
 {
     const struct ipod_track *ta = (const struct ipod_track *)a;
     const struct ipod_track *tb = (const struct ipod_track *)b;
+    int c = strcasecmp(ta->artist, tb->artist);
+    if (c != 0) return c;
+    c = strcasecmp(ta->album, tb->album);
+    if (c != 0) return c;
+    if (ta->track_num != tb->track_num)
+        return (int)ta->track_num - (int)tb->track_num;
     return strcasecmp(ta->title, tb->title);
 }
 
@@ -226,8 +249,15 @@ static void build_groups_hash(const struct ipod_db *db, bool is_album,
         }
     }
     free(ht);
-    if (cnt > 1)
-        qsort(arr, (size_t)cnt, sizeof(struct ipod_group), cmp_group);
+    if (cnt > 1) {
+        if (is_album) {
+            g_sort_db = db;
+            qsort(arr, (size_t)cnt, sizeof(struct ipod_group), cmp_album_group_artist);
+            g_sort_db = NULL;
+        } else {
+            qsort(arr, (size_t)cnt, sizeof(struct ipod_group), cmp_group);
+        }
+    }
     *out_arr = arr;
     *out_cnt = cnt;
 }
