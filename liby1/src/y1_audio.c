@@ -1469,3 +1469,188 @@ void y1_audio_set_transparency_volume(int level_pct)
     pthread_mutex_unlock(&audio_mtx);
 }
 
+/* ============================================================================
+ * UI Sound Effects (Keyclick / Wrap / End / Alert)
+ * ============================================================================ */
+#include "y1_sfx_data.h"
+
+static pthread_mutex_t sfx_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  sfx_cond = PTHREAD_COND_INITIALIZER;
+static bool sfx_cfg_loaded = false;
+static bool sfx_enabled = false;
+static int  sfx_volume_pct = 70;
+static bool sfx_thread_started = false;
+static int  sfx_pending_id = -1;
+
+static void sfx_load_config_locked(void)
+{
+    sfx_cfg_loaded = true;
+    FILE *f = fopen("/mnt/sdcard/.system/configapp/settings.conf", "r");
+    if (!f)
+        return;
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        char *eq = strchr(line, '=');
+        if (!eq)
+            continue;
+        *eq = '\0';
+        char *k = line;
+        char *v = eq + 1;
+        size_t vl = strlen(v);
+        while (vl > 0 && (v[vl - 1] == '\n' || v[vl - 1] == '\r'))
+            v[--vl] = '\0';
+        if (strcmp(k, "keyclick_enabled") == 0) {
+            sfx_enabled = (atoi(v) != 0);
+        } else if (strcmp(k, "keyclick_volume") == 0) {
+            int vol = atoi(v);
+            if (vol < 0) vol = 0;
+            if (vol > 100) vol = 100;
+            sfx_volume_pct = vol;
+        }
+    }
+    fclose(f);
+}
+
+static void sfx_play_pcm_sync(enum y1_sfx_id id, int vol_pct)
+{
+    const uint8_t *src = NULL;
+    size_t src_len = 0;
+
+    switch (id) {
+    case Y1_SFX_CLICK:
+        src = y1_sfx_click_pcm;
+        src_len = sizeof(y1_sfx_click_pcm);
+        break;
+    case Y1_SFX_WRAP:
+        src = y1_sfx_wrap_pcm;
+        src_len = sizeof(y1_sfx_wrap_pcm);
+        break;
+    case Y1_SFX_END:
+        src = y1_sfx_end_pcm;
+        src_len = sizeof(y1_sfx_end_pcm);
+        break;
+    case Y1_SFX_ALERT:
+        src = y1_sfx_alert_pcm;
+        src_len = sizeof(y1_sfx_alert_pcm);
+        break;
+    default:
+        return;
+    }
+
+    if (!src || src_len < 4 || vol_pct <= 0)
+        return;
+
+    /* Do not interrupt active music DMA playback or BT A2DP streaming */
+    if (dma_is_running || y1_bt_a2dp_is_streaming())
+        return;
+
+    /* Scale S16LE samples by vol_pct (0..100) */
+    int16_t *buf = (int16_t *)malloc(src_len);
+    if (!buf)
+        return;
+    const int16_t *in = (const int16_t *)src;
+    size_t samples = src_len / 2;
+    for (size_t i = 0; i < samples; i++) {
+        int32_t s = ((int32_t)in[i] * vol_pct) / 100;
+        if (s > 32767) s = 32767;
+        else if (s < -32768) s = -32768;
+        buf[i] = (int16_t)s;
+    }
+
+    bool opened_here = false;
+    if (eac_fd < 0) {
+        if (y1_audio_open(48000) < 0) {
+            free(buf);
+            return;
+        }
+        opened_here = true;
+    } else if (programmed_sampr != 48000) {
+        y1_audio_set_sample_rate(48000);
+    }
+
+    size_t off = 0;
+    while (off < src_len) {
+        size_t chunk = src_len - off;
+        if (chunk > 4096) chunk = 4096;
+        ssize_t w = y1_audio_write_pcm((const uint8_t *)buf + off, chunk);
+        if (w <= 0)
+            break;
+        off += (size_t)w;
+    }
+    /* Brief drain for the short sound to finish playing out of DMA */
+    usleep(30000);
+
+    if (opened_here)
+        y1_audio_close();
+
+    free(buf);
+}
+
+static void *sfx_worker_thread(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&sfx_mtx);
+        while (sfx_pending_id < 0)
+            pthread_cond_wait(&sfx_cond, &sfx_mtx);
+        int id = sfx_pending_id;
+        int vol = sfx_volume_pct;
+        bool en = sfx_enabled;
+        sfx_pending_id = -1;
+        pthread_mutex_unlock(&sfx_mtx);
+
+        if (en && vol > 0)
+            sfx_play_pcm_sync((enum y1_sfx_id)id, vol);
+    }
+    return NULL;
+}
+
+void y1_sfx_set_config(bool enabled, int volume_pct)
+{
+    if (volume_pct < 0) volume_pct = 0;
+    if (volume_pct > 100) volume_pct = 100;
+    pthread_mutex_lock(&sfx_mtx);
+    sfx_cfg_loaded = true;
+    sfx_enabled = enabled;
+    sfx_volume_pct = volume_pct;
+    pthread_mutex_unlock(&sfx_mtx);
+}
+
+void y1_sfx_get_config(bool *enabled_out, int *volume_pct_out)
+{
+    pthread_mutex_lock(&sfx_mtx);
+    if (!sfx_cfg_loaded)
+        sfx_load_config_locked();
+    if (enabled_out) *enabled_out = sfx_enabled;
+    if (volume_pct_out) *volume_pct_out = sfx_volume_pct;
+    pthread_mutex_unlock(&sfx_mtx);
+}
+
+void y1_sfx_reload_config(void)
+{
+    pthread_mutex_lock(&sfx_mtx);
+    sfx_load_config_locked();
+    pthread_mutex_unlock(&sfx_mtx);
+}
+
+void y1_sfx_play(enum y1_sfx_id id)
+{
+    pthread_mutex_lock(&sfx_mtx);
+    if (!sfx_cfg_loaded)
+        sfx_load_config_locked();
+    if (!sfx_enabled || sfx_volume_pct <= 0) {
+        pthread_mutex_unlock(&sfx_mtx);
+        return;
+    }
+    if (!sfx_thread_started) {
+        pthread_t tid;
+        if (pthread_create(&tid, NULL, sfx_worker_thread, NULL) == 0) {
+            pthread_detach(tid);
+            sfx_thread_started = true;
+        }
+    }
+    sfx_pending_id = (int)id;
+    pthread_cond_signal(&sfx_cond);
+    pthread_mutex_unlock(&sfx_mtx);
+}
+

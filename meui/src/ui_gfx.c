@@ -1322,7 +1322,7 @@ void gfx_draw_figma_slider(int x, int y, int w, int h, float ratio, bool neutral
         int r_right = neutral ? inner_r : 100;
         gfx_fill_round_rect_corners(ix, iy, lw, ih, 100, r_right, 100, r_right, lcol);
     }
-    gfx_fill_round_rect(hx, iy, handle_w, ih, 100, COL_BORDER);
+    gfx_fill_round_rect(hx, iy, handle_w, ih, 100, COL_TEXT);
     if (rw > 0) {
         gfx_fill_round_rect_corners(rx, iy, rw, ih, inner_r, 100, inner_r, 100, COL_SURFACE_HI);
     }

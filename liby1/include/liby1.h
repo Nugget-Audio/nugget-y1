@@ -582,6 +582,19 @@ void y1_power_apply_charge_policy(void);
 void y1_audio_set_dma_buffer_kb(int kb);
 int  y1_audio_get_dma_buffer_kb(void);
 
+/* UI Sound Effects (Keyclick / Wrap / End / Alert) */
+enum y1_sfx_id {
+    Y1_SFX_CLICK = 0,
+    Y1_SFX_WRAP  = 1,
+    Y1_SFX_END   = 2,
+    Y1_SFX_ALERT = 3,
+};
+
+void y1_sfx_set_config(bool enabled, int volume_pct);
+void y1_sfx_get_config(bool *enabled_out, int *volume_pct_out);
+void y1_sfx_reload_config(void);
+void y1_sfx_play(enum y1_sfx_id id);
+
 /* Multi-device Connection Management (up to Y1_BT_MAX_CONNECTIONS concurrent links) */
 #define Y1_BT_MAX_CONNECTIONS 4
 
@@ -771,6 +784,7 @@ enum y1_kbd_layout {
 enum y1_kbd_lang_id {
     Y1_KBD_LANG_ID_EN = 0,
     Y1_KBD_LANG_ID_KO = 1,
+    Y1_KBD_LANG_ID_ZH = 2,
     Y1_KBD_LANG_ID_COUNT
 };
 

@@ -25,6 +25,8 @@ static const struct home_entry k_home_items[] = {
     { "Bluetooth Receiver", "블루투스 수신기",   "bluetooth" },
     { "FM Radio",           "FM 라디오",         "radio" },
     { "Voice Recorder",     "음성 녹음",         "mic" },
+    { "Audiobooks",         "오디오북",          "headphones" },
+    { "Books",              "전자책",            "book-open" },
     { "Settings",           "설정",              "settings" },
 };
 
@@ -226,8 +228,8 @@ static inline const char *meui_ampm_ko(int pm)
 #define STR_PHOTOS_KO "사진"
 #define STR_VIDEOS_EN "Videos"
 #define STR_VIDEOS_KO "비디오"
-#define STR_NO_VIDEOS_FOUND_EN "No videos in /Videos or iTunes"
-#define STR_NO_VIDEOS_FOUND_KO "/Videos 또는 iTunes에 비디오가 없습니다"
+#define STR_NO_VIDEOS_FOUND_EN "No videos"
+#define STR_NO_VIDEOS_FOUND_KO "비디오 없음"
 #define STR_CANNOT_PLAY_VIDEO_EN "Cannot play video (check liby1video.so)"
 #define STR_CANNOT_PLAY_VIDEO_KO "비디오를 재생할 수 없습니다"
 #define STR_MOVIE_EN "Movie"
@@ -236,8 +238,8 @@ static inline const char *meui_ampm_ko(int pm)
 #define STR_TV_SHOW_KO "TV 프로그램"
 #define STR_MUSIC_VIDEO_EN "Music Video"
 #define STR_MUSIC_VIDEO_KO "뮤직 비디오"
-#define STR_NO_PHOTOS_IN_PHOTOS_EN "No photos in /Photos"
-#define STR_NO_PHOTOS_IN_PHOTOS_KO "/Photos 폴더에 사진이 없습니다"
+#define STR_NO_PHOTOS_IN_PHOTOS_EN "No photos"
+#define STR_NO_PHOTOS_IN_PHOTOS_KO "사진 없음"
 #define STR_CANNOT_LOAD_PHOTO_EN "Cannot load photo"
 #define STR_CANNOT_LOAD_PHOTO_KO "사진을 불러올 수 없음"
 #define STR_REMOVED_FROM_QUEUE_EN "Removed from Queue"

@@ -22,6 +22,9 @@ struct player_status {
     int              volume_pct; /* 0..100 */
     bool             shuffle;
     enum repeat_mode repeat;
+    int              ab_state; /* 0=off, 1=A set, 2=A-B looping */
+    uint32_t         ab_a_ms;
+    uint32_t         ab_b_ms;
 };
 
 void player_init(const struct ipod_db *db);
@@ -47,6 +50,8 @@ void player_sync_bt_volume(int vol_pct);
 void player_adjust_volume(int delta_pct);
 void player_set_shuffle(bool on);
 void player_set_repeat(enum repeat_mode mode);
+void player_ab_toggle(void);
+void player_ab_clear(void);
 
 void player_get_status(struct player_status *out);
 

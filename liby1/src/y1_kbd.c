@@ -23,6 +23,7 @@ struct y1_kbd_lang_desc {
 static const struct y1_kbd_lang_desc k_kbd_langs[Y1_KBD_LANG_ID_COUNT] = {
     [Y1_KBD_LANG_ID_EN] = { "English", "ABC" },
     [Y1_KBD_LANG_ID_KO] = { "한국어",   "한글" },
+    [Y1_KBD_LANG_ID_ZH] = { "简体中文", "中文" },
 };
 
 static void get_kbd_conf_path(char *out, size_t sz)

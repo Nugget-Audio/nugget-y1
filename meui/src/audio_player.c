@@ -40,6 +40,9 @@ static bool             g_shuffle = false;
 static enum repeat_mode g_repeat = REPEAT_ALL;
 static uint32_t         g_pos_ms = 0;
 static uint32_t         g_dur_ms = 0;
+static int              g_ab_state = 0; /* 0=off, 1=A set, 2=A-B looping */
+static uint32_t         g_ab_a_ms = 0;
+static uint32_t         g_ab_b_ms = 0;
 
 #define MEUI_RAM_TRACK_MAX_BYTES (24U * 1024U * 1024U)
 
@@ -870,6 +873,9 @@ static void *audio_worker(void *arg)
                     g_start_pos_ms = 0;
                     g_pos_ms = init_pos;
                     g_dur_ms = dur;
+                    g_ab_state = 0;
+                    g_ab_a_ms = 0;
+                    g_ab_b_ms = 0;
                     pthread_mutex_unlock(&g_mtx);
 
                     if (init_pos > 0)
@@ -918,21 +924,42 @@ static void *audio_worker(void *arg)
         pthread_cond_signal(&g_out_cond);
         pthread_mutex_unlock(&g_out_mtx);
 
+        /* A/B loop check */
+        bool do_ab_loop = false;
+        uint32_t ab_target = 0;
+        pthread_mutex_lock(&g_mtx);
+        if (g_ab_state == 2 && g_ab_b_ms > g_ab_a_ms && g_pos_ms >= g_ab_b_ms) {
+            do_ab_loop = true;
+            ab_target = g_ab_a_ms;
+        }
+        pthread_mutex_unlock(&g_mtx);
+        if (do_ab_loop) {
+            out_ring_flush(true, cur_sr, vol_pct);
+            ff_track_seek_ms(&cur_tr, ab_target);
+            pthread_mutex_lock(&g_mtx);
+            g_pos_ms = ab_target;
+            pthread_mutex_unlock(&g_mtx);
+            continue;
+        }
+
         /* Burst-decode up to ~1.48s into RAM, then sleep until ring drains below
          * 1/3 capacity so CPU and MicroSD stay in deep idle between bursts. */
         if (out_ring_used() >= PCM_OUT_FRAMES - 4096) {
             while (g_running) {
+                bool ab_active = false;
                 if (cur_open) {
                     uint32_t dec_ms = ff_track_cur_ms(&cur_tr);
                     uint32_t buf_ms = (uint32_t)(((uint64_t)out_ring_used() * 1000ULL) / (cur_sr > 0 ? cur_sr : 44100));
                     pthread_mutex_lock(&g_mtx);
                     g_pos_ms = (dec_ms > buf_ms) ? (dec_ms - buf_ms) : 0;
-                    bool abort_sleep = (!g_playing || g_reload_req || g_stop_req || g_has_seek_req);
+                    ab_active = (g_ab_state == 2);
+                    bool ab_hit = (ab_active && g_ab_b_ms > g_ab_a_ms && g_pos_ms >= g_ab_b_ms);
+                    bool abort_sleep = (!g_playing || g_reload_req || g_stop_req || g_has_seek_req || ab_hit);
                     pthread_mutex_unlock(&g_mtx);
                     if (abort_sleep)
                         break;
                 }
-                int wait_ms = y1_display_is_early_suspended() ? 600 : 250;
+                int wait_ms = ab_active ? 80 : (y1_display_is_early_suspended() ? 600 : 250);
                 struct timespec ts;
                 add_ms_to_ts(&ts, wait_ms);
                 pthread_mutex_lock(&g_out_mtx);
@@ -1481,6 +1508,51 @@ void player_set_repeat(enum repeat_mode mode)
     pthread_mutex_unlock(&g_mtx);
 }
 
+void player_ab_toggle(void)
+{
+    pthread_mutex_lock(&g_mtx);
+    if (g_queue_len > 0) {
+        if (g_ab_state == 0) {
+            g_ab_a_ms = g_pos_ms;
+            g_ab_b_ms = 0;
+            g_ab_state = 1;
+        } else if (g_ab_state == 1) {
+            uint32_t b = g_pos_ms;
+            if (b < g_ab_a_ms) {
+                uint32_t tmp = g_ab_a_ms;
+                g_ab_a_ms = b;
+                b = tmp;
+            }
+            if (b > g_ab_a_ms + 200) {
+                g_ab_b_ms = b;
+                g_ab_state = 2;
+            } else {
+                g_ab_state = 0;
+                g_ab_a_ms = 0;
+                g_ab_b_ms = 0;
+            }
+        } else {
+            g_ab_state = 0;
+            g_ab_a_ms = 0;
+            g_ab_b_ms = 0;
+        }
+        pthread_cond_broadcast(&g_ctrl_cond);
+    }
+    pthread_mutex_unlock(&g_mtx);
+    pthread_mutex_lock(&g_out_mtx);
+    pthread_cond_broadcast(&g_out_cond);
+    pthread_mutex_unlock(&g_out_mtx);
+}
+
+void player_ab_clear(void)
+{
+    pthread_mutex_lock(&g_mtx);
+    g_ab_state = 0;
+    g_ab_a_ms = 0;
+    g_ab_b_ms = 0;
+    pthread_mutex_unlock(&g_mtx);
+}
+
 void player_get_status(struct player_status *out)
 {
     if (!out) return;
@@ -1495,5 +1567,8 @@ void player_get_status(struct player_status *out)
     out->volume_pct = g_volume_pct;
     out->shuffle    = g_shuffle;
     out->repeat     = g_repeat;
+    out->ab_state   = g_ab_state;
+    out->ab_a_ms    = g_ab_a_ms;
+    out->ab_b_ms    = g_ab_b_ms;
     pthread_mutex_unlock(&g_mtx);
 }

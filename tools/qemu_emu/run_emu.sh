@@ -71,6 +71,27 @@ arm-linux-gnueabihf-gcc -O2 -shared -fPIC "$SCRIPT_DIR/y1_emu_shim.c" -o "$SHIM_
 case "$APP" in
     configapp) TARGET="$ROOT_DIR/configapp/build/configapp" ;;
     meui)      TARGET="$ROOT_DIR/meui/build/meui" ;;
+    mylunch|mylauncher)
+        MYLUNCH_DIR="$ROOT_DIR/../../!mylunchport"
+        if [ ! -x "$MYLUNCH_DIR/build/mylunch" ]; then
+            make -C "$MYLUNCH_DIR" -j"$(nproc)"
+        fi
+        mkdir -p "$Y1_EMU_SDCARD/.mylunch/fonts" "$Y1_EMU_SDCARD/.mylunch/icons" "$Y1_EMU_SDCARD/Themes"
+        cp -u "$MYLUNCH_DIR"/assets/fonts/*.ttf "$Y1_EMU_SDCARD/.mylunch/fonts/" 2>/dev/null || true
+        cp -u "$MYLUNCH_DIR"/assets/icons/*.svg "$Y1_EMU_SDCARD/.mylunch/icons/" 2>/dev/null || true
+        TARGET="$MYLUNCH_DIR/build/mylunch"
+        ;;
+    pear)
+        PEAR_DIR="$ROOT_DIR/../../!Pear"
+        if [ ! -x "$PEAR_DIR/build/pear" ]; then
+            make -C "$PEAR_DIR" -j"$(nproc)"
+        fi
+        mkdir -p "$Y1_EMU_SDCARD/.pear/fonts" "$Y1_EMU_SDCARD/.pear/bitmaps" "$Y1_EMU_SDCARD/.pear/icons"
+        cp -u "$PEAR_DIR"/assets/fonts/*.ttf "$PEAR_DIR"/assets/fonts/*.otf "$Y1_EMU_SDCARD/.pear/fonts/" 2>/dev/null || true
+        cp -u "$PEAR_DIR"/assets/bitmaps/*.png "$Y1_EMU_SDCARD/.pear/bitmaps/" 2>/dev/null || true
+        cp -u "$PEAR_DIR"/assets/icons/*.svg "$Y1_EMU_SDCARD/.pear/icons/" 2>/dev/null || true
+        TARGET="$PEAR_DIR/build/pear"
+        ;;
     browser)   TARGET="$ROOT_DIR/dist/rockbox_sdcard/.applet/browser/browser" ;;
     ytm)
         if [ -x "$Y1_EMU_SDCARD/.ytm/ytm" ]; then

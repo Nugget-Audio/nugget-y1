@@ -76,6 +76,8 @@ static struct {
     int  dynamic_max_mhz;  /* 299, 598, 806, 1001, 1209, 1300 */
     int  audio_dma_kb;     /* 32, 64, 128, 256 (32 forced in Transparency Mode) */
     int  screen_timeout;   /* 0 = Off, 1 = 1 min (Center to wake) */
+    int  keyclick_enabled; /* 0 = Off, 1 = On */
+    int  keyclick_volume;  /* 10..100 (%) */
 } g_cfg = {
     .lang             = 0,
     .dark_mode        = 0,
@@ -111,7 +113,9 @@ static struct {
     .charge_limit     = 0,
     .dynamic_max_mhz  = 1001,
     .audio_dma_kb     = 64,
-    .screen_timeout   = 1
+    .screen_timeout   = 1,
+    .keyclick_enabled = 0,
+    .keyclick_volume  = 70
 };
 
 static bool g_should_exit = false;
@@ -218,6 +222,8 @@ static void save_settings_conf(void)
     fprintf(f, "dynamic_max_mhz=%d\n", g_cfg.dynamic_max_mhz);
     fprintf(f, "audio_dma_kb=%d\n", g_cfg.audio_dma_kb);
     fprintf(f, "screen_timeout=%d\n", g_cfg.screen_timeout);
+    fprintf(f, "keyclick_enabled=%d\n", g_cfg.keyclick_enabled);
+    fprintf(f, "keyclick_volume=%d\n", g_cfg.keyclick_volume);
     fclose(f);
     y1_wheel_reload_config();
 }
@@ -242,6 +248,7 @@ static void apply_all_settings(void)
         y1_cpu_set_mode(g_cfg.cpu_mode);
     y1_cpu_set_dynamic_max_mhz(g_cfg.dynamic_max_mhz);
     y1_audio_set_dma_buffer_kb(g_cfg.audio_dma_kb);
+    y1_sfx_set_config(g_cfg.keyclick_enabled != 0, g_cfg.keyclick_volume);
     y1_power_set_fast_charge(g_cfg.fast_charge != 0);
     y1_power_set_charge_limit(g_cfg.charge_limit);
     if (g_cfg.usb_ipod_mode != 1)
@@ -292,6 +299,8 @@ static void load_settings_conf(void)
             else if (strcmp(key, "smooth_wheel") == 0) g_cfg.smooth_wheel = val ? 1 : 0;
             else if (strcmp(key, "wheel_touch_btn") == 0) g_cfg.wheel_touch_btn = val ? 1 : 0;
             else if (strcmp(key, "wheel_speed") == 0) g_cfg.wheel_speed = (val < 1) ? 1 : (val > 5 ? 5 : val);
+            else if (strcmp(key, "keyclick_enabled") == 0) g_cfg.keyclick_enabled = val ? 1 : 0;
+            else if (strcmp(key, "keyclick_volume") == 0) g_cfg.keyclick_volume = (val < 10) ? 10 : (val > 100 ? 100 : val);
             else if (strcmp(key, "wheel_accel") == 0) g_cfg.wheel_accel = (val < 0) ? 0 : (val > 3 ? 3 : val);
             else if (strcmp(key, "wheel_inertia") == 0) g_cfg.wheel_inertia = (val < 0) ? 0 : (val > 3 ? 3 : val);
             else if (strcmp(key, "fast_charge") == 0) g_cfg.fast_charge = val ? 1 : 0;
@@ -928,6 +937,7 @@ static void set_cpu_mode(int v)
         y1_cpu_set_mode(g_cfg.cpu_mode);
     y1_cpu_set_dynamic_max_mhz(g_cfg.dynamic_max_mhz);
     y1_audio_set_dma_buffer_kb(g_cfg.audio_dma_kb);
+    y1_sfx_set_config(g_cfg.keyclick_enabled != 0, g_cfg.keyclick_volume);
     y1_power_set_fast_charge(g_cfg.fast_charge != 0);
     y1_power_set_charge_limit(g_cfg.charge_limit);
 }
@@ -2354,6 +2364,24 @@ static int  get_a11y_lp(void)     { struct y1_a11y_config c; y1_a11y_get(&c); re
 static void set_a11y_lp(int v)    { struct y1_a11y_config c; y1_a11y_get(&c); c.long_press_ms = v; y1_a11y_set(&c); }
 static int  get_a11y_mspd(void)   { return y1_a11y_marquee_speed_px(); }
 static void set_a11y_mspd(int v)  { struct y1_a11y_config c; y1_a11y_get(&c); c.marquee_speed_px = v; y1_a11y_set(&c); }
+static int  get_keyclick_en(void) { return g_cfg.keyclick_enabled; }
+static void set_keyclick_en(int v)
+{
+    g_cfg.keyclick_enabled = v ? 1 : 0;
+    y1_sfx_set_config(g_cfg.keyclick_enabled != 0, g_cfg.keyclick_volume);
+    save_settings_conf();
+    if (g_cfg.keyclick_enabled)
+        y1_sfx_play(Y1_SFX_CLICK);
+}
+static int  get_keyclick_vol(void) { return g_cfg.keyclick_volume; }
+static void set_keyclick_vol(int v)
+{
+    g_cfg.keyclick_volume = (v < 10) ? 10 : (v > 100 ? 100 : v);
+    y1_sfx_set_config(g_cfg.keyclick_enabled != 0, g_cfg.keyclick_volume);
+    save_settings_conf();
+    if (g_cfg.keyclick_enabled)
+        y1_sfx_play(Y1_SFX_CLICK);
+}
 
 static struct cfg_item a11y_items[] = {
     { NULL, "High Contrast",               "고대비 모드",          "Light, Dark, Amber or Mono",     "라이트, 다크, 앰버, 흑백",       "eye",           CFG_TYPE_CHOICE, 0,    4,    1,   NULL, hc_choices, hc_choices_ko, 5, get_a11y_hc,    set_a11y_hc,    NULL, NULL },
@@ -2372,6 +2400,8 @@ static struct cfg_item a11y_items[] = {
     { NULL, "Mono Audio",                  "모노 오디오",          "Combine left & right channels",  "좌우 채널을 모노로 합침",        "music",         CFG_TYPE_TOGGLE, 0,    1,    1,   NULL, NULL,       NULL,          0, get_a11y_mono,  set_a11y_mono,  NULL, NULL },
     { NULL, "L/R Balance",                 "좌우 밸런스",          "-100 Left / 0 Center / +100 R",  "-100 왼쪽 / 0 중앙 / +100 오른쪽","sliders",       CFG_TYPE_INT,    -100, 100,  10,  "%",  NULL,       NULL,          0, get_a11y_bal,   set_a11y_bal,   NULL, NULL },
     { NULL, "Long Press Time",             "길게 누르기 시간",     "Hold duration for long press",   "길게 누르기 인식 시간",          "clock",         CFG_TYPE_INT,    300,  2000, 100, "ms", NULL,       NULL,          0, get_a11y_lp,    set_a11y_lp,    NULL, NULL },
+    { "keyclick_enabled", "Keyclick",      "키클릭 사운드",        "Play UI click and navigation sounds", "UI 클릭 및 탐색 효과음 재생", "volume-2",   CFG_TYPE_TOGGLE, 0,    1,    1,   NULL, NULL,       NULL,          0, get_keyclick_en, set_keyclick_en, NULL, NULL },
+    { "keyclick_volume",  "Keyclick Volume", "키클릭 음량",        "Adjust UI sound effect volume",  "UI 효과음 볼륨 조절",            "volume-2",      CFG_TYPE_INT,    10,   100,  10,  "%",  NULL,       NULL,          0, get_keyclick_vol, set_keyclick_vol, NULL, NULL },
 };
 
 static const char *const kbd_layout_choices[] = { "QWERTY", "AZERTY", "QWERTZ", "DVORAK" };
@@ -2398,10 +2428,13 @@ static int  get_kbd_lang_en(void)  { return get_kbd_lang_bit(Y1_KBD_LANG_ID_EN);
 static void set_kbd_lang_en(int v) { set_kbd_lang_bit(Y1_KBD_LANG_ID_EN, v); }
 static int  get_kbd_lang_ko(void)  { return get_kbd_lang_bit(Y1_KBD_LANG_ID_KO); }
 static void set_kbd_lang_ko(int v) { set_kbd_lang_bit(Y1_KBD_LANG_ID_KO, v); }
+static int  get_kbd_lang_zh(void)  { return get_kbd_lang_bit(Y1_KBD_LANG_ID_ZH); }
+static void set_kbd_lang_zh(int v) { set_kbd_lang_bit(Y1_KBD_LANG_ID_ZH, v); }
 static struct cfg_item keyboard_items[] = {
     { NULL, "Layout",   "키보드 배열", NULL, NULL, "keyboard", CFG_TYPE_CHOICE, 0, 3, 1, NULL, kbd_layout_choices, kbd_layout_choices, 4, get_kbd_layout,  set_kbd_layout,  NULL, NULL },
     { NULL, "English",  "영어",       NULL, NULL, "globe",    CFG_TYPE_TOGGLE, 0, 1, 1, NULL, NULL,               NULL,               0, get_kbd_lang_en, set_kbd_lang_en, NULL, NULL },
     { NULL, "한국어",    "한국어",      NULL, NULL, "globe",    CFG_TYPE_TOGGLE, 0, 1, 1, NULL, NULL,               NULL,               0, get_kbd_lang_ko, set_kbd_lang_ko, NULL, NULL },
+    { NULL, "简体中文",  "중국어(간체)", NULL, NULL, "globe",   CFG_TYPE_TOGGLE, 0, 1, 1, NULL, NULL,               NULL,               0, get_kbd_lang_zh, set_kbd_lang_zh, NULL, NULL },
 };
 
 static struct cfg_item module_items[] = {
@@ -2504,6 +2537,7 @@ static float g_item_scroll_anim = 0.0f;
 static float g_trans_x = 0.0f;
 static float g_bg_blur_anim = 0.0f;
 static bool  g_editing_slider = false;
+static int   g_slider_orig_val = 0;
 static bool  g_editing_choice = false;
 static int   g_choice_sel = 0;
 
@@ -4565,7 +4599,12 @@ static void handle_button(uint32_t btn)
             val -= it->step;
             if (val < it->min_val) val = it->min_val;
             if (it->set_int) it->set_int(val);
-        } else if (btn == Y1_BTN_SELECT || btn == Y1_BTN_MENU) {
+        } else if (btn == Y1_BTN_SELECT) {
+            g_editing_slider = false;
+            g_editing_choice = false;
+            g_switch_open = false;
+        } else if (btn == Y1_BTN_MENU) {
+            if (it->set_int) it->set_int(g_slider_orig_val);
             g_editing_slider = false;
             g_editing_choice = false;
             g_switch_open = false;
@@ -4657,8 +4696,15 @@ static void handle_button(uint32_t btn)
             } else {
                 bool allow_wrap = cfg_wheel_allow_wrap(g_item_sel, total_rows, dir, g_active_page);
                 int next = g_item_sel + dir;
-                if (next < 0) next = allow_wrap ? (total_rows - 1) : 0;
-                else if (next >= total_rows) next = allow_wrap ? 0 : (total_rows - 1);
+                if (next < 0) {
+                    next = allow_wrap ? (total_rows - 1) : 0;
+                    y1_sfx_play(allow_wrap ? Y1_SFX_WRAP : Y1_SFX_END);
+                } else if (next >= total_rows) {
+                    next = allow_wrap ? 0 : (total_rows - 1);
+                    y1_sfx_play(allow_wrap ? Y1_SFX_WRAP : Y1_SFX_END);
+                } else {
+                    y1_sfx_play(Y1_SFX_CLICK);
+                }
                 g_item_sel = next;
             }
         }
@@ -4697,6 +4743,7 @@ static void handle_button(uint32_t btn)
                     g_editing_choice = true;
                 }
             } else if (it->type == CFG_TYPE_INT) {
+                g_slider_orig_val = it->get_int ? it->get_int() : it->min_val;
                 g_editing_slider = true;
             } else if (it->type == CFG_TYPE_ACTION && it->on_action) {
                 it->on_action();
