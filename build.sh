@@ -1524,17 +1524,43 @@ else
     echo "[6/6] Skipping boot image packaging (BUILD_BOOTIMG=0)."
 fi
 
-# Standalone Pear / MyLunch builds (when not deferred to make_dist.sh)
-if [[ "${BUILD_DIST:-0}" -eq 0 ]]; then
-    PEAR_DIR="${PEAR_DIR:-$SCRIPT_DIR/../../!Pear}"
-    if [[ "${BUILD_PEAR:-0}" -eq 1 && -f "$PEAR_DIR/build.sh" ]]; then
-        echo "[*] Building Pear ($PEAR_DIR)..."
-        bash "$PEAR_DIR/build.sh"
+# Build & package Pear (pear_pkg.zip) and MyLunch (mylunch_pkg.zip) whenever enabled
+PEAR_DIR="${PEAR_DIR:-$SCRIPT_DIR/../../!Pear}"
+if [[ "${BUILD_PEAR:-0}" -eq 1 && -f "$PEAR_DIR/build.sh" ]]; then
+    echo "[*] Building & packaging Pear ($PEAR_DIR)..."
+    bash "$PEAR_DIR/build.sh"
+    if [[ -f "$PEAR_DIR/build/pear" ]]; then
+        PEAR_STAGE="$(mktemp -d /tmp/pear-stage.XXXXXX)"
+        mkdir -p "$PEAR_STAGE/.pear"
+        cp -f "$PEAR_DIR/build/pear" "$PEAR_STAGE/.pear/pear"
+        chmod +x "$PEAR_STAGE/.pear/pear"
+        [[ -d "$PEAR_DIR/assets" ]] && cp -a "$PEAR_DIR/assets" "$PEAR_STAGE/.pear/"
+        [[ -f "$PEAR_DIR/assets/APP_MANIFEST.NUG" ]] && cp -f "$PEAR_DIR/assets/APP_MANIFEST.NUG" "$PEAR_STAGE/.pear/"
+        [[ -f "$PEAR_DIR/assets/APP_ICN.PNG" ]] && cp -f "$PEAR_DIR/assets/APP_ICN.PNG" "$PEAR_STAGE/.pear/"
+        rm -f "$SCRIPT_DIR/pear_pkg.zip"
+        (cd "$PEAR_STAGE" && zip -q -r "$SCRIPT_DIR/pear_pkg.zip" .pear)
+        rm -rf "$PEAR_STAGE"
+        echo "[+] Packaged: $SCRIPT_DIR/pear_pkg.zip"
     fi
-    MYLUNCH_DIR="${MYLUNCH_DIR:-$SCRIPT_DIR/../../!mylunchport}"
-    if [[ "${BUILD_MYLUNCH:-0}" -eq 1 && -f "$MYLUNCH_DIR/build.sh" ]]; then
-        echo "[*] Building MyLunch ($MYLUNCH_DIR)..."
-        bash "$MYLUNCH_DIR/build.sh"
+fi
+
+MYLUNCH_DIR="${MYLUNCH_DIR:-$SCRIPT_DIR/../../!mylunchport}"
+if [[ "${BUILD_MYLUNCH:-0}" -eq 1 && -f "$MYLUNCH_DIR/build.sh" ]]; then
+    echo "[*] Building & packaging MyLunch ($MYLUNCH_DIR)..."
+    bash "$MYLUNCH_DIR/build.sh"
+    if [[ -f "$MYLUNCH_DIR/build/mylunch" ]]; then
+        ML_STAGE="$(mktemp -d /tmp/mylunch-stage.XXXXXX)"
+        mkdir -p "$ML_STAGE/.mylunch"
+        cp -f "$MYLUNCH_DIR/build/mylunch" "$ML_STAGE/.mylunch/mylunch"
+        chmod +x "$ML_STAGE/.mylunch/mylunch"
+        [[ -d "$MYLUNCH_DIR/assets" ]] && cp -a "$MYLUNCH_DIR/assets" "$ML_STAGE/.mylunch/"
+        [[ -f "$MYLUNCH_DIR/assets/APP_MANIFEST.NUG" ]] && cp -f "$MYLUNCH_DIR/assets/APP_MANIFEST.NUG" "$ML_STAGE/.mylunch/"
+        [[ -f "$MYLUNCH_DIR/assets/APP_ICN.PNG" ]] && cp -f "$MYLUNCH_DIR/assets/APP_ICN.PNG" "$ML_STAGE/.mylunch/"
+        [[ -d "$MYLUNCH_DIR/InnioasisTheme" ]] && cp -a "$MYLUNCH_DIR/InnioasisTheme" "$ML_STAGE/.mylunch/"
+        rm -f "$SCRIPT_DIR/mylunch_pkg.zip"
+        (cd "$ML_STAGE" && zip -q -r "$SCRIPT_DIR/mylunch_pkg.zip" .mylunch)
+        rm -rf "$ML_STAGE"
+        echo "[+] Packaged: $SCRIPT_DIR/mylunch_pkg.zip"
     fi
 fi
 
