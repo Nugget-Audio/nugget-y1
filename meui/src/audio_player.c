@@ -701,24 +701,37 @@ static void *audio_output_worker(void *arg)
         if (!playing || got == 0) {
             if (!playing) {
                 g_bt_pace_ns = 0;
-                if (y1_audio_is_open() && !y1_fm_is_powered() && !y1_audio_get_transparency() && !y1_audio_rec_is_active()) {
-                    y1_audio_set_dma_running(false);
-                    y1_audio_close();
-                    wired_sr = 0;
-                }
-                if (dma_active && !y1_fm_is_powered() && !y1_audio_get_transparency() && !y1_audio_rec_is_active()) {
-                    y1_audio_wake_lock(false);
-                    y1_audio_set_deep_idle(true);
-                    dma_active = false;
-                }
+                /* Keep audio open for 30s after pause to accommodate keyclicks without DAC pop/latency */
+                struct timespec ts;
+                add_ms_to_ts(&ts, 30000);
                 pthread_mutex_lock(&g_out_mtx);
-                if (g_out_hw_open) {
-                    g_out_hw_open = false;
-                    pthread_cond_broadcast(&g_out_cond);
+                while (g_running && !g_out_playing) {
+                    int rc = pthread_cond_timedwait(&g_out_cond, &g_out_mtx, &ts);
+                    if (rc == ETIMEDOUT) break;
                 }
-                while (g_running && !g_out_playing)
-                    pthread_cond_wait(&g_out_cond, &g_out_mtx);
+                bool still_paused = (g_running && !g_out_playing);
                 pthread_mutex_unlock(&g_out_mtx);
+
+                if (still_paused) {
+                    if (y1_audio_is_open() && !y1_fm_is_powered() && !y1_audio_get_transparency() && !y1_audio_rec_is_active()) {
+                        y1_audio_set_dma_running(false);
+                        y1_audio_close();
+                        wired_sr = 0;
+                    }
+                    if (dma_active && !y1_fm_is_powered() && !y1_audio_get_transparency() && !y1_audio_rec_is_active()) {
+                        y1_audio_wake_lock(false);
+                        y1_audio_set_deep_idle(true);
+                        dma_active = false;
+                    }
+                    pthread_mutex_lock(&g_out_mtx);
+                    if (g_out_hw_open) {
+                        g_out_hw_open = false;
+                        pthread_cond_broadcast(&g_out_cond);
+                    }
+                    while (g_running && !g_out_playing)
+                        pthread_cond_wait(&g_out_cond, &g_out_mtx);
+                    pthread_mutex_unlock(&g_out_mtx);
+                }
             } else {
                 struct timespec ts;
                 add_ms_to_ts(&ts, 20);

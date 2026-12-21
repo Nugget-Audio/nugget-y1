@@ -1511,6 +1511,8 @@ static void sfx_load_config_locked(void)
     fclose(f);
 }
 
+static bool sfx_owns_audio = false;
+
 static void sfx_play_pcm_sync(enum y1_sfx_id id, int vol_pct)
 {
     const uint8_t *src = NULL;
@@ -1577,11 +1579,9 @@ static void sfx_play_pcm_sync(enum y1_sfx_id id, int vol_pct)
             break;
         off += (size_t)w;
     }
-    /* Brief drain for the short sound to finish playing out of DMA */
-    usleep(30000);
-
+    /* Keep audio open for 30s (closed by sfx_worker_thread on idle) for instant keyclicks */
     if (opened_here)
-        y1_audio_close();
+        sfx_owns_audio = true;
 
     free(buf);
 }
@@ -1591,8 +1591,22 @@ static void *sfx_worker_thread(void *arg)
     (void)arg;
     for (;;) {
         pthread_mutex_lock(&sfx_mtx);
-        while (sfx_pending_id < 0)
-            pthread_cond_wait(&sfx_cond, &sfx_mtx);
+        while (sfx_pending_id < 0) {
+            if (sfx_owns_audio) {
+                struct timespec ts;
+                clock_gettime(CLOCK_REALTIME, &ts);
+                ts.tv_sec += 30;
+                int rc = pthread_cond_timedwait(&sfx_cond, &sfx_mtx, &ts);
+                if (rc == ETIMEDOUT && sfx_pending_id < 0) {
+                    sfx_owns_audio = false;
+                    pthread_mutex_unlock(&sfx_mtx);
+                    y1_audio_close();
+                    pthread_mutex_lock(&sfx_mtx);
+                }
+            } else {
+                pthread_cond_wait(&sfx_cond, &sfx_mtx);
+            }
+        }
         int id = sfx_pending_id;
         int vol = sfx_volume_pct;
         bool en = sfx_enabled;
