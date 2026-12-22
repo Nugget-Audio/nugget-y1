@@ -728,7 +728,7 @@ static void parse_vorbis_comment_buf(const uint8_t *buf, size_t len,
 static void read_flac_tags(const char *path, char *title, size_t tsz,
                            char *artist, size_t arsz, char *album, size_t alsz,
                            char *genre, size_t gsz, uint16_t *year_out,
-                           uint16_t *track_num_out)
+                           uint16_t *track_num_out, uint32_t *dur_ms_out)
 {
     FILE *f = fopen(path, "rb");
     if (!f) return;
@@ -743,6 +743,18 @@ static void read_flac_tags(const char *path, char *title, size_t tsz,
         bool last = (bh[0] & 0x80) != 0;
         uint8_t btype = bh[0] & 0x7F;
         uint32_t blen = ((uint32_t)bh[1] << 16) | ((uint32_t)bh[2] << 8) | bh[3];
+        if (btype == 0 && blen >= 18 && dur_ms_out) {
+            uint8_t si[18];
+            if (fread(si, 1, 18, f) == 18) {
+                uint32_t sr = ((uint32_t)si[10] << 12) | ((uint32_t)si[11] << 4) | ((uint32_t)si[12] >> 4);
+                uint64_t ns = (((uint64_t)(si[13] & 0x0F)) << 32) |
+                              ((uint64_t)si[14] << 24) | ((uint64_t)si[15] << 16) |
+                              ((uint64_t)si[16] << 8)  | (uint64_t)si[17];
+                if (sr > 0 && ns > 0) *dur_ms_out = (uint32_t)((ns * 1000ULL) / sr);
+            }
+            if (last || (blen > 18 && fseeko(f, (off_t)(blen - 18), SEEK_CUR) != 0)) break;
+            continue;
+        }
         if (btype == 4 && blen > 0 && blen <= 256 * 1024) {
             uint8_t *buf = malloc(blen);
             if (buf) {
@@ -854,13 +866,14 @@ static void scan_dir_mp3(struct ipod_db *db, const char *dir_path, int depth, bo
             snprintf(album, sizeof(album), "%.95s", folder[0] ? folder : "SD Card");
             genre[0] = '\0';
 
+            uint32_t dur_ms = 0;
             if (has_ext_ci(de->d_name, ".mp3")) {
                 read_id3v1_tags(full, title, sizeof(title), artist, sizeof(artist), album, sizeof(album), genre, sizeof(genre), &year, &track_num);
                 read_id3v2_tags(full, title, sizeof(title), artist, sizeof(artist), album, sizeof(album), genre, sizeof(genre), &year, &track_num);
             } else if (has_ext_ci(de->d_name, ".m4a") || has_ext_ci(de->d_name, ".m4b") || has_ext_ci(de->d_name, ".mp4")) {
                 read_m4a_tags(full, title, sizeof(title), artist, sizeof(artist), album, sizeof(album), genre, sizeof(genre), &year, &track_num);
             } else if (has_ext_ci(de->d_name, ".flac")) {
-                read_flac_tags(full, title, sizeof(title), artist, sizeof(artist), album, sizeof(album), genre, sizeof(genre), &year, &track_num);
+                read_flac_tags(full, title, sizeof(title), artist, sizeof(artist), album, sizeof(album), genre, sizeof(genre), &year, &track_num, &dur_ms);
             } else if (has_ext_ci(de->d_name, ".ogg") || has_ext_ci(de->d_name, ".opus")) {
                 read_ogg_opus_tags(full, title, sizeof(title), artist, sizeof(artist), album, sizeof(album), genre, sizeof(genre), &year, &track_num);
             }
@@ -876,7 +889,7 @@ static void scan_dir_mp3(struct ipod_db *db, const char *dir_path, int depth, bo
             tr->genre       = arena_strdup(db, genre);
             tr->fs_path     = fs_p;
             tr->rb_path     = rb_p;
-            tr->duration_ms = 0;
+            tr->duration_ms = dur_ms;
             tr->track_num   = track_num;
             tr->year        = year;
             db->track_count++;
