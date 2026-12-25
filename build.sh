@@ -1503,6 +1503,7 @@ if [[ "$BUILD_BOOTIMG" -eq 1 ]]; then
     python3 "$SCRIPT_DIR/tools/mkbootimg_mtk.py" pack \
         -k "$KERNEL_BIN" \
         -r "$SCRIPT_DIR/ramdisk_nugget.img" \
+        --cmdline "user_debug=0" \
         -o "$SCRIPT_DIR/boot_nugget.img"
 
     if [[ ! -s "$SCRIPT_DIR/boot_nugget.img" ]]; then
