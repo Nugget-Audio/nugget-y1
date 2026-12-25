@@ -553,6 +553,7 @@ static uint32_t        g_out_sr = 44100;
 static bool            g_out_playing = false;
 static bool            g_out_drain_eof = false;
 static bool            g_out_hw_open = false;
+static bool            g_out_force_close = false;
 static bool            g_rx_active = false;
 static int             g_out_vol = 70;
 
@@ -590,6 +591,10 @@ void player_wait_audio_closed(int timeout_ms)
     struct timespec ts;
     add_ms_to_ts(&ts, timeout_ms > 0 ? timeout_ms : 250);
     pthread_mutex_lock(&g_out_mtx);
+    if (!g_out_playing) {
+        g_out_force_close = true;
+        pthread_cond_broadcast(&g_out_cond);
+    }
     while (g_out_hw_open && g_running) {
         if (pthread_cond_timedwait(&g_out_cond, &g_out_mtx, &ts) == ETIMEDOUT)
             break;
@@ -608,6 +613,7 @@ static void out_ring_flush(bool playing, uint32_t sr, int vol)
     g_out_wr = 0;
     g_out_drain_eof = false;
     g_out_playing = playing;
+    if (playing) g_out_force_close = false;
     if (sr > 0) g_out_sr = sr;
     g_out_vol = vol;
     pthread_cond_broadcast(&g_out_cond);
@@ -801,15 +807,17 @@ static void *audio_output_worker(void *arg)
         if (!playing || got == 0) {
             if (!playing) {
                 g_bt_pace_ns = 0;
-                /* Keep audio open for 30s after pause to accommodate keyclicks without DAC pop/latency */
+                /* Keep audio open for 30s after pause to accommodate keyclicks without DAC pop/latency,
+                 * unless screen-off idle sleep requested an immediate close (g_out_force_close). */
                 struct timespec ts;
                 add_ms_to_ts(&ts, 30000);
                 pthread_mutex_lock(&g_out_mtx);
-                while (g_running && !g_out_playing) {
+                while (g_running && !g_out_playing && !g_out_force_close) {
                     int rc = pthread_cond_timedwait(&g_out_cond, &g_out_mtx, &ts);
                     if (rc == ETIMEDOUT) break;
                 }
                 bool still_paused = (g_running && !g_out_playing);
+                g_out_force_close = false;
                 pthread_mutex_unlock(&g_out_mtx);
 
                 if (still_paused) {

@@ -716,10 +716,47 @@ static int pads_try_emit_event(struct y1_input_event *out_ev, bool nonblock_drai
     return 0;
 }
 
+static void y1_input_enable_wakeup_source(int event_num)
+{
+    char wpath[96];
+    snprintf(wpath, sizeof(wpath),
+             "/sys/class/input/event%d/device/power/wakeup", event_num);
+    int wfd = open(wpath, O_WRONLY | O_CLOEXEC);
+    if (wfd >= 0) {
+        (void)!write(wfd, "enabled\n", 8);
+        close(wfd);
+    }
+}
+
+unsigned long y1_input_read_wake_irq_count(void)
+{
+    FILE *f = fopen("/proc/interrupts", "r");
+    if (!f)
+        return 0;
+    unsigned long total = 0;
+    char line[160];
+    while (fgets(line, sizeof(line), f)) {
+        if (strstr(line, "mtk-kpd") || strstr(line, "kpd") ||
+            strstr(line, "EINT") || strstr(line, "eint")) {
+            char *colon = strchr(line, ':');
+            if (colon)
+                total += strtoul(colon + 1, NULL, 10);
+        }
+    }
+    fclose(f);
+    return total;
+}
+
 int y1_input_init(void)
 {
     if (g_input_inited)
         return 0;
+
+    int pfd = open("/sys/devices/platform/mtk-kpd/power/wakeup", O_WRONLY | O_CLOEXEC);
+    if (pfd >= 0) {
+        (void)!write(pfd, "enabled\n", 8);
+        close(pfd);
+    }
 
     int count = 0;
     for (int i = 0; i < Y1_MAX_EVENT_DEVS; i++) {
@@ -732,6 +769,8 @@ int y1_input_init(void)
             if (ioctl(g_event_fds[i], EVIOCGNAME(sizeof(name) - 1), name) >= 0) {
                 if (strstr(name, "ACCDET") != NULL || strstr(name, "accdet") != NULL)
                     g_event_is_accdet[i] = true;
+                else
+                    y1_input_enable_wakeup_source(i);
             }
             count++;
         }

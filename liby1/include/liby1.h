@@ -187,6 +187,8 @@ void y1_display_enter_early_suspend(void);
 void y1_display_exit_early_suspend(void);
 bool y1_display_is_early_suspended(void);
 void y1_power_set_idle_sleep(bool allow_suspend);
+bool y1_power_is_mem_suspended(void);
+unsigned long y1_input_read_wake_irq_count(void);
 
 /* =========================================================================
  * 3. CPU Frequency & Core Hotplug Control
@@ -594,6 +596,7 @@ void y1_sfx_set_config(bool enabled, int volume_pct);
 void y1_sfx_get_config(bool *enabled_out, int *volume_pct_out);
 void y1_sfx_reload_config(void);
 void y1_sfx_play(enum y1_sfx_id id);
+void y1_sfx_release_audio(void);
 
 /* Multi-device Connection Management (up to Y1_BT_MAX_CONNECTIONS concurrent links) */
 #define Y1_BT_MAX_CONNECTIONS 4

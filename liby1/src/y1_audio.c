@@ -1647,8 +1647,27 @@ void y1_sfx_reload_config(void)
     pthread_mutex_unlock(&sfx_mtx);
 }
 
+void y1_sfx_release_audio(void)
+{
+    bool close_now = false;
+    pthread_mutex_lock(&sfx_mtx);
+    sfx_pending_id = -1;
+    if (sfx_owns_audio) {
+        sfx_owns_audio = false;
+        close_now = true;
+        pthread_cond_signal(&sfx_cond);
+    }
+    pthread_mutex_unlock(&sfx_mtx);
+    if (close_now && !y1_fm_is_powered() && !y1_audio_get_transparency() && !y1_audio_rec_is_active()) {
+        y1_audio_set_dma_running(false);
+        y1_audio_close();
+    }
+}
+
 void y1_sfx_play(enum y1_sfx_id id)
 {
+    if (y1_display_is_early_suspended())
+        return;
     pthread_mutex_lock(&sfx_mtx);
     if (!sfx_cfg_loaded)
         sfx_load_config_locked();

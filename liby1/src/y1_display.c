@@ -1086,6 +1086,11 @@ bool y1_display_is_early_suspended(void)
     return early_suspended;
 }
 
+bool y1_power_is_mem_suspended(void)
+{
+    return mem_suspend_entered;
+}
+
 void y1_power_set_idle_sleep(bool allow_suspend)
 {
     if (!allow_suspend) {
@@ -1106,6 +1111,10 @@ void y1_power_set_idle_sleep(bool allow_suspend)
         return;
     }
 
+    /* Close keyclick-owned /dev/eac BEFORE acquiring disp_pwr_mtx and dropping
+     * wakelocks so kernel AudDrv wakelock never blocks real mem suspend. */
+    y1_sfx_release_audio();
+
     pthread_mutex_lock(&disp_pwr_mtx);
     if (y1_usb_is_storage_attached() || y1_bt_is_receiver_mode() || !early_suspended) {
         pthread_mutex_unlock(&disp_pwr_mtx);
@@ -1113,6 +1122,7 @@ void y1_power_set_idle_sleep(bool allow_suspend)
     }
     y1_audio_mark_suspended(true);
     y1_sysfs_write("/sys/power/wake_unlock", "nugget_active\n");
+    y1_sysfs_write("/sys/power/wake_unlock", "rockbox_active\n");
     y1_sysfs_write("/sys/power/wake_unlock", "y1play\n");
     mem_suspend_entered = true;
     /* Enable kernel autosleep so if a transient kernel wakelock (PMIC/battery/MMC)

@@ -5166,7 +5166,7 @@ int main(void)
         } else if (g_mfb_clicks > 0 || g_menu_pending)
             wait_ms = 25;
         else if (g_screen_off)
-            wait_ms = (st.playing || player_is_rx_active()) ? 1000 : 30000;
+            wait_ms = (st.playing || player_is_rx_active()) ? 1000 : (y1_power_is_mem_suspended() ? 50 : 200);
         else if (dirty || anim_pending)
             wait_ms = (last_render_dur_ms < 15) ? (16 - (int)last_render_dur_ms) : 1;
         else if (home_art_anim)
@@ -5304,12 +5304,13 @@ int main(void)
             } while (y1_input_poll(&ev, 0) > 0);
         }
 
-        /* Detect resume from kernel mem suspend: only wake display if an actual
-         * wake key arrives within 20ms; ignore PMIC/RTC/battery maintenance IRQs
-         * and immediately re-enter mem suspend so display-off standby stays low power. */
+        /* Detect resume from kernel mem suspend and also ensure idle mem suspend
+         * is entered if playback paused/ended while the screen was already off. */
         if (g_screen_off) {
             static bool have_prev_delta = false;
             static int64_t prev_delta_ns = 0;
+            static bool have_wake_irqs = false;
+            static unsigned long prev_wake_irqs = 0;
             bool mem_resumed = false;
             struct timespec rt, mt;
             if (clock_gettime(CLOCK_REALTIME, &rt) == 0 &&
@@ -5319,22 +5320,60 @@ int main(void)
                     ((int64_t)rt.tv_nsec - (int64_t)mt.tv_nsec);
                 if (have_prev_delta && (delta_ns - prev_delta_ns) > 200000000LL) {
                     mem_resumed = true;
-                    struct y1_input_event wev;
-                    if (y1_input_poll(&wev, 20) > 0 &&
-                        wev.button != Y1_BTN_NONE && wev.value == 1) {
-                        player_get_status(&st);
-                        exit_screen_off(&st);
-                        if (wev.button == Y1_BTN_SELECT)
-                            g_wake_swallow_select = true;
-                        dirty = false;
-                    }
                 }
                 prev_delta_ns = delta_ns;
                 have_prev_delta = true;
             }
-            if (mem_resumed && g_screen_off && !st.playing && !player_is_rx_active()) {
-                player_wait_audio_closed(100);
-                y1_power_set_idle_sleep(true);
+            if (mem_resumed) {
+                /* Hold wakelock & disable autosleep BEFORE checking debounce/IRQs so
+                 * kernel pm_autosleep cannot re-suspend mid-wake. */
+                y1_power_set_idle_sleep(false);
+                bool woke = false;
+                uint32_t woke_btn = Y1_BTN_NONE;
+                uint64_t dl_start = now_ms();
+                for (;;) {
+                    uint64_t elapsed = now_ms() - dl_start;
+                    int rem = 150 - (int)elapsed;
+                    if (rem <= 0) break;
+                    struct y1_input_event wev;
+                    if (y1_input_poll(&wev, rem) > 0 &&
+                        wev.button != Y1_BTN_NONE) {
+                        woke = true;
+                        woke_btn = wev.button;
+                        break;
+                    }
+                }
+                if (!woke && have_wake_irqs) {
+                    unsigned long cur_irqs = y1_input_read_wake_irq_count();
+                    if (cur_irqs != prev_wake_irqs) {
+                        prev_wake_irqs = cur_irqs;
+                        woke = true;
+                        woke_btn = Y1_BTN_SELECT;
+                    }
+                }
+                if (woke && !g_hold_active) {
+                    player_get_status(&st);
+                    exit_screen_off(&st);
+                    if (woke_btn == Y1_BTN_SELECT)
+                        g_wake_swallow_select = true;
+                    dirty = false;
+                }
+            } else {
+                prev_wake_irqs = y1_input_read_wake_irq_count();
+                have_wake_irqs = true;
+            }
+            if (g_screen_off && !g_usb_active) {
+                player_get_status(&st);
+                if (!st.playing && !player_is_rx_active() && !y1_fm_is_powered()) {
+                    if (mem_resumed || !y1_power_is_mem_suspended()) {
+                        player_wait_audio_closed(300);
+                        y1_cpu_set_screen_off_clamp(true);
+                        invalidate_cpu_cache();
+                        prev_wake_irqs = y1_input_read_wake_irq_count();
+                        have_wake_irqs = true;
+                        y1_power_set_idle_sleep(true);
+                    }
+                }
             }
         }
 
