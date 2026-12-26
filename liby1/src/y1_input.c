@@ -891,6 +891,7 @@ int y1_input_poll(struct y1_input_event *out_ev, int timeout_ms)
                 out_ev->is_accdet = false;
                 out_ev->button = (step > 0) ? Y1_BTN_SCROLL_FWD : Y1_BTN_SCROLL_BACK;
             }
+            y1_display_notify_activity();
             return 1;
         }
     }
@@ -971,6 +972,7 @@ int y1_input_poll(struct y1_input_event *out_ev, int timeout_ms)
                             if (out_ev->is_accdet && out_ev->button == Y1_BTN_PLAY)
                                 out_ev->button = Y1_BTN_HEADSET_MFB;
                         }
+                        y1_display_notify_activity();
                         return 1;
                     }
                     continue;
@@ -983,7 +985,10 @@ int y1_input_poll(struct y1_input_event *out_ev, int timeout_ms)
             }
         }
     }
-    return pads_try_emit_event(out_ev, true);
+    int rc_pad = pads_try_emit_event(out_ev, true);
+    if (rc_pad > 0)
+        y1_display_notify_activity();
+    return rc_pad;
 }
 
 void y1_input_set_touch_scanning(bool enabled)

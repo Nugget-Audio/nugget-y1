@@ -56,6 +56,7 @@ static struct {
     int  sw_contrast;           /* 50..200% */
     int  sw_brightness;         /* -50..+50 */
     int  eco_mode;
+    int  dynamic_refresh_rate; /* 0=Off, 1=On (60Hz active / 20Hz idle) */
     int  touch_scan;
     int  vibrate_ms;
     int  cpu_mode;
@@ -94,6 +95,7 @@ static struct {
     .sw_contrast      = 100,
     .sw_brightness    = 0,
     .eco_mode         = 0,
+    .dynamic_refresh_rate = 0,
     .touch_scan       = 1,
     .vibrate_ms       = 20,
     .cpu_mode         = Y1_CPU_MODE_DYNAMIC,
@@ -202,6 +204,7 @@ static void save_settings_conf(void)
     fprintf(f, "sw_contrast=%d\n", g_cfg.sw_contrast);
     fprintf(f, "sw_brightness=%d\n", g_cfg.sw_brightness);
     fprintf(f, "eco_mode=%d\n", g_cfg.eco_mode);
+    fprintf(f, "dynamic_refresh_rate=%d\n", g_cfg.dynamic_refresh_rate);
     fprintf(f, "touch_scan=%d\n", g_cfg.touch_scan);
     fprintf(f, "vibrate_ms=%d\n", g_cfg.vibrate_ms);
     fprintf(f, "cpu_mode=%d\n", g_cfg.cpu_mode);
@@ -240,6 +243,7 @@ static void apply_all_settings(void)
                             g_cfg.sw_contrast, g_cfg.sw_brightness);
     if (g_cfg.eco_mode != 1)
         y1_fb_set_eco_mode(g_cfg.eco_mode == 2);
+    y1_display_set_dynamic_refresh(g_cfg.dynamic_refresh_rate != 0);
     if (g_cfg.touch_scan != 1)
         y1_input_set_touch_scanning(g_cfg.touch_scan == 2);
     if (g_cfg.dual_core != 1)
@@ -286,6 +290,7 @@ static void load_settings_conf(void)
             else if (strcmp(key, "sw_contrast") == 0) g_cfg.sw_contrast = (val < 50) ? 50 : (val > 200 ? 200 : val);
             else if (strcmp(key, "sw_brightness") == 0) g_cfg.sw_brightness = (val < -50) ? -50 : (val > 50 ? 50 : val);
             else if (strcmp(key, "eco_mode") == 0) g_cfg.eco_mode = val;
+            else if (strcmp(key, "dynamic_refresh_rate") == 0) g_cfg.dynamic_refresh_rate = (val != 0) ? 1 : 0;
             else if (strcmp(key, "touch_scan") == 0) g_cfg.touch_scan = val;
             else if (strcmp(key, "vibrate_ms") == 0) g_cfg.vibrate_ms = val;
             else if (strcmp(key, "cpu_mode") == 0) g_cfg.cpu_mode = val;
@@ -472,6 +477,14 @@ static void set_extra_dim(int v)
     save_settings_conf();
 }
 
+static int get_dyn_refresh(void) { return g_cfg.dynamic_refresh_rate; }
+static void set_dyn_refresh(int v)
+{
+    g_cfg.dynamic_refresh_rate = (v != 0) ? 1 : 0;
+    y1_display_set_dynamic_refresh(g_cfg.dynamic_refresh_rate != 0);
+    save_settings_conf();
+}
+
 static int get_ns_mode(void) { return g_cfg.night_shift_mode; }
 static void set_ns_mode(int v)
 {
@@ -536,6 +549,7 @@ static void set_eco_mode(int v)
     save_settings_conf();
     if (g_cfg.eco_mode != 1)
         y1_fb_set_eco_mode(g_cfg.eco_mode == 2);
+    y1_display_set_dynamic_refresh(g_cfg.dynamic_refresh_rate != 0);
 }
 
 static int get_touch_scan(void) { return g_cfg.touch_scan; }
@@ -2156,6 +2170,7 @@ static struct cfg_item display_items[] = {
     { "night_shift_start", "Night Shift Start",  "나이트 시프트 시작",     "Auto start hour (0-23)", "자동 시작 시간 (0-23시)", "clock", CFG_TYPE_INT, 0, 23, 1, ":00", NULL, NULL, 0, get_ns_start, set_ns_start, NULL, NULL },
     { "night_shift_end", "Night Shift End",      "나이트 시프트 종료",     "Auto end hour (0-23)", "자동 종료 시간 (0-23시)", "clock", CFG_TYPE_INT, 0, 23, 1, ":00", NULL, NULL, 0, get_ns_end, set_ns_end, NULL, NULL },
     { "eco_mode",       STR_DISPLAY_ECO_MODE_EN, STR_DISPLAY_ECO_MODE_KO, STR_PANEL_LOW_POWER_MODE_EN, STR_PANEL_LOW_POWER_MODE_KO, "sliders", CFG_TYPE_TRISTATE, 0, 2, 1, NULL, NULL, NULL, 0, get_eco_mode, set_eco_mode, NULL, NULL },
+    { "dynamic_refresh_rate", "Dynamic Refresh Rate", "가변 주사율", "60Hz active / 20Hz idle", "사용 시 60Hz, 대기 시 20Hz", "activity", CFG_TYPE_TOGGLE, 0, 1, 1, NULL, NULL, NULL, 0, get_dyn_refresh, set_dyn_refresh, NULL, NULL },
     { "touch_scan",     STR_TOUCH_WHEEL_EN,      STR_TOUCH_WHEEL_KO,      NULL, NULL, "activity",CFG_TYPE_TRISTATE, 0, 2,   1, NULL, NULL, NULL, 0, get_touch_scan,   set_touch_scan,   NULL, NULL },
     { "smooth_wheel",   "Smooth Clickwheel",     "부드러운 클릭휠",        "High-resolution wheel scrolling", "고해상도 휠 스크롤", "disc", CFG_TYPE_TOGGLE, 0, 1, 1, NULL, NULL, NULL, 0, get_smooth_wheel, set_smooth_wheel, NULL, NULL },
     { "vibrate_ms",     STR_HAPTIC_DURATION_EN,  STR_HAPTIC_DURATION_KO,  NULL, NULL, "vibrate", CFG_TYPE_INT,      5, 100, 5, "ms", NULL, NULL, 0, get_vibrate_ms,   set_vibrate_ms,   NULL, NULL },
@@ -2600,6 +2615,14 @@ static bool cfg_wheel_allow_wrap(int cur, int total, int dir, int tag)
     s_can_wrap_start = false;
     s_can_wrap_end = false;
     return allowed;
+}
+
+static inline float anim_damp(float rate_60hz, float dt_sec)
+{
+    float steps = dt_sec * 60.0f;
+    if (steps <= 0.0f) return 0.0f;
+    if (steps > 4.0f) steps = 4.0f;
+    return 1.0f - powf(1.0f - rate_60hz, steps);
 }
 
 static uint64_t cfg_now_ms(void)
@@ -5412,7 +5435,8 @@ int main(int argc, char **argv)
     clock_gettime(CLOCK_MONOTONIC, &last_refresh);
     uint64_t last_hw_ms = cfg_now_ms();
     uint64_t last_usb_keep_ms = last_hw_ms;
-    uint64_t last_render_dur_ms = 0;
+    uint64_t last_frame_start_ms = last_hw_ms;
+    uint64_t anim_prev_ms = last_hw_ms;
     bool dirty = true;
 
     while (!g_should_exit) {
@@ -5464,9 +5488,15 @@ int main(int argc, char **argv)
                              cfg_sw_any_active() ||
                              gfx_marquee_needs_redraw() ||
                              gfx_crossfade_active());
-        int wait_ms = (dirty || anim_pending)
-            ? ((last_render_dur_ms < 15) ? (16 - (int)last_render_dur_ms) : 1)
-            : (y1_usb_is_storage_attached() ? 500 : 2000);
+        int wait_ms;
+        if (dirty) {
+            wait_ms = 0;
+        } else if (anim_pending) {
+            uint64_t since_f = (tnow >= last_frame_start_ms) ? (tnow - last_frame_start_ms) : 16;
+            wait_ms = (since_f < 12) ? (int)(12 - since_f) : 0;
+        } else {
+            wait_ms = y1_usb_is_storage_attached() ? 500 : 2000;
+        }
         if (g_abc_active && g_abc_until_ms > tnow) {
             int rem = (int)(g_abc_until_ms - tnow);
             if (rem < wait_ms) wait_ms = rem;
@@ -5519,6 +5549,15 @@ int main(int argc, char **argv)
                 dirty = true;
             }
         }
+        float dt_sec = 0.016667f;
+        if (tnow >= anim_prev_ms) {
+            uint64_t dms = tnow - anim_prev_ms;
+            if (dms == 0) dt_sec = 0.001f;
+            else if (dms > 50) dt_sec = 0.050f;
+            else dt_sec = (float)dms * 0.001f;
+        }
+        anim_prev_ms = tnow;
+
         bool animating = false;
         /* Always update toggle switches & pills so controls visually respond even in Reduce Motion */
         if (cfg_item_pill_update_all(tnow)) animating = true;
@@ -5534,54 +5573,59 @@ int main(int argc, char **argv)
             g_slider_anim_ratio = slider_target;
             if (g_osk_active) g_osk_anim = 1.0f;
         } else {
+            float k_trans  = anim_damp(0.24f, dt_sec);
+            float k_scroll = anim_damp(0.28f, dt_sec);
+            float k_blur   = anim_damp(0.22f, dt_sec);
+            float k_modal  = anim_damp(0.26f, dt_sec);
+            float k_slider = anim_damp(0.32f, dt_sec);
             float mdiff = modal_target - g_modal_anim;
             if (fabsf(mdiff) > 0.02f) {
-                g_modal_anim += mdiff * 0.35f;
+                g_modal_anim += mdiff * k_modal;
                 animating = true;
             } else {
                 g_modal_anim = modal_target;
             }
             float sdiff = slider_target - g_slider_anim_ratio;
             if (fabsf(sdiff) > 0.008f) {
-                g_slider_anim_ratio += sdiff * 0.42f;
+                g_slider_anim_ratio += sdiff * k_slider;
                 animating = true;
             } else {
                 g_slider_anim_ratio = slider_target;
             }
             if (g_osk_active && g_osk_anim < 0.99f) {
-                g_osk_anim += (1.0f - g_osk_anim) * 0.35f;
+                g_osk_anim += (1.0f - g_osk_anim) * k_modal;
                 if (g_osk_anim > 0.985f) g_osk_anim = 1.0f;
                 animating = true;
             }
             if (fabsf(g_trans_x) > 0.5f) {
-                g_trans_x *= 0.62f;
+                g_trans_x *= (1.0f - k_trans);
                 if (fabsf(g_trans_x) < 1.0f) g_trans_x = 0.0f;
                 animating = true;
             }
             float hdiff = (float)g_home_row_scroll - g_home_row_scroll_anim;
             if (fabsf(hdiff) > 0.015f) {
-                g_home_row_scroll_anim += hdiff * 0.38f;
+                g_home_row_scroll_anim += hdiff * k_scroll;
                 animating = true;
             } else {
                 g_home_row_scroll_anim = (float)g_home_row_scroll;
             }
             float bdiff = target_blur - g_bg_blur_anim;
             if (fabsf(bdiff) > 0.02f) {
-                g_bg_blur_anim += bdiff * 0.30f;
+                g_bg_blur_anim += bdiff * k_blur;
                 animating = true;
             } else {
                 g_bg_blur_anim = target_blur;
             }
             float wdiff = (float)g_wp_scroll - g_wp_scroll_anim;
             if (fabsf(wdiff) > 0.015f) {
-                g_wp_scroll_anim += wdiff * 0.38f;
+                g_wp_scroll_anim += wdiff * k_scroll;
                 animating = true;
             } else {
                 g_wp_scroll_anim = (float)g_wp_scroll;
             }
             float idiff = (float)g_item_scroll - g_item_scroll_anim;
             if (fabsf(idiff) > 0.015f) {
-                g_item_scroll_anim += idiff * 0.38f;
+                g_item_scroll_anim += idiff * k_scroll;
                 animating = true;
             } else {
                 g_item_scroll_anim = (float)g_item_scroll;
@@ -5591,13 +5635,10 @@ int main(int argc, char **argv)
             animating = true;
 
         if (dirty || animating) {
-            uint64_t rf0 = cfg_now_ms();
+            last_frame_start_ms = cfg_now_ms();
             render_frame();
-            last_render_dur_ms = cfg_now_ms() - rf0;
             clock_gettime(CLOCK_MONOTONIC, &last_refresh);
             dirty = false;
-        } else {
-            last_render_dur_ms = 0;
         }
     }
 

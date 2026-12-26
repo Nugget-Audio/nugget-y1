@@ -1891,7 +1891,7 @@ bool gfx_draw_image_fit(const char *path, int x, int y, int w, int h)
     return true;
 }
 
-/* Exact cubic-bezier(0.65, 0, 0.35, 1) from splash-spinner(2).svg */
+/* Exact cubic-bezier(0.45, 0, 0.55, 1) from splash-spinner.svg */
 static float spinner_bezier(float x)
 {
     if (x <= 0.0f) return 0.0f;
@@ -1899,8 +1899,8 @@ static float spinner_bezier(float x)
     float t = x;
     for (int i = 0; i < 5; i++) {
         float u = 1.0f - t;
-        float bx = 3.0f * u * u * t * 0.65f + 3.0f * u * t * t * 0.35f + t * t * t;
-        float dx = 3.0f * u * u * 0.65f + 6.0f * u * t * (0.35f - 0.65f) + 3.0f * t * t * (1.0f - 0.35f);
+        float bx = 3.0f * u * u * t * 0.45f + 3.0f * u * t * t * 0.55f + t * t * t;
+        float dx = 3.0f * u * u * 0.45f + 6.0f * u * t * (0.55f - 0.45f) + 3.0f * t * t * (1.0f - 0.55f);
         if (fabsf(dx) < 1e-5f) break;
         t -= (bx - x) / dx;
         if (t < 0.0f) t = 0.0f;
@@ -1916,26 +1916,36 @@ void gfx_draw_spinner(int cx, int cy, int size_px, uint32_t color, uint64_t now_
     float s = (float)size_px / 64.0f;
     const float kPi = 3.14159265358979f;
 
-    /* Outer rotation: 3.2s linear infinite */
-    float outer_rad = (float)((double)(now_ms % 3200ULL) / 3200.0) * 2.0f * kPi;
+    /* Outer rotation: 2.1s linear infinite */
+    float outer_rad = (float)((double)(now_ms % 2100ULL) / 2100.0) * 2.0f * kPi;
 
-    /* Inner cycle: 2.4s cubic-bezier(0.65, 0, 0.35, 1) infinite */
-    float phase = (float)((double)(now_ms % 2400ULL) / 2400.0);
-    float grow = 0.0f, spin_rad = 0.0f;
-    if (phase < 0.25f) {
+    /* Inner cycle: 3.0s cubic-bezier(0.45, 0, 0.55, 1) infinite */
+    float phase = (float)((double)(now_ms % 3000ULL) / 3000.0);
+
+    /* grow / left / right: 0..33.33% = 0, 33.33..50% = 0->1, 50..83.33% = 1, 83.33..100% = 1->0 */
+    float grow = 0.0f;
+    const float kOneThird   = 1.0f / 3.0f;
+    const float kFiveSixths = 5.0f / 6.0f;
+    if (phase < kOneThird) {
         grow = 0.0f;
-        spin_rad = 0.0f;
-    } else if (phase < 0.50f) {
-        float e = spinner_bezier((phase - 0.25f) * 4.0f);
-        grow = e;
-        spin_rad = kPi * e;
-    } else if (phase < 0.75f) {
+    } else if (phase < 0.5f) {
+        grow = spinner_bezier((phase - kOneThird) / (0.5f - kOneThird));
+    } else if (phase < kFiveSixths) {
         grow = 1.0f;
+    } else {
+        grow = 1.0f - spinner_bezier((phase - kFiveSixths) / (1.0f - kFiveSixths));
+    }
+
+    /* spin: 0..37.5% = 0, 37.5..62.5% = 0->180deg, 62.5..83.33% = 180deg, 83.33..100% = 180->360deg */
+    float spin_rad = 0.0f;
+    if (phase < 0.375f) {
+        spin_rad = 0.0f;
+    } else if (phase < 0.625f) {
+        spin_rad = kPi * spinner_bezier((phase - 0.375f) / 0.25f);
+    } else if (phase < kFiveSixths) {
         spin_rad = kPi;
     } else {
-        float e = spinner_bezier((phase - 0.75f) * 4.0f);
-        grow = 1.0f - e;
-        spin_rad = kPi + kPi * e;
+        spin_rad = kPi + kPi * spinner_bezier((phase - kFiveSixths) / (1.0f - kFiveSixths));
     }
 
     float orbit_r = 18.5f * s;

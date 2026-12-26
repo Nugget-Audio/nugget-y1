@@ -186,6 +186,16 @@ int  y1_backlight_get_raw(void);
 void y1_display_enter_early_suspend(void);
 void y1_display_exit_early_suspend(void);
 bool y1_display_is_early_suspended(void);
+
+/**
+ * Dynamic Refresh Rate (/proc/y1_refresh via nugget_refresh.ko).
+ * When enabled, runs 60 Hz during UI activity/flips and drops to 20 Hz
+ * when static/idle. Restores stock boot timings when disabled or suspended.
+ */
+void y1_display_set_dynamic_refresh(bool enabled);
+bool y1_display_get_dynamic_refresh(void);
+void y1_display_set_refresh_hz(int hz); /* 0 = restore stock default */
+void y1_display_notify_activity(void);
 void y1_power_set_idle_sleep(bool allow_suspend);
 bool y1_power_is_mem_suspended(void);
 unsigned long y1_input_read_wake_irq_count(void);

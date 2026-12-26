@@ -17,7 +17,7 @@ static const struct home_entry k_home_items[] = {
     { "Artists",            "가수별",            "user" },
     { "Albums",             "앨범별",            "disc-3" },
     { "Playlists",          "재생목록",          "list-music" },
-    { "Ratings",            "별점",              "heart" },
+    { "Ratings",            "별점",              "star" },
     { "Photos",             "사진",              "images" },
     { "Videos",             "비디오",            "film" },
     { "Search",             "검색",              "search" },
@@ -27,7 +27,7 @@ static const struct home_entry k_home_items[] = {
     { "Voice Recorder",     "음성 녹음",         "mic" },
     { "Audiobooks",         "오디오북",          "headphones" },
     { "Books",              "전자책",            "book-open" },
-    { "Genres",             "장르",              "music" },
+    { "Genres",             "장르",              "tag" },
     { "Years",              "연도",              "calendar" },
     { "Settings",           "설정",              "settings" },
 };

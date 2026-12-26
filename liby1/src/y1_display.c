@@ -25,6 +25,9 @@
 #ifndef MTKFB_POWEROFF
 #define MTKFB_POWEROFF 0x4f49
 #endif
+#ifndef FBIO_WAITFORVSYNC
+#define FBIO_WAITFORVSYNC _IOW('F', 0x20, uint32_t)
+#endif
 
 #define Y1_BL_SYSFS_PATH "/sys/class/leds/lcd-backlight/brightness"
 
@@ -32,6 +35,10 @@ static int fb_fd = -1;
 static struct fb_var_screeninfo vinfo;
 static struct fb_fix_screeninfo finfo;
 static uint8_t *mapped_fb = NULL;
+static int fb_num_pages = 1;
+static int fb_front_page = 0;
+static size_t fb_page_bytes = 0;
+static int fb_vsync_supported = -1;
 
 static int red_shift = 16;
 static int green_shift = 8;
@@ -67,6 +74,159 @@ static int  g_sw_brightness = 0;   /* -50..+50 */
 static int  g_fps_cap = -1;        /* <0=uncapped, 0=0 FPS (static), 1..60=cap */
 static uint64_t g_last_flip_us = 0;
 static bool g_disp_conf_loaded = false;
+
+/* Dynamic Refresh Rate (/proc/y1_refresh via nugget_refresh.ko) */
+#define Y1_REFRESH_PROC_PATH  "/proc/y1_refresh"
+#define Y1_DYN_RR_ACTIVE_HZ   60
+#define Y1_DYN_RR_IDLE_HZ     20
+#define Y1_DYN_RR_IDLE_MS     1500ULL
+
+static volatile int g_dyn_refresh = 0;
+static int g_dyn_rr_cur_hz = 0;       /* 0 = stock default */
+static uint64_t g_dyn_rr_last_ms = 0;
+static uint64_t g_dyn_rr_last_flip_ms = 0;
+static int g_rr_fd = -1;
+static bool g_rr_avail_checked = false;
+static bool g_rr_thread_started = false;
+static volatile bool g_rr_thread_stop = false;
+static pthread_t g_rr_thread;
+static pthread_mutex_t g_rr_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_rr_cond;
+static bool g_rr_cond_inited = false;
+
+static uint64_t rr_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static void rr_write_cmd_locked(const char *cmd)
+{
+    if (g_rr_fd < 0) {
+        if (g_rr_avail_checked)
+            return;
+        g_rr_avail_checked = true;
+        g_rr_fd = open(Y1_REFRESH_PROC_PATH, O_WRONLY | O_CLOEXEC);
+        if (g_rr_fd < 0)
+            return;
+    }
+    ssize_t w = write(g_rr_fd, cmd, strlen(cmd));
+    (void)w;
+}
+
+static void rr_apply_hz_locked(int hz)
+{
+    if (hz == g_dyn_rr_cur_hz)
+        return;
+    if (hz <= 0) {
+        rr_write_cmd_locked("default\n");
+        g_dyn_rr_cur_hz = 0;
+    } else {
+        char buf[24];
+        snprintf(buf, sizeof(buf), "hz %d\n", hz);
+        rr_write_cmd_locked(buf);
+        g_dyn_rr_cur_hz = hz;
+    }
+}
+
+static void *dyn_rr_worker(void *arg)
+{
+    (void)arg;
+    pthread_mutex_lock(&g_rr_mtx);
+    while (!g_rr_thread_stop) {
+        if (!g_dyn_refresh || early_suspended || g_dyn_rr_cur_hz == Y1_DYN_RR_IDLE_HZ) {
+            pthread_cond_wait(&g_rr_cond, &g_rr_mtx);
+            continue;
+        }
+        uint64_t now = rr_now_ms();
+        uint64_t target = g_dyn_rr_last_ms + Y1_DYN_RR_IDLE_MS;
+        if (now >= target) {
+            rr_apply_hz_locked(Y1_DYN_RR_IDLE_HZ);
+            continue;
+        }
+        struct timespec ts;
+        ts.tv_sec  = (time_t)(target / 1000ULL);
+        ts.tv_nsec = (long)((target % 1000ULL) * 1000000ULL);
+        pthread_cond_timedwait(&g_rr_cond, &g_rr_mtx, &ts);
+    }
+    pthread_mutex_unlock(&g_rr_mtx);
+    return NULL;
+}
+
+static void rr_ensure_thread_locked(void)
+{
+    if (g_rr_thread_started)
+        return;
+    if (!g_rr_cond_inited) {
+        pthread_condattr_t attr;
+        pthread_condattr_init(&attr);
+        pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+        pthread_cond_init(&g_rr_cond, &attr);
+        pthread_condattr_destroy(&attr);
+        g_rr_cond_inited = true;
+    }
+    g_rr_thread_stop = false;
+    if (pthread_create(&g_rr_thread, NULL, dyn_rr_worker, NULL) == 0)
+        g_rr_thread_started = true;
+}
+
+void y1_display_set_refresh_hz(int hz)
+{
+    pthread_mutex_lock(&g_rr_mtx);
+    g_rr_avail_checked = false;
+    rr_apply_hz_locked(hz);
+    pthread_mutex_unlock(&g_rr_mtx);
+}
+
+void y1_display_notify_activity(void)
+{
+    if (!g_dyn_refresh || early_suspended)
+        return;
+    uint64_t now = rr_now_ms();
+    if (g_dyn_rr_cur_hz == Y1_DYN_RR_ACTIVE_HZ && (now - g_dyn_rr_last_ms) < 250ULL)
+        return;
+
+    pthread_mutex_lock(&g_rr_mtx);
+    if (g_dyn_refresh && !early_suspended) {
+        g_dyn_rr_last_ms = now;
+        bool need_sig = (g_dyn_rr_cur_hz != Y1_DYN_RR_ACTIVE_HZ);
+        rr_ensure_thread_locked();
+        rr_apply_hz_locked(Y1_DYN_RR_ACTIVE_HZ);
+        if (need_sig && g_rr_cond_inited)
+            pthread_cond_signal(&g_rr_cond);
+    }
+    pthread_mutex_unlock(&g_rr_mtx);
+}
+
+void y1_display_set_dynamic_refresh(bool enabled)
+{
+    g_disp_conf_loaded = true;
+    pthread_mutex_lock(&g_rr_mtx);
+    g_dyn_refresh = enabled ? 1 : 0;
+    g_rr_avail_checked = false;
+    if (enabled) {
+        g_dyn_rr_last_ms = rr_now_ms();
+        rr_ensure_thread_locked();
+        if (!early_suspended)
+            rr_apply_hz_locked(Y1_DYN_RR_ACTIVE_HZ);
+        if (g_rr_cond_inited)
+            pthread_cond_signal(&g_rr_cond);
+    } else {
+        rr_apply_hz_locked(0);
+        if (g_rr_cond_inited)
+            pthread_cond_signal(&g_rr_cond);
+    }
+    pthread_mutex_unlock(&g_rr_mtx);
+}
+
+static void display_load_conf_once(void);
+
+bool y1_display_get_dynamic_refresh(void)
+{
+    display_load_conf_once();
+    return g_dyn_refresh != 0;
+}
 
 static bool night_shift_is_active_now(void)
 {
@@ -124,6 +284,7 @@ static void display_load_conf_once(void)
             else if (strcmp(k, "color_overlay_opacity") == 0) g_overlay_opacity = (v < 0 ? 0 : (v > 80 ? 80 : v));
             else if (strcmp(k, "sw_contrast") == 0) g_sw_contrast = (v < 50 ? 50 : (v > 200 ? 200 : v));
             else if (strcmp(k, "sw_brightness") == 0) g_sw_brightness = (v < -50 ? -50 : (v > 50 ? 50 : v));
+            else if (strcmp(k, "dynamic_refresh_rate") == 0) g_dyn_refresh = (v != 0) ? 1 : 0;
         }
     }
     fclose(f);
@@ -394,12 +555,45 @@ int y1_fb_init(void)
         return -1;
     }
 
+    size_t stride_bytes = finfo.line_length ? (size_t)finfo.line_length
+                                            : (size_t)vinfo.xres * (size_t)(vinfo.bits_per_pixel / 8);
+    fb_page_bytes = (size_t)vinfo.yres * stride_bytes;
+    fb_num_pages = 1;
+    if (fb_page_bytes > 0 && vinfo.yres > 0 &&
+        vinfo.yres_virtual >= vinfo.yres * 2 &&
+        map_size >= fb_page_bytes * 2) {
+        int pages_virt = (int)(vinfo.yres_virtual / vinfo.yres);
+        int pages_mem  = (int)(map_size / fb_page_bytes);
+        fb_num_pages = (pages_virt < pages_mem) ? pages_virt : pages_mem;
+        if (fb_num_pages > 2)
+            fb_num_pages = 2; /* Double-buffering: tear-free with minimal input latency */
+    }
+    fb_front_page = (vinfo.yres > 0) ? (int)(vinfo.yoffset / vinfo.yres) : 0;
+    if (fb_front_page < 0 || fb_front_page >= fb_num_pages)
+        fb_front_page = 0;
+    fb_vsync_supported = -1;
+    y1_logf("[liby1-fb] Page flipping: %d pages (yres=%u, yres_virtual=%u, page_bytes=%zu, front=%d)\n",
+            fb_num_pages, vinfo.yres, vinfo.yres_virtual, fb_page_bytes, fb_front_page);
+
     y1_fb_flip();
     return 0;
 }
 
 void y1_fb_close(void)
 {
+    if (g_rr_thread_started) {
+        pthread_mutex_lock(&g_rr_mtx);
+        g_rr_thread_stop = true;
+        if (g_rr_cond_inited)
+            pthread_cond_signal(&g_rr_cond);
+        pthread_mutex_unlock(&g_rr_mtx);
+        pthread_join(g_rr_thread, NULL);
+        g_rr_thread_started = false;
+    }
+    if (g_rr_fd >= 0) {
+        close(g_rr_fd);
+        g_rr_fd = -1;
+    }
     if (mapped_fb && fb_fd >= 0) {
         size_t map_size = finfo.smem_len ? finfo.smem_len : (vinfo.xres * vinfo.yres * 4);
         munmap(mapped_fb, map_size);
@@ -409,6 +603,9 @@ void y1_fb_close(void)
         close(fb_fd);
         fb_fd = -1;
     }
+    fb_num_pages = 1;
+    fb_front_page = 0;
+    fb_page_bytes = 0;
     if (bl_fd >= 0) {
         close(bl_fd);
         bl_fd = -1;
@@ -442,42 +639,92 @@ int y1_fb_stride(void)
     return y1_fb_width() * (y1_fb_bpp() / 8);
 }
 
-uint8_t *y1_fb_mmap_ptr(void)
+static inline int fb_back_page(void)
 {
-    return mapped_fb;
+    return (fb_num_pages >= 2) ? ((fb_front_page + 1) % fb_num_pages) : 0;
 }
 
-void y1_fb_flip(void)
+static inline uint8_t *fb_page_ptr(int page)
 {
-    if (fb_fd < 0)
-        return;
+    if (!mapped_fb) return NULL;
+    if (page <= 0 || fb_num_pages < 2) return mapped_fb;
+    return mapped_fb + (size_t)page * fb_page_bytes;
+}
 
-    /* FPS Capping (0 = static/paused, >0 = min interval between flips) */
-    if (g_fps_cap == 0)
+static inline void fb_wait_vsync_if_single_buffered(void)
+{
+    if (fb_num_pages >= 2 || fb_fd < 0 || fb_vsync_supported == 0)
         return;
+    uint32_t dummy = 0;
+    if (ioctl(fb_fd, FBIO_WAITFORVSYNC, &dummy) == 0) {
+        fb_vsync_supported = 1;
+    } else if (errno == ENOTTY || errno == EINVAL || errno == ENOSYS) {
+        fb_vsync_supported = 0;
+    }
+}
+
+static bool fb_fps_cap_should_skip(void)
+{
+    if (g_fps_cap == 0)
+        return true;
     if (g_fps_cap > 0) {
         struct timespec ts;
         clock_gettime(CLOCK_MONOTONIC, &ts);
         uint64_t now_us = (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000L);
         uint64_t min_iv_us = 1000000ULL / (uint64_t)g_fps_cap;
         if (g_last_flip_us != 0 && (now_us - g_last_flip_us) < min_iv_us)
-            return;
+            return true;
         g_last_flip_us = now_us;
     }
+    return false;
+}
 
-    for (int attempt = 0; attempt < 8; attempt++) {
-        vinfo.yoffset = 0;
+static void fb_pan_to_page(int page)
+{
+    if (fb_fd < 0)
+        return;
+    if (page < 0 || page >= fb_num_pages)
+        page = 0;
+
+    if (g_dyn_refresh) {
+        /* Only boost to 60 Hz on continuous animation/video flips (>5 FPS, <200ms apart).
+         * Infrequent 1 Hz updates (track duration, clock, battery) stay at idle 20 Hz. */
+        uint64_t now = rr_now_ms();
+        uint64_t prev = g_dyn_rr_last_flip_ms;
+        g_dyn_rr_last_flip_ms = now;
+        if (prev != 0 && now >= prev && (now - prev) < 200ULL)
+            y1_display_notify_activity();
+    }
+
+    for (int attempt = 0; attempt < 30; attempt++) {
+        vinfo.yoffset = (uint32_t)(page * (int)vinfo.yres);
         vinfo.xoffset = 0;
         vinfo.activate = FB_ACTIVATE_NOW | FB_ACTIVATE_FORCE;
-        if (ioctl(fb_fd, FBIOPAN_DISPLAY, &vinfo) == 0)
+        if (ioctl(fb_fd, FBIOPAN_DISPLAY, &vinfo) == 0) {
+            fb_front_page = page;
             return;
+        }
         if (errno != EBUSY && errno != EAGAIN && errno != EINTR) {
             y1_logf("[liby1-fb] FBIOPAN_DISPLAY failed (errno=%d)\n", errno);
             return;
         }
-        usleep(15000);
+        usleep(1000);
     }
     y1_logf("[liby1-fb] FBIOPAN_DISPLAY timed out (errno=%d)\n", errno);
+}
+
+uint8_t *y1_fb_mmap_ptr(void)
+{
+    return fb_page_ptr(fb_front_page);
+}
+
+void y1_fb_flip(void)
+{
+    if (fb_fd < 0)
+        return;
+    if (fb_fps_cap_should_skip())
+        return;
+    fb_pan_to_page(fb_front_page);
 }
 
 void y1_fb_set_eco_mode(bool eco_on)
@@ -503,6 +750,7 @@ void y1_fb_blit_rgb565_rect(const uint16_t *src_base, int src_stride_px,
         return;
 
     int stride = y1_fb_stride();
+    bool skip_flip = fb_fps_cap_should_skip();
 
     if (vinfo.bits_per_pixel == 32) {
         for (int r = y; r < y + height; r++) {
@@ -519,19 +767,41 @@ void y1_fb_blit_rgb565_rect(const uint16_t *src_base, int src_stride_px,
                 }
             }
         }
-        if (x == 0 && width == Y1_FB_WIDTH && stride == Y1_FB_WIDTH * 4) {
-            memcpy(mapped_fb + y * stride,
-                   &sw_backbuf[y * Y1_FB_WIDTH],
-                   (size_t)height * (Y1_FB_WIDTH * 4));
-        } else {
-            for (int r = y; r < y + height; r++) {
-                memcpy(mapped_fb + r * stride + x * 4,
-                       &sw_backbuf[r * Y1_FB_WIDTH + x],
-                       (size_t)width * 4);
-            }
-        }
         sw_backbuf_valid = true;
+        if (skip_flip)
+            return;
+        if (fb_num_pages >= 2) {
+            int dst_page = fb_back_page();
+            uint8_t *dst_fb = fb_page_ptr(dst_page);
+            if (stride == Y1_FB_WIDTH * 4) {
+                memcpy(dst_fb, sw_backbuf, Y1_FB_WIDTH * Y1_FB_HEIGHT * 4);
+            } else {
+                for (int r = 0; r < Y1_FB_HEIGHT; r++) {
+                    memcpy(dst_fb + r * stride,
+                           &sw_backbuf[r * Y1_FB_WIDTH],
+                           Y1_FB_WIDTH * 4);
+                }
+            }
+            fb_pan_to_page(dst_page);
+        } else {
+            fb_wait_vsync_if_single_buffered();
+            if (x == 0 && width == Y1_FB_WIDTH && stride == Y1_FB_WIDTH * 4) {
+                memcpy(mapped_fb + y * stride,
+                       &sw_backbuf[y * Y1_FB_WIDTH],
+                       (size_t)height * (Y1_FB_WIDTH * 4));
+            } else {
+                for (int r = y; r < y + height; r++) {
+                    memcpy(mapped_fb + r * stride + x * 4,
+                           &sw_backbuf[r * Y1_FB_WIDTH + x],
+                           (size_t)width * 4);
+                }
+            }
+            fb_pan_to_page(0);
+        }
     } else {
+        if (skip_flip)
+            return;
+        fb_wait_vsync_if_single_buffered();
         for (int r = y; r < y + height; r++) {
             const uint16_t *src_row = src_base + r * src_stride_px + x;
             uint16_t *dst_row = (uint16_t *)(mapped_fb + r * stride + x * 2);
@@ -543,9 +813,8 @@ void y1_fb_blit_rgb565_rect(const uint16_t *src_base, int src_stride_px,
                 memcpy(dst_row, src_row, (size_t)width * 2);
             }
         }
+        fb_pan_to_page(0);
     }
-
-    y1_fb_flip();
 }
 
 void y1_fb_blit_rgb565_classic_scaled(const uint16_t *src_base, int src_stride_px,
@@ -614,14 +883,32 @@ void y1_fb_blit_rgb565_classic_scaled(const uint16_t *src_base, int src_stride_p
             }
         }
 
-        if (stride == Y1_FB_WIDTH * 4) {
-            memcpy(mapped_fb + dy0 * stride,
-                   &sw_backbuf[dy0 * Y1_FB_WIDTH],
-                   (size_t)(dy1 - dy0) * (Y1_FB_WIDTH * 4));
-        } else {
-            for (int r = dy0; r < dy1; r++) {
-                memcpy(mapped_fb + r * stride, &sw_backbuf[r * Y1_FB_WIDTH], Y1_FB_WIDTH * 4);
+        sw_backbuf_valid = true;
+        if (fb_fps_cap_should_skip())
+            return;
+        if (fb_num_pages >= 2) {
+            int dst_page = fb_back_page();
+            uint8_t *dst_fb = fb_page_ptr(dst_page);
+            if (stride == Y1_FB_WIDTH * 4) {
+                memcpy(dst_fb, sw_backbuf, Y1_FB_WIDTH * Y1_FB_HEIGHT * 4);
+            } else {
+                for (int r = 0; r < Y1_FB_HEIGHT; r++) {
+                    memcpy(dst_fb + r * stride, &sw_backbuf[r * Y1_FB_WIDTH], Y1_FB_WIDTH * 4);
+                }
             }
+            fb_pan_to_page(dst_page);
+        } else {
+            fb_wait_vsync_if_single_buffered();
+            if (stride == Y1_FB_WIDTH * 4) {
+                memcpy(mapped_fb + dy0 * stride,
+                       &sw_backbuf[dy0 * Y1_FB_WIDTH],
+                       (size_t)(dy1 - dy0) * (Y1_FB_WIDTH * 4));
+            } else {
+                for (int r = dy0; r < dy1; r++) {
+                    memcpy(mapped_fb + r * stride, &sw_backbuf[r * Y1_FB_WIDTH], Y1_FB_WIDTH * 4);
+                }
+            }
+            fb_pan_to_page(0);
         }
     } else {
         uint16_t *sw_backbuf16 = (uint16_t *)sw_backbuf;
@@ -660,12 +947,14 @@ void y1_fb_blit_rgb565_classic_scaled(const uint16_t *src_base, int src_stride_p
                 drow2[dx + 2] = b1;
             }
         }
+        if (fb_fps_cap_should_skip())
+            return;
+        fb_wait_vsync_if_single_buffered();
         for (int r = dy0; r < dy1; r++) {
             memcpy(mapped_fb + r * stride, &sw_backbuf16[r * Y1_FB_WIDTH], Y1_FB_WIDTH * 2);
         }
+        fb_pan_to_page(0);
     }
-
-    y1_fb_flip();
 }
 
 void y1_fb_present_rgb565(const uint16_t *pixels_480x360)
@@ -677,49 +966,63 @@ void y1_fb_present_xrgb8888(const uint32_t *pixels_480x360)
 {
     if (fb_fd < 0 || !mapped_fb || !pixels_480x360)
         return;
+    if (vinfo.bits_per_pixel != 32)
+        return;
+    if (fb_fps_cap_should_skip())
+        return;
 
     display_load_conf_once();
     uint32_t rs, gs, bs;
     display_get_rgb_scales(&rs, &gs, &bs);
 
     int stride = y1_fb_stride();
-    if (vinfo.bits_per_pixel == 32) {
-        if (!display_has_active_fx(rs, gs, bs)) {
-            memcpy(sw_backbuf, pixels_480x360, Y1_FB_WIDTH * Y1_FB_HEIGHT * 4);
-        } else if (g_color_filter == 0) {
-            /* Fast 3-LUT path: zero branches, zero multiplies/divisions per pixel */
-            if (!lut_inited)
-                init_rgb565_lut();
-            const int total = Y1_FB_WIDTH * Y1_FB_HEIGHT;
-            const int rsh = red_shift, gsh = green_shift, bsh = blue_shift;
-            for (int i = 0; i < total; i++) {
-                uint32_t px = pixels_480x360[i];
-                sw_backbuf[i] = 0xFF000000U |
-                                fx_r_lut[(px >> rsh) & 0xFFU] |
-                                fx_g_lut[(px >> gsh) & 0xFFU] |
-                                fx_b_lut[(px >> bsh) & 0xFFU];
-            }
+    int dst_page = fb_back_page();
+    uint8_t *dst_fb = fb_page_ptr(dst_page);
+
+    if (fb_num_pages == 1)
+        fb_wait_vsync_if_single_buffered();
+
+    if (!display_has_active_fx(rs, gs, bs)) {
+        /* Zero-FX fast path: copy directly into off-screen hardware page (saves 691KB/frame) */
+        if (stride == Y1_FB_WIDTH * 4) {
+            memcpy(dst_fb, pixels_480x360, Y1_FB_WIDTH * Y1_FB_HEIGHT * 4);
         } else {
-            const int total = Y1_FB_WIDTH * Y1_FB_HEIGHT;
-            for (int i = 0; i < total; i++) {
-                uint32_t px = pixels_480x360[i];
+            for (int r = 0; r < Y1_FB_HEIGHT; r++) {
+                memcpy(dst_fb + r * stride, pixels_480x360 + r * Y1_FB_WIDTH, Y1_FB_WIDTH * 4);
+            }
+        }
+    } else if (g_color_filter == 0) {
+        /* Fast 3-LUT path: zero branches, zero multiplies/divisions per pixel */
+        if (!lut_inited)
+            init_rgb565_lut();
+        const int rsh = red_shift, gsh = green_shift, bsh = blue_shift;
+        for (int r = 0; r < Y1_FB_HEIGHT; r++) {
+            const uint32_t *src_row = pixels_480x360 + r * Y1_FB_WIDTH;
+            uint32_t *dst_row = (uint32_t *)(dst_fb + r * stride);
+            for (int c = 0; c < Y1_FB_WIDTH; c++) {
+                uint32_t px = src_row[c];
+                dst_row[c] = 0xFF000000U |
+                             fx_r_lut[(px >> rsh) & 0xFFU] |
+                             fx_g_lut[(px >> gsh) & 0xFFU] |
+                             fx_b_lut[(px >> bsh) & 0xFFU];
+            }
+        }
+    } else {
+        for (int row = 0; row < Y1_FB_HEIGHT; row++) {
+            const uint32_t *src_row = pixels_480x360 + row * Y1_FB_WIDTH;
+            uint32_t *dst_row = (uint32_t *)(dst_fb + row * stride);
+            for (int c = 0; c < Y1_FB_WIDTH; c++) {
+                uint32_t px = src_row[c];
                 int r = (int)((px >> red_shift) & 0xFFU);
                 int g = (int)((px >> green_shift) & 0xFFU);
                 int b = (int)((px >> blue_shift) & 0xFFU);
                 display_apply_fx_rgb8(&r, &g, &b, rs, gs, bs);
-                sw_backbuf[i] = 0xFF000000U | ((uint32_t)r << red_shift) | ((uint32_t)g << green_shift) | ((uint32_t)b << blue_shift);
+                dst_row[c] = 0xFF000000U | ((uint32_t)r << red_shift) | ((uint32_t)g << green_shift) | ((uint32_t)b << blue_shift);
             }
         }
-        sw_backbuf_valid = true;
-        if (stride == Y1_FB_WIDTH * 4) {
-            memcpy(mapped_fb, sw_backbuf, Y1_FB_WIDTH * Y1_FB_HEIGHT * 4);
-        } else {
-            for (int r = 0; r < Y1_FB_HEIGHT; r++) {
-                memcpy(mapped_fb + r * stride, sw_backbuf + r * Y1_FB_WIDTH, Y1_FB_WIDTH * 4);
-            }
-        }
-        y1_fb_flip();
     }
+
+    fb_pan_to_page(dst_page);
 }
 
 bool y1_fb_display_raw_screen(const char *name, uint16_t *out_fb16,
@@ -764,16 +1067,21 @@ bool y1_fb_display_raw_screen(const char *name, uint16_t *out_fb16,
     int stride = y1_fb_stride();
     int w = y1_fb_width();
     int h = y1_fb_height();
+    int dst_page = fb_back_page();
+    uint8_t *dst_fb = fb_page_ptr(dst_page);
     if (fb16_stride_px <= 0)
         fb16_stride_px = Y1_FB_WIDTH;
 
+    if (fb_num_pages == 1)
+        fb_wait_vsync_if_single_buffered();
+
     if (vinfo.bits_per_pixel == 32) {
         if (stride == w * 4) {
-            ssize_t rb = read(img_fd, mapped_fb, (size_t)(w * h * 4));
+            ssize_t rb = read(img_fd, dst_fb, (size_t)(w * h * 4));
             (void)rb;
         } else {
             for (int r = 0; r < h; r++) {
-                ssize_t rb = read(img_fd, mapped_fb + r * stride, (size_t)(w * 4));
+                ssize_t rb = read(img_fd, dst_fb + r * stride, (size_t)(w * 4));
                 if (rb <= 0)
                     break;
             }
@@ -782,7 +1090,7 @@ bool y1_fb_display_raw_screen(const char *name, uint16_t *out_fb16,
             if (classic_320x240) {
                 for (int r = 0; r < Y1_CLASSIC_HEIGHT; r++) {
                     int sr = (r * 3) / 2;
-                    uint32_t *row32 = (uint32_t *)(mapped_fb + sr * stride);
+                    uint32_t *row32 = (uint32_t *)(dst_fb + sr * stride);
                     for (int c = 0; c < Y1_CLASSIC_WIDTH; c++) {
                         int sc = (c * 3) / 2;
                         uint32_t px = row32[sc];
@@ -794,7 +1102,7 @@ bool y1_fb_display_raw_screen(const char *name, uint16_t *out_fb16,
                 }
             } else {
                 for (int r = 0; r < h; r++) {
-                    uint32_t *row32 = (uint32_t *)(mapped_fb + r * stride);
+                    uint32_t *row32 = (uint32_t *)(dst_fb + r * stride);
                     for (int c = 0; c < w; c++) {
                         uint32_t px = row32[c];
                         uint16_t r5 = (px >> 19) & 0x1F;
@@ -811,7 +1119,7 @@ bool y1_fb_display_raw_screen(const char *name, uint16_t *out_fb16,
             ssize_t rb = read(img_fd, line_buf, sizeof(line_buf));
             if (rb <= 0)
                 break;
-            uint16_t *row16 = (uint16_t *)(mapped_fb + r * stride);
+            uint16_t *row16 = (uint16_t *)(dst_fb + r * stride);
             for (int c = 0; c < w; c++) {
                 uint32_t px = line_buf[c];
                 uint16_t r5 = (px >> 19) & 0x1F;
@@ -826,7 +1134,7 @@ bool y1_fb_display_raw_screen(const char *name, uint16_t *out_fb16,
     }
 
     close(img_fd);
-    y1_fb_flip();
+    fb_pan_to_page(dst_page);
     return true;
 }
 
@@ -980,6 +1288,28 @@ void y1_display_enter_early_suspend(void)
         return;
     }
 
+    /* Restore stock DSI refresh timings before entering early_suspend so
+     * mtkfb_early_suspend / late_resume always operate on clean defaults. */
+    pthread_mutex_lock(&g_rr_mtx);
+    if (g_dyn_rr_cur_hz != 0)
+        rr_apply_hz_locked(0);
+    pthread_mutex_unlock(&g_rr_mtx);
+
+    /* Snapshot current front buffer once before suspend so exit_early_suspend()
+     * can restore it cleanly if panel GRAM is cleared during power-down. */
+    if (mapped_fb && vinfo.bits_per_pixel == 32) {
+        int stride = y1_fb_stride();
+        uint8_t *src_fb = fb_page_ptr(fb_front_page);
+        if (stride == Y1_FB_WIDTH * 4) {
+            memcpy(sw_backbuf, src_fb, Y1_FB_WIDTH * Y1_FB_HEIGHT * 4);
+        } else {
+            for (int r = 0; r < Y1_FB_HEIGHT; r++) {
+                memcpy(&sw_backbuf[r * Y1_FB_WIDTH], src_fb + r * stride, Y1_FB_WIDTH * 4);
+            }
+        }
+        sw_backbuf_valid = true;
+    }
+
     /* Always blank backlight and disable raw 8-pad wheel polling before suspend.
      * Keep /proc/tpd_keys_enable=1 so 3.1.2 mtk-tpd does not lock out physical
      * clickwheel buttons (e.g. double-click MENU to unhold) during suspend. */
@@ -1053,20 +1383,23 @@ void y1_display_exit_early_suspend(void)
         }
         usleep(20000);
 
-        /* Re-copy last frame from sw_backbuf into mapped_fb in case panel reset
+        /* Re-copy last frame from sw_backbuf into front page in case panel reset
          * cleared display memory, then pan with retry until accepted. */
         if (was_suspended && sw_backbuf_valid && mapped_fb && vinfo.bits_per_pixel == 32) {
             int stride = y1_fb_stride();
+            uint8_t *dst_fb = fb_page_ptr(fb_front_page);
             if (stride == Y1_FB_WIDTH * 4) {
-                memcpy(mapped_fb, sw_backbuf, Y1_FB_WIDTH * Y1_FB_HEIGHT * 4);
+                memcpy(dst_fb, sw_backbuf, Y1_FB_WIDTH * Y1_FB_HEIGHT * 4);
             } else {
                 for (int r = 0; r < Y1_FB_HEIGHT; r++) {
-                    memcpy(mapped_fb + r * stride, &sw_backbuf[r * Y1_FB_WIDTH], Y1_FB_WIDTH * 4);
+                    memcpy(dst_fb + r * stride, &sw_backbuf[r * Y1_FB_WIDTH], Y1_FB_WIDTH * 4);
                 }
             }
         }
     }
-    y1_fb_flip();
+    fb_pan_to_page(fb_front_page);
+    if (g_dyn_refresh)
+        y1_display_notify_activity();
     if (was_suspended)
         y1_backlight_set_raw(0);
     y1_input_set_touch_scanning(true);

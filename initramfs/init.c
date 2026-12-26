@@ -4920,6 +4920,10 @@ static void init_normal_boot_hardware(void)
         access("/proc/y1_cntvct", F_OK) != 0) {
         (void)!system("insmod /lib/modules/nugget_cntvct.ko");
     }
+    if (access("/lib/modules/nugget_refresh.ko", F_OK) == 0 &&
+        access("/proc/y1_refresh", F_OK) != 0) {
+        (void)!system("insmod /lib/modules/nugget_refresh.ko");
+    }
     if (access("/lib/modules/nugget_raw_gadget.ko", F_OK) == 0 &&
         access("/sys/class/misc/raw-gadget/dev", F_OK) != 0) {
         (void)!system("insmod /lib/modules/nugget_raw_gadget.ko");
