@@ -1241,6 +1241,8 @@ static void scan_picker_dir(const char *dir, bool is_font)
         qsort(&g_wp_items[sort_start], (size_t)(g_wp_count - sort_start), sizeof(struct wp_entry), cmp_wp_entry);
 }
 
+static uint64_t g_bt_scan_start_ms = 0;
+
 static void push_screen(enum screen_id next)
 {
     if (next == g_screen) return;
@@ -1282,6 +1284,7 @@ static void push_screen(enum screen_id next)
     }
     if (next == SCR_BT_NEW) {
         if (!y1_bt_is_enabled()) y1_bt_set_enabled(true);
+        g_bt_scan_start_ms = now_ms();
         y1_bt_start_scan();
     }
     if (next == SCR_BT_PAIRED || next == SCR_BT_NEW || next == SCR_BT_FORGET)
@@ -1315,8 +1318,23 @@ static void pop_screen(void)
 }
 
 static uint64_t g_scan_last_draw_ms = 0;
+static uint64_t g_scan_start_ms = 0;
 
 static void draw_header(const char *title, const char *icon_name, const struct player_status *st);
+
+static void show_loading_fade_in(const char *title, const char *subtitle)
+{
+    uint64_t t0 = now_ms();
+    int frames = y1_a11y_reduce_motion() ? 1 : 7;
+    for (int i = 0; i < frames; i++) {
+        uint64_t tnow = now_ms();
+        if (i == frames - 1 && tnow - t0 < 280)
+            tnow = t0 + 280;
+        gfx_draw_loading_overlay(title, subtitle, t0, tnow);
+        gfx_present();
+        if (i + 1 < frames) usleep(25000);
+    }
+}
 
 static bool db_scan_progress_cb(int tracks_found, int dirs_scanned, const char *cur_path, void *user)
 {
@@ -1330,15 +1348,15 @@ static bool db_scan_progress_cb(int tracks_found, int dirs_scanned, const char *
     }
 
     uint64_t tnow = now_ms();
-    if (tnow - g_scan_last_draw_ms < 60)
+    if (tnow - g_scan_last_draw_ms < 33)
         return true;
     g_scan_last_draw_ms = tnow;
 
     gfx_clear(COL_BG);
     draw_header(TR_ID(STR_SCANNING_FILES), "hard-drive", NULL);
 
-    int cw = UI_W - 40, ch = 220;
-    int cx = 20, cy = 84;
+    int cw = UI_W - 40, ch = 228;
+    int cx = 20, cy = 80;
     gfx_fill_round_rect(cx, cy, cw, ch, 34, COL_SURFACE);
     gfx_stroke_round_rect(cx, cy, cw, ch, 34, 2, COL_BORDER_HI);
 
@@ -1346,34 +1364,33 @@ static bool db_scan_progress_cb(int tracks_found, int dirs_scanned, const char *
     snprintf(msg, sizeof(msg),
              TR_ID(STR_FOUND_SONGS_FOLDERS),
              tracks_found, dirs_scanned);
-    int mw = gfx_text_width(msg, 23.0f, UI_FONT_SEMIBOLD);
-    gfx_draw_text(cx + (cw - mw) / 2, cy + 28, msg, 23.0f, UI_FONT_SEMIBOLD, COL_TEXT);
+    int mw = gfx_text_width(msg, 22.0f, UI_FONT_SEMIBOLD);
+    gfx_draw_text(cx + (cw - mw) / 2, cy + 20, msg, 22.0f, UI_FONT_SEMIBOLD, COL_TEXT);
 
     if (cur_path && cur_path[0]) {
         const char *short_p = cur_path;
         if (strncmp(short_p, "/mnt/sdcard", 11) == 0) short_p += 11;
         if (!short_p[0]) short_p = "/";
-        gfx_draw_text_ellipsize(cx + 24, cy + 66, cw - 48, short_p, 17.0f, UI_FONT_REGULAR, COL_TEXT_DIM);
+        gfx_draw_text_ellipsize(cx + 24, cy + 52, cw - 48, short_p, 16.0f, UI_FONT_REGULAR, COL_TEXT_DIM);
     }
 
-    /* Animated indeterminate / track-fill progress bar */
-    int bx = cx + 28, by = cy + 108, bw = cw - 56, bh = 18;
-    gfx_fill_round_rect(bx, by, bw, bh, 9, COL_SURFACE_HI);
-    int span = bw / 3;
-    int pos = (int)((tnow / 8) % (uint64_t)(bw + span)) - span;
-    int fx0 = pos < 0 ? 0 : pos;
-    int fx1 = pos + span > bw ? bw : pos + span;
-    if (fx1 > fx0)
-        gfx_fill_round_rect(bx + fx0, by, fx1 - fx0, bh, 9, COL_ACCENT);
+    float fade = 1.0f;
+    if (g_scan_start_ms > 0 && tnow >= g_scan_start_ms) {
+        float dt = (float)(tnow - g_scan_start_ms) / 280.0f;
+        if (dt < 0.0f) dt = 0.0f;
+        if (dt > 1.0f) dt = 1.0f;
+        fade = 1.0f - (1.0f - dt) * (1.0f - dt);
+    }
+    gfx_draw_spinner(cx + cw / 2, cy + 120, 56, COL_ACCENT, tnow, fade);
 
     const char *cancel_lbl = TR_ID(STR_PRESS_MENU_TO_CANCEL);
     int clw = gfx_text_width(cancel_lbl, 19.0f, UI_FONT_SEMIBOLD);
     int pw = clw + 36;
     if (pw > cw - 40) pw = cw - 40;
     int px = cx + (cw - pw) / 2;
-    int py = cy + ch - 62;
-    gfx_fill_round_rect(px, py, pw, 42, 21, COL_SURFACE_HI);
-    gfx_draw_text_ellipsize(px + 18, py + 10, pw - 36, cancel_lbl, 19.0f, UI_FONT_SEMIBOLD, COL_DANGER);
+    int py = cy + ch - 56;
+    gfx_fill_round_rect(px, py, pw, 40, 20, COL_SURFACE_HI);
+    gfx_draw_text_ellipsize(px + 18, py + 9, pw - 36, cancel_lbl, 19.0f, UI_FONT_SEMIBOLD, COL_DANGER);
 
     gfx_present();
     return true;
@@ -1385,8 +1402,8 @@ static void load_library_with_ui(bool initial_boot)
         save_resume_state();
         player_stop();
         album_art_shutdown();
-    photos_shutdown();
-    videos_shutdown();
+        photos_shutdown();
+        videos_shutdown();
         album_art_init();
     }
     y1_ipod_native_invalidate();
@@ -1399,8 +1416,13 @@ static void load_library_with_ui(bool initial_boot)
 
     bool cancelled = false;
     g_scan_last_draw_ms = 0;
-    ipod_db_load(&g_db, g_use_ipod_db != 0,
-                 g_use_ipod_db ? NULL : db_scan_progress_cb, &cancelled);
+    g_scan_start_ms = now_ms();
+    show_loading_fade_in(
+        g_use_ipod_db ? TR("Loading Library...", "라이브러리 불러오는 중...")
+                      : TR_ID(STR_SCANNING_FILES),
+        g_use_ipod_db ? "iTunesDB" : TR("Preparing database...", "데이터베이스 준비 중..."));
+    ipod_db_load_ex(&g_db, g_use_ipod_db != 0, !initial_boot,
+                    db_scan_progress_cb, &cancelled);
     free(g_fav_flags);
     g_fav_cap = g_db.track_count > 0 ? g_db.track_count : 1;
     g_fav_flags = calloc((size_t)g_fav_cap, sizeof(bool));
@@ -2168,13 +2190,25 @@ static void render_list_screen(const struct player_status *st, int ox)
 
     int total = current_list_count();
     if (total == 0) {
-        gfx_fill_round_rect(24 + ox, 110, UI_W - 48, 120, 34, COL_SURFACE);
-        const char *msg = (g_screen == SCR_BT_NEW && y1_bt_is_scanning())
+        bool bt_scan = (g_screen == SCR_BT_NEW && y1_bt_is_scanning());
+        gfx_fill_round_rect(24 + ox, bt_scan ? 94 : 110, UI_W - 48, bt_scan ? 156 : 120, 34, COL_SURFACE);
+        const char *msg = bt_scan
                           ? TR_ID(STR_SCANNING_FOR_BLUETOOTH_DEVICES)
                           : (g_screen == SCR_VIDEOS ? TR_ID(STR_NO_VIDEOS_FOUND)
                                                     : TR_ID(STR_NOTHING_HERE_YET));
+        if (bt_scan) {
+            uint64_t tnow_s = now_ms();
+            float fade = 1.0f;
+            if (g_bt_scan_start_ms > 0 && tnow_s >= g_bt_scan_start_ms) {
+                float dt = (float)(tnow_s - g_bt_scan_start_ms) / 280.0f;
+                if (dt < 0.0f) dt = 0.0f;
+                if (dt > 1.0f) dt = 1.0f;
+                fade = 1.0f - (1.0f - dt) * (1.0f - dt);
+            }
+            gfx_draw_spinner(UI_W / 2 + ox, 146, 52, COL_ACCENT, tnow_s, fade);
+        }
         int mw = gfx_text_width(msg, 23.0f, UI_FONT_SEMIBOLD);
-        gfx_draw_text((UI_W - mw) / 2 + ox, 154, msg, 23.0f, UI_FONT_SEMIBOLD, COL_TEXT_DIM);
+        gfx_draw_text((UI_W - mw) / 2 + ox, bt_scan ? 194 : 154, msg, 23.0f, UI_FONT_SEMIBOLD, COL_TEXT_DIM);
         return;
     }
 
@@ -4113,6 +4147,7 @@ static void handle_short_select(const struct player_status *st)
         else if (g_home_sel == 5) push_screen(SCR_PLAYLISTS);
         else if (g_home_sel == 6) push_screen(SCR_FAV_RATINGS);
         else if (g_home_sel == 7) {
+            show_loading_fade_in(TR("Loading Photos...", "사진 불러오는 중..."), NULL);
             photos_scan();
             if (photos_album_count() > 0) {
                 push_screen(SCR_PHOTO_ALBUMS);
@@ -4122,6 +4157,7 @@ static void handle_short_select(const struct player_status *st)
             }
         }
         else if (g_home_sel == 8) {
+            show_loading_fade_in(TR("Loading Videos...", "동영상 불러오는 중..."), NULL);
             videos_scan();
             if (g_use_ipod_db) {
                 push_screen(SCR_VIDEOS_MENU);
@@ -4163,14 +4199,17 @@ static void handle_short_select(const struct player_status *st)
         }
         else if (g_home_sel == 14) open_audiobooks();
         else if (g_home_sel == 15) {
+            show_loading_fade_in(TR("Loading Books...", "전자책 불러오는 중..."), NULL);
             book_scan();
             push_screen(SCR_BOOKS);
         }
         else if (g_home_sel == 16) {
+            show_loading_fade_in(TR("Loading Genres...", "장르 불러오는 중..."), NULL);
             genres_rebuild(&g_db);
             push_screen(SCR_GENRES);
         }
         else if (g_home_sel == 17) {
+            show_loading_fade_in(TR("Loading Years...", "연도 불러오는 중..."), NULL);
             years_rebuild(&g_db);
             push_screen(SCR_YEARS);
         }
@@ -4320,10 +4359,12 @@ static void handle_short_select(const struct player_status *st)
                     show_toast(TR_ID(STR_ALBUM_ART_WALLPAPER_OFF), 1200);
                 }
             } else if (we->is_dir) {
+                show_loading_fade_in(TR("Loading Files...", "파일 불러오는 중..."), we->name);
                 scan_picker_dir(we->path, g_screen == SCR_FONT_PICKER);
                 g_list_sel = 0; g_list_scroll = 0; g_list_scroll_anim = 0.0f;
                 item_pill_clear_scope((int)g_screen);
             } else if (g_screen == SCR_FONT_PICKER) {
+                show_loading_fade_in(TR("Applying Font...", "글꼴 적용 중..."), we->name);
                 if (gfx_set_custom_font(we->path)) {
                     show_toast(TR_ID(STR_FONT_APPLIED), 1400);
                     pop_screen();
@@ -4331,8 +4372,7 @@ static void handle_short_select(const struct player_status *st)
                     show_toast(TR_ID(STR_FAILED_TO_LOAD_FONT), 1400);
                 }
             } else {
-                show_toast(TR_ID(STR_APPLYING_WALLPAPER), 1000);
-                render_current_frame(st);
+                show_loading_fade_in(TR_ID(STR_APPLYING_WALLPAPER), we->name);
                 if (gfx_set_wallpaper_from_image(we->path)) {
                     g_wp_album_art = 0;
                     save_meui_prefs();
@@ -5588,6 +5628,7 @@ int main(void)
         /* Always update toggle switches & pills so controls visually respond in Reduce Motion */
         if (item_pill_update_all(tnow)) animating = true;
         if (sw_anim_update_all(tnow)) animating = true;
+        if (g_screen == SCR_BT_NEW && y1_bt_is_scanning()) animating = true;
         if (y1_a11y_reduce_motion()) {
             g_trans_x = 0.0f;
             g_home_scroll_anim = (float)g_home_scroll;
