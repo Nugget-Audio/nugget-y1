@@ -376,9 +376,12 @@ const struct art_bitmap *album_art_get_for_track(const struct ipod_track *tr)
 {
     if (!tr || !tr->fs_path[0]) return NULL;
 
-    /* Cache lookup by album+artist (or path if unknown album) */
+    /* Cache lookup by rb_path when iTunesDB track (prevents per-track / compilation
+     * artwork collisions on large libraries), otherwise artist::album or fs_path. */
     char key[256];
-    if (tr->album[0])
+    if (tr->rb_path[0])
+        snprintf(key, sizeof(key), "ipod:%s", tr->rb_path);
+    else if (tr->album[0])
         snprintf(key, sizeof(key), "%s::%s", tr->artist, tr->album);
     else
         snprintf(key, sizeof(key), "%s", tr->fs_path);
@@ -419,8 +422,9 @@ const struct art_bitmap *album_art_get_for_track(const struct ipod_track *tr)
         slot->has_art = true;
         return &slot->bmp;
     }
-    /* 3. Folder cover.jpg / folder.jpg */
-    if (try_folder_cover(tr->fs_path, &slot->bmp)) {
+    /* 3. Folder cover.jpg / folder.jpg (skip shared iPod_Control/Music/Fxx bins) */
+    if (!strstr(tr->fs_path, "/iPod_Control/Music/") &&
+        try_folder_cover(tr->fs_path, &slot->bmp)) {
         slot->has_art = true;
         return &slot->bmp;
     }

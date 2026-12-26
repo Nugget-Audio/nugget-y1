@@ -21,6 +21,7 @@
 static struct video_item *g_videos = NULL;
 static int g_video_count = 0;
 static int g_video_cap = 0;
+static int g_video_cat_filter = -1; /* -1 = All */
 
 static bool has_video_ext(const char *name)
 {
@@ -158,15 +159,54 @@ void videos_scan(void)
         qsort(g_videos, (size_t)g_video_count, sizeof(struct video_item), cmp_video_item);
 }
 
-int videos_count(void)
+int videos_total_count(void)
 {
     return g_video_count;
 }
 
+int videos_count_by_category(enum video_category cat)
+{
+    int cnt = 0;
+    for (int i = 0; i < g_video_count; i++) {
+        if (g_videos[i].category == cat)
+            cnt++;
+    }
+    return cnt;
+}
+
+void videos_set_category_filter(int cat_filter)
+{
+    g_video_cat_filter = cat_filter;
+}
+
+int videos_get_category_filter(void)
+{
+    return g_video_cat_filter;
+}
+
+int videos_count(void)
+{
+    if (g_video_cat_filter < 0)
+        return g_video_count;
+    return videos_count_by_category((enum video_category)g_video_cat_filter);
+}
+
 const struct video_item *videos_get(int idx)
 {
-    if (idx < 0 || idx >= g_video_count) return NULL;
-    return &g_videos[idx];
+    if (idx < 0) return NULL;
+    if (g_video_cat_filter < 0) {
+        if (idx >= g_video_count) return NULL;
+        return &g_videos[idx];
+    }
+    int cur = 0;
+    for (int i = 0; i < g_video_count; i++) {
+        if ((int)g_videos[i].category == g_video_cat_filter) {
+            if (cur == idx)
+                return &g_videos[i];
+            cur++;
+        }
+    }
+    return NULL;
 }
 
 /* =========================================================================

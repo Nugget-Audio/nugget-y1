@@ -37,6 +37,10 @@ void videos_init(void);
 void videos_shutdown(void);
 void videos_scan(void);
 int  videos_count(void);
+int  videos_total_count(void);
+int  videos_count_by_category(enum video_category cat);
+void videos_set_category_filter(int cat_filter); /* -1 = all */
+int  videos_get_category_filter(void);
 const struct video_item *videos_get(int idx);
 
 bool video_player_open(const struct video_item *item, int volume_pct);

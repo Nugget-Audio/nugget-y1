@@ -1111,9 +1111,16 @@ void y1_power_set_idle_sleep(bool allow_suspend)
         return;
     }
 
-    /* Close keyclick-owned /dev/eac BEFORE acquiring disp_pwr_mtx and dropping
-     * wakelocks so kernel AudDrv wakelock never blocks real mem suspend. */
+    /* Close keyclick-owned or lingering /dev/eac BEFORE acquiring disp_pwr_mtx and
+     * dropping wakelocks so kernel AudDrv_Suspend_Lock never blocks real mem suspend. */
     y1_sfx_release_audio();
+    if (!y1_fm_is_powered() && !y1_audio_get_transparency() && !y1_audio_rec_is_active()) {
+        if (y1_audio_is_open()) {
+            y1_audio_set_dma_running(false);
+            y1_audio_close();
+        }
+        y1_audio_wake_lock(false);
+    }
 
     pthread_mutex_lock(&disp_pwr_mtx);
     if (y1_usb_is_storage_attached() || y1_bt_is_receiver_mode() || !early_suspended) {

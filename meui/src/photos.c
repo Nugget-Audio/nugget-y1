@@ -19,6 +19,40 @@ static struct photo_item *g_photos = NULL;
 static int g_photo_count = 0;
 static int g_photo_cap = 0;
 
+struct photo_album_entry {
+    char name[96];
+    int *indices;
+    int  count;
+};
+
+static struct photo_album_entry *g_albums = NULL;
+static int g_album_count = 0;
+static int g_active_album = -1; /* -1 = All Photos */
+
+static int photo_view_to_all(int view_idx)
+{
+    if (g_active_album >= 0 && g_active_album < g_album_count) {
+        if (view_idx < 0 || view_idx >= g_albums[g_active_album].count)
+            return -1;
+        return g_albums[g_active_album].indices[view_idx];
+    }
+    if (view_idx < 0 || view_idx >= g_photo_count)
+        return -1;
+    return view_idx;
+}
+
+static void free_photo_albums(void)
+{
+    if (g_albums) {
+        for (int i = 0; i < g_album_count; i++)
+            free(g_albums[i].indices);
+        free(g_albums);
+        g_albums = NULL;
+    }
+    g_album_count = 0;
+    g_active_album = -1;
+}
+
 struct thumb_slot {
     int       photo_idx;
     uint64_t  last_use;
@@ -238,6 +272,7 @@ void photos_init(void)
 void photos_shutdown(void)
 {
     clear_caches();
+    free_photo_albums();
     free(g_photos);
     g_photos = NULL;
     g_photo_count = 0;
@@ -247,6 +282,7 @@ void photos_shutdown(void)
 void photos_scan(void)
 {
     clear_caches();
+    free_photo_albums();
     g_photo_count = 0;
     scan_photo_dir("/mnt/sdcard/Photos", 0);
     scan_photo_dir("/mnt/sdcard/iPod_Control/Photos", 0);
@@ -264,17 +300,136 @@ void photos_scan(void)
 
     if (g_photo_count > 1)
         qsort(g_photos, (size_t)g_photo_count, sizeof(struct photo_item), cmp_photo_asc);
+
+    /* Build reverse map from ipodphoto:<idx> to sorted g_photos[] index */
+    int *ipod_to_all = NULL;
+    if (ipod_cnt > 0) {
+        ipod_to_all = malloc(sizeof(int) * (size_t)ipod_cnt);
+        if (ipod_to_all) {
+            for (int i = 0; i < ipod_cnt; i++) ipod_to_all[i] = -1;
+            for (int i = 0; i < g_photo_count; i++) {
+                if (strncmp(g_photos[i].path, "ipodphoto:", 10) == 0) {
+                    int pidx = atoi(g_photos[i].path + 10);
+                    if (pidx >= 0 && pidx < ipod_cnt)
+                        ipod_to_all[pidx] = i;
+                }
+            }
+        }
+    }
+
+    /* Collect iTunes Photo Albums (excluding master "All Photos" which is always first) */
+    int ipod_ac = y1_ipod_photo_album_count();
+    int max_albums = ipod_ac + 64;
+    if (max_albums > 0) {
+        g_albums = calloc((size_t)max_albums, sizeof(struct photo_album_entry));
+    }
+    if (g_albums && ipod_to_all) {
+        for (int a = 0; a < ipod_ac && g_album_count < max_albums; a++) {
+            struct y1_ipod_photo_album_info ai;
+            if (!y1_ipod_photo_album_get_info(a, &ai) || ai.is_master || ai.photo_count <= 0)
+                continue;
+            int *idxs = malloc(sizeof(int) * (size_t)ai.photo_count);
+            if (!idxs) continue;
+            int cnt = 0;
+            for (int k = 0; k < ai.photo_count; k++) {
+                int pidx = y1_ipod_photo_album_get_photo_index(a, k);
+                if (pidx >= 0 && pidx < ipod_cnt && ipod_to_all[pidx] >= 0)
+                    idxs[cnt++] = ipod_to_all[pidx];
+            }
+            if (cnt > 0) {
+                snprintf(g_albums[g_album_count].name, sizeof(g_albums[0].name), "%s", ai.name);
+                g_albums[g_album_count].indices = idxs;
+                g_albums[g_album_count].count = cnt;
+                g_album_count++;
+            } else {
+                free(idxs);
+            }
+        }
+    }
+    free(ipod_to_all);
+
+    /* Also collect local subfolder albums under /mnt/sdcard/Photos/<Subfolder> */
+    if (g_albums) {
+        DIR *d = opendir("/mnt/sdcard/Photos");
+        if (d) {
+            struct dirent *de;
+            while ((de = readdir(d)) != NULL && g_album_count < max_albums) {
+                if (de->d_name[0] == '.') continue;
+                if (strcasecmp(de->d_name, "Thumbs") == 0) continue;
+                char prefix[320];
+                snprintf(prefix, sizeof(prefix), "/mnt/sdcard/Photos/%s/", de->d_name);
+                size_t plen = strlen(prefix);
+                int cnt = 0;
+                for (int i = 0; i < g_photo_count; i++) {
+                    if (strncmp(g_photos[i].path, prefix, plen) == 0)
+                        cnt++;
+                }
+                if (cnt > 0) {
+                    int *idxs = malloc(sizeof(int) * (size_t)cnt);
+                    if (idxs) {
+                        int k = 0;
+                        for (int i = 0; i < g_photo_count && k < cnt; i++) {
+                            if (strncmp(g_photos[i].path, prefix, plen) == 0)
+                                idxs[k++] = i;
+                        }
+                        snprintf(g_albums[g_album_count].name, sizeof(g_albums[0].name), "%.95s", de->d_name);
+                        g_albums[g_album_count].indices = idxs;
+                        g_albums[g_album_count].count = k;
+                        g_album_count++;
+                    }
+                }
+            }
+            closedir(d);
+        }
+    }
+}
+
+int photos_total_count(void)
+{
+    return g_photo_count;
+}
+
+int photos_album_count(void)
+{
+    return g_album_count;
+}
+
+const char *photos_album_name(int album_idx)
+{
+    if (album_idx < 0 || album_idx >= g_album_count) return "";
+    return g_albums[album_idx].name;
+}
+
+int photos_album_photo_count(int album_idx)
+{
+    if (album_idx < 0 || album_idx >= g_album_count) return 0;
+    return g_albums[album_idx].count;
+}
+
+void photos_select_album(int album_idx)
+{
+    if (album_idx < -1 || album_idx >= g_album_count)
+        album_idx = -1;
+    g_active_album = album_idx;
+}
+
+int photos_current_album(void)
+{
+    return g_active_album;
 }
 
 int photos_count(void)
 {
+    if (g_active_album >= 0 && g_active_album < g_album_count)
+        return g_albums[g_active_album].count;
     return g_photo_count;
 }
 
 const struct photo_item *photos_get(int idx)
 {
-    if (idx < 0 || idx >= g_photo_count) return NULL;
-    return &g_photos[idx];
+    int ai = photo_view_to_all(idx);
+    if (ai < 0) return NULL;
+    return &g_photos[ai];
 }
 
 static uint16_t *rgb888_to_rgb565_thumb_cover(const uint8_t *src, int sw, int sh, int dw, int dh)
@@ -430,7 +585,9 @@ static uint16_t *rgb565_to_rgb565_thumb_cover(const uint16_t *src, int sw, int s
 const struct photo_bitmap *photos_get_thumb(int idx)
 {
     static struct photo_bitmap ret;
-    if (idx < 0 || idx >= g_photo_count) return NULL;
+    int all_idx = photo_view_to_all(idx);
+    if (all_idx < 0) return NULL;
+    idx = all_idx;
     g_thumb_tick++;
     int lru = 0;
     for (int i = 0; i < THUMB_CACHE_SIZE; i++) {
@@ -491,7 +648,9 @@ const struct photo_bitmap *photos_get_thumb(int idx)
 
 const struct photo_bitmap *photos_get_full(int idx)
 {
-    if (idx < 0 || idx >= g_photo_count) return NULL;
+    int all_idx = photo_view_to_all(idx);
+    if (all_idx < 0) return NULL;
+    idx = all_idx;
     if (g_full_idx == idx && g_full_bmp.rgb565)
         return &g_full_bmp;
 

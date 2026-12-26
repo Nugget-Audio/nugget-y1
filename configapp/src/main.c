@@ -625,21 +625,38 @@ static void set_wheel_inertia(int v)
     save_settings_conf();
 }
 
-#define CFG_WP_MAX 256
+#define CFG_WP_MAX 4096
 struct cfg_wp_entry {
     char name[128];
     char path[384];
     bool is_dir;
     bool is_clear;
 };
-static bool                g_wp_open = false;
-static int                 g_picker_mode = 0; /* 0 = Wallpaper, 1 = Font, 2 = Boot Screen */
-static char                g_wp_dir[256] = "/mnt/sdcard";
-static struct cfg_wp_entry g_wp_items[CFG_WP_MAX];
-static int                 g_wp_count = 0;
-static int                 g_wp_sel = 0;
-static int                 g_wp_scroll = 0;
-static float               g_wp_scroll_anim = 0.0f;
+static bool                 g_wp_open = false;
+static int                  g_picker_mode = 0; /* 0 = Wallpaper, 1 = Font, 2 = Boot Screen */
+static char                 g_wp_dir[256] = "/mnt/sdcard";
+static struct cfg_wp_entry *g_wp_items = NULL;
+static int                  g_wp_count = 0;
+static int                  g_wp_cap = 0;
+static int                  g_wp_sel = 0;
+static int                  g_wp_scroll = 0;
+static float                g_wp_scroll_anim = 0.0f;
+
+static struct cfg_wp_entry *cfg_wp_push(void)
+{
+    if (g_wp_count >= CFG_WP_MAX) return NULL;
+    if (g_wp_count >= g_wp_cap) {
+        int nc = g_wp_cap > 0 ? g_wp_cap * 2 : 64;
+        if (nc > CFG_WP_MAX) nc = CFG_WP_MAX;
+        struct cfg_wp_entry *ni = realloc(g_wp_items, sizeof(*ni) * (size_t)nc);
+        if (!ni) return NULL;
+        g_wp_items = ni;
+        g_wp_cap = nc;
+    }
+    struct cfg_wp_entry *e = &g_wp_items[g_wp_count++];
+    memset(e, 0, sizeof(*e));
+    return e;
+}
 
 static int                 g_cached_cpu_mhz = 390;
 static int                 g_cached_bat_pct = 100;
@@ -845,37 +862,36 @@ static void cfg_scan_wp_dir(const char *dir)
 {
     snprintf(g_wp_dir, sizeof(g_wp_dir), "%s", dir);
     g_wp_count = 0;
-    if (g_picker_mode == 0 && gfx_has_wallpaper() && g_wp_count < CFG_WP_MAX) {
-        snprintf(g_wp_items[g_wp_count].name, sizeof(g_wp_items[0].name), "%s",
-                 TR_ID(STR_CLEAR_WALLPAPER));
-        g_wp_items[g_wp_count].path[0] = '\0';
-        g_wp_items[g_wp_count].is_dir = false;
-        g_wp_items[g_wp_count].is_clear = true;
-        g_wp_count++;
-    } else if (g_picker_mode == 1 && gfx_has_custom_font() && g_wp_count < CFG_WP_MAX) {
-        snprintf(g_wp_items[g_wp_count].name, sizeof(g_wp_items[0].name), "%s",
-                 TR_ID(STR_RESET_DEFAULT_FONT));
-        g_wp_items[g_wp_count].path[0] = '\0';
-        g_wp_items[g_wp_count].is_dir = false;
-        g_wp_items[g_wp_count].is_clear = true;
-        g_wp_count++;
-    } else if (g_picker_mode == 2 && gfx_has_boot_screen() && g_wp_count < CFG_WP_MAX) {
-        snprintf(g_wp_items[g_wp_count].name, sizeof(g_wp_items[0].name), "%s",
-                 g_cfg.lang ? "기본 부팅 화면 복원" : "Reset Default Boot Screen");
-        g_wp_items[g_wp_count].path[0] = '\0';
-        g_wp_items[g_wp_count].is_dir = false;
-        g_wp_items[g_wp_count].is_clear = true;
-        g_wp_count++;
+    if (g_picker_mode == 0 && gfx_has_wallpaper()) {
+        struct cfg_wp_entry *e = cfg_wp_push();
+        if (e) {
+            snprintf(e->name, sizeof(e->name), "%s", TR_ID(STR_CLEAR_WALLPAPER));
+            e->is_clear = true;
+        }
+    } else if (g_picker_mode == 1 && gfx_has_custom_font()) {
+        struct cfg_wp_entry *e = cfg_wp_push();
+        if (e) {
+            snprintf(e->name, sizeof(e->name), "%s", TR_ID(STR_RESET_DEFAULT_FONT));
+            e->is_clear = true;
+        }
+    } else if (g_picker_mode == 2 && gfx_has_boot_screen()) {
+        struct cfg_wp_entry *e = cfg_wp_push();
+        if (e) {
+            snprintf(e->name, sizeof(e->name), "%s",
+                     g_cfg.lang ? "기본 부팅 화면 복원" : "Reset Default Boot Screen");
+            e->is_clear = true;
+        }
     }
-    if (strcmp(g_wp_dir, "/mnt/sdcard") != 0 && g_wp_count < CFG_WP_MAX) {
-        snprintf(g_wp_items[g_wp_count].name, sizeof(g_wp_items[0].name), "..");
-        snprintf(g_wp_items[g_wp_count].path, sizeof(g_wp_items[0].path), "%s", g_wp_dir);
-        char *sl = strrchr(g_wp_items[g_wp_count].path, '/');
-        if (sl && sl != g_wp_items[g_wp_count].path) *sl = '\0';
-        else snprintf(g_wp_items[g_wp_count].path, sizeof(g_wp_items[0].path), "/mnt/sdcard");
-        g_wp_items[g_wp_count].is_dir = true;
-        g_wp_items[g_wp_count].is_clear = false;
-        g_wp_count++;
+    if (strcmp(g_wp_dir, "/mnt/sdcard") != 0) {
+        struct cfg_wp_entry *e = cfg_wp_push();
+        if (e) {
+            snprintf(e->name, sizeof(e->name), "..");
+            snprintf(e->path, sizeof(e->path), "%s", g_wp_dir);
+            char *sl = strrchr(e->path, '/');
+            if (sl && sl != e->path) *sl = '\0';
+            else snprintf(e->path, sizeof(e->path), "/mnt/sdcard");
+            e->is_dir = true;
+        }
     }
     int sort_start = g_wp_count;
     DIR *d = opendir(g_wp_dir);
@@ -889,11 +905,11 @@ static void cfg_scan_wp_dir(const char *dir)
         if (stat(full, &st) != 0) continue;
         bool match = (g_picker_mode == 1) ? cfg_has_font_ext(de->d_name) : cfg_has_image_ext(de->d_name);
         if (S_ISDIR(st.st_mode) || (S_ISREG(st.st_mode) && match)) {
-            snprintf(g_wp_items[g_wp_count].name, sizeof(g_wp_items[0].name), "%.127s", de->d_name);
-            snprintf(g_wp_items[g_wp_count].path, sizeof(g_wp_items[0].path), "%.383s", full);
-            g_wp_items[g_wp_count].is_dir = S_ISDIR(st.st_mode);
-            g_wp_items[g_wp_count].is_clear = false;
-            g_wp_count++;
+            struct cfg_wp_entry *e = cfg_wp_push();
+            if (!e) break;
+            snprintf(e->name, sizeof(e->name), "%.127s", de->d_name);
+            snprintf(e->path, sizeof(e->path), "%.383s", full);
+            e->is_dir = S_ISDIR(st.st_mode);
         }
     }
     closedir(d);
@@ -4241,11 +4257,30 @@ static bool sa_host_modal_confirm(const char *title, const char *body,
 static void sa_host_view_text(const char *title, const char *text)
 {
     if (!text) return;
-    const char *lines[512];
-    int lens[512];
+    int cap = 256;
+    const char **lines = malloc(sizeof(*lines) * (size_t)cap);
+    int *lens = malloc(sizeof(*lens) * (size_t)cap);
+    if (!lines || !lens) {
+        free(lines);
+        free(lens);
+        return;
+    }
     int nlines = 0;
     const char *p = text;
-    while (*p && nlines < 512) {
+    while (*p && nlines < 16384) {
+        if (nlines >= cap) {
+            int nc = cap * 2;
+            const char **nl_arr = realloc(lines, sizeof(*lines) * (size_t)nc);
+            int *ln_arr = realloc(lens, sizeof(*lens) * (size_t)nc);
+            if (!nl_arr || !ln_arr) {
+                if (nl_arr) lines = nl_arr;
+                if (ln_arr) lens = ln_arr;
+                break;
+            }
+            lines = nl_arr;
+            lens = ln_arr;
+            cap = nc;
+        }
         lines[nlines] = p;
         const char *nl = strchr(p, '\n');
         int len = nl ? (int)(nl - p) : (int)strlen(p);
@@ -4282,6 +4317,8 @@ static void sa_host_view_text(const char *title, const char *text)
         else if (btn == Y1_BTN_SCROLL_BACK) { if (scroll > 0) scroll--; }
         else if (btn == Y1_BTN_MENU) break;
     }
+    free(lines);
+    free(lens);
 }
 
 static void sa_host_view_image(const char *title, const char *image_path)

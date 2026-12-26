@@ -1890,3 +1890,150 @@ bool gfx_draw_image_fit(const char *path, int x, int y, int w, int h)
     stbi_image_free(rgba);
     return true;
 }
+
+/* Exact cubic-bezier(0.65, 0, 0.35, 1) from splash-spinner(2).svg */
+static float spinner_bezier(float x)
+{
+    if (x <= 0.0f) return 0.0f;
+    if (x >= 1.0f) return 1.0f;
+    float t = x;
+    for (int i = 0; i < 5; i++) {
+        float u = 1.0f - t;
+        float bx = 3.0f * u * u * t * 0.65f + 3.0f * u * t * t * 0.35f + t * t * t;
+        float dx = 3.0f * u * u * 0.65f + 6.0f * u * t * (0.35f - 0.65f) + 3.0f * t * t * (1.0f - 0.35f);
+        if (fabsf(dx) < 1e-5f) break;
+        t -= (bx - x) / dx;
+        if (t < 0.0f) t = 0.0f;
+        if (t > 1.0f) t = 1.0f;
+    }
+    return t * t * (3.0f - 2.0f * t);
+}
+
+void gfx_draw_spinner(int cx, int cy, int size_px, uint32_t color, uint64_t now_ms, float alpha)
+{
+    if (size_px <= 4 || alpha <= 0.005f) return;
+    if (alpha > 1.0f) alpha = 1.0f;
+    float s = (float)size_px / 64.0f;
+    const float kPi = 3.14159265358979f;
+
+    /* Outer rotation: 3.2s linear infinite */
+    float outer_rad = (float)((double)(now_ms % 3200ULL) / 3200.0) * 2.0f * kPi;
+
+    /* Inner cycle: 2.4s cubic-bezier(0.65, 0, 0.35, 1) infinite */
+    float phase = (float)((double)(now_ms % 2400ULL) / 2400.0);
+    float grow = 0.0f, spin_rad = 0.0f;
+    if (phase < 0.25f) {
+        grow = 0.0f;
+        spin_rad = 0.0f;
+    } else if (phase < 0.50f) {
+        float e = spinner_bezier((phase - 0.25f) * 4.0f);
+        grow = e;
+        spin_rad = kPi * e;
+    } else if (phase < 0.75f) {
+        grow = 1.0f;
+        spin_rad = kPi;
+    } else {
+        float e = spinner_bezier((phase - 0.75f) * 4.0f);
+        grow = 1.0f - e;
+        spin_rad = kPi + kPi * e;
+    }
+
+    float orbit_r = 18.5f * s;
+    float half_l  = 5.5f * grow * s;
+    float cap_r   = 1.8f * s;
+    if (cap_r < 0.9f) cap_r = 0.9f;
+
+    uint32_t src_rb = color & 0x00FF00FFU;
+    uint32_t src_g  = color & 0x0000FF00U;
+
+    for (int k = 0; k < 8; k++) {
+        float a = outer_rad + (float)k * (kPi * 0.25f);
+        float sx = (float)cx + cosf(a) * orbit_r;
+        float sy = (float)cy + sinf(a) * orbit_r;
+        float theta = a + spin_rad;
+        float ux = cosf(theta), uy = sinf(theta);
+        float ax = sx - ux * half_l, ay = sy - uy * half_l;
+        float bx = sx + ux * half_l, by = sy + uy * half_l;
+        float abx = bx - ax, aby = by - ay;
+        float ab2 = abx * abx + aby * aby;
+
+        float pad = cap_r + 1.2f;
+        int x0 = (int)floorf(fminf(ax, bx) - pad);
+        int x1 = (int)ceilf(fmaxf(ax, bx) + pad);
+        int y0 = (int)floorf(fminf(ay, by) - pad);
+        int y1 = (int)ceilf(fmaxf(ay, by) + pad);
+        if (x0 < g_clip_x0) x0 = g_clip_x0;
+        if (x1 > g_clip_x1) x1 = g_clip_x1;
+        if (y0 < g_clip_y0) y0 = g_clip_y0;
+        if (y1 > g_clip_y1) y1 = g_clip_y1;
+        if (x0 >= x1 || y0 >= y1) continue;
+
+        for (int py = y0; py < y1; py++) {
+            float fy = (float)py + 0.5f;
+            uint32_t *row = fb + py * UI_W;
+            for (int px = x0; px < x1; px++) {
+                float fx = (float)px + 0.5f;
+                float apx = fx - ax, apy = fy - ay;
+                float proj = (ab2 > 1e-6f) ? ((apx * abx + apy * aby) / ab2) : 0.0f;
+                if (proj < 0.0f) proj = 0.0f;
+                else if (proj > 1.0f) proj = 1.0f;
+                float dx = apx - abx * proj;
+                float dy = apy - aby * proj;
+                float dist = sqrtf(dx * dx + dy * dy);
+                float cov = cap_r + 0.5f - dist;
+                if (cov <= 0.0f) continue;
+                if (cov > 1.0f) cov = 1.0f;
+                uint32_t a8 = (uint32_t)(cov * alpha * 255.0f + 0.5f);
+                if (a8 == 0) continue;
+                if (a8 >= 255) {
+                    row[px] = 0xFF000000U | src_rb | src_g;
+                } else {
+                    uint32_t dp = row[px];
+                    uint32_t ia = 256U - a8;
+                    uint32_t rb = ((src_rb * a8 + (dp & 0x00FF00FFU) * ia) >> 8) & 0x00FF00FFU;
+                    uint32_t g  = ((src_g  * a8 + (dp & 0x0000FF00U) * ia) >> 8) & 0x0000FF00U;
+                    row[px] = 0xFF000000U | rb | g;
+                }
+            }
+        }
+    }
+}
+
+void gfx_draw_loading_overlay(const char *title, const char *subtitle, uint64_t start_ms, uint64_t now_ms)
+{
+    float dt = (now_ms >= start_ms) ? ((float)(now_ms - start_ms) / 280.0f) : 1.0f;
+    if (dt < 0.0f) dt = 0.0f;
+    if (dt > 1.0f) dt = 1.0f;
+    float alpha = 1.0f - (1.0f - dt) * (1.0f - dt);
+    uint32_t dim_a = (uint32_t)(alpha * 135.0f + 0.5f);
+    if (dim_a > 0)
+        gfx_fill_rect(0, 0, UI_W, UI_H, (dim_a << 24));
+
+    int cw = 320;
+    int ch = (subtitle && subtitle[0]) ? 168 : 138;
+    int cx = (UI_W - cw) / 2;
+    int cy = (UI_H - ch) / 2;
+    uint32_t card_a = (uint32_t)(alpha * 245.0f + 0.5f);
+    if (card_a > 255) card_a = 255;
+    gfx_fill_round_rect(cx, cy, cw, ch, 28, (card_a << 24) | (COL_MODAL_BG & 0x00FFFFFFU));
+    gfx_stroke_round_rect(cx, cy, cw, ch, 28, 2, (card_a << 24) | (COL_MODAL_BORDER & 0x00FFFFFFU));
+
+    gfx_draw_spinner(UI_W / 2, cy + 50, 52, COL_TEXT, now_ms, alpha);
+
+    uint32_t ta = (uint32_t)(alpha * 255.0f + 0.5f);
+    if (ta > 255) ta = 255;
+    if (title && title[0] && ta > 4) {
+        int tw = gfx_text_width(title, 21.0f, UI_FONT_SEMIBOLD);
+        int tx = cx + (cw - tw) / 2;
+        if (tx < cx + 16) tx = cx + 16;
+        gfx_draw_text_ellipsize(tx, cy + 88, cw - 32, title, 21.0f, UI_FONT_SEMIBOLD,
+                                (ta << 24) | (COL_TEXT & 0x00FFFFFFU));
+    }
+    if (subtitle && subtitle[0] && ta > 4) {
+        int sw = gfx_text_width(subtitle, 16.0f, UI_FONT_REGULAR);
+        int sx = cx + (cw - sw) / 2;
+        if (sx < cx + 16) sx = cx + 16;
+        gfx_draw_text_ellipsize(sx, cy + 120, cw - 32, subtitle, 16.0f, UI_FONT_REGULAR,
+                                (ta << 24) | (COL_TEXT_DIM & 0x00FFFFFFU));
+    }
+}

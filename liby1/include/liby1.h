@@ -457,9 +457,18 @@ struct y1_ipod_photo_info {
     char     name[64];
 };
 
+struct y1_ipod_photo_album_info {
+    char     name[96];
+    int      photo_count;
+    bool     is_master;
+};
+
 int  y1_ipod_photo_count(void);
 bool y1_ipod_photo_get_info(int idx, struct y1_ipod_photo_info *out);
 bool y1_ipod_photo_load_rgb565(int idx, uint16_t **out_rgb565, int *out_w, int *out_h);
+int  y1_ipod_photo_album_count(void);
+bool y1_ipod_photo_album_get_info(int album_idx, struct y1_ipod_photo_album_info *out);
+int  y1_ipod_photo_album_get_photo_index(int album_idx, int item_idx);
 
 /* =========================================================================
  * 9. Bluetooth (MT6572 CONNSYS /dev/stpwmt & /dev/stpbt)

@@ -7,7 +7,10 @@
 #include <string.h>
 #include <ctype.h>
 #include <dirent.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <iconv.h>
 
 #define STR_SLAB_CAP (256 * 1024)
@@ -935,8 +938,10 @@ void ipod_db_init(struct ipod_db *db)
 void ipod_db_free(struct ipod_db *db)
 {
     free(db->tracks);
-    free(db->artists);
-    free(db->albums);
+    if (!db->groups_mmapped) {
+        free(db->artists);
+        free(db->albums);
+    }
     for (int i = 0; i < db->playlist_count; i++)
         free(db->playlists[i].track_indices);
     struct ipod_str_slab *s = db->str_slabs;
@@ -945,6 +950,8 @@ void ipod_db_free(struct ipod_db *db)
         free(s);
         s = nx;
     }
+    if (db->mmap_base && db->mmap_size > 0)
+        munmap(db->mmap_base, db->mmap_size);
     memset(db, 0, sizeof(*db));
 }
 
@@ -1279,22 +1286,379 @@ static bool load_itunesdb_stream(struct ipod_db *db, FILE *f, const char *db_pat
     return db->track_count > 0;
 }
 
-bool ipod_db_load(struct ipod_db *db, bool use_ipod_db, ipod_db_progress_cb cb, void *user)
+/* =========================================================================
+ * Persistent Disk-Backed File DB Cache (/mnt/sdcard/.system/file_db.bin)
+ * Stores scanned file metadata on disk and mmaps string pool + group tables
+ * read-only so large libraries don't exhaust RAM or rescan on every boot.
+ * ========================================================================= */
+#define FILE_DB_PATH     "/mnt/sdcard/.system/file_db.bin"
+#define FILE_DB_TMP_PATH "/mnt/sdcard/.system/file_db.bin.tmp"
+#define FILE_DB_MAGIC    0x31424446U /* "FDB1" */
+#define FILE_DB_VERSION  1U
+
+struct file_db_header {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t track_count;
+    uint32_t artist_count;
+    uint32_t album_count;
+    uint32_t reserved;
+    int64_t  music_mtime;
+    int64_t  sdcard_mtime;
+    uint64_t tracks_offset;
+    uint64_t artists_offset;
+    uint64_t albums_offset;
+    uint64_t strings_offset;
+    uint64_t strings_size;
+    uint64_t total_size;
+};
+
+struct file_db_track_disk {
+    uint32_t track_id;
+    uint32_t title_off;
+    uint32_t artist_off;
+    uint32_t album_off;
+    uint32_t genre_off;
+    uint32_t fs_path_off;
+    uint32_t rb_path_off;
+    uint32_t duration_ms;
+    uint16_t track_num;
+    uint16_t year;
+    uint8_t  rating;
+    uint8_t  flags;
+    uint16_t reserved;
+    uint32_t play_count;
+    uint32_t last_played_mac;
+    uint32_t skip_count;
+    uint32_t last_skipped_mac;
+    uint32_t bookmark_ms;
+};
+
+struct fdb_str_pool {
+    char    *buf;
+    size_t   used;
+    size_t   cap;
+    uint32_t *ht_off;
+    uint32_t *ht_hash;
+    size_t   ht_cap;
+    size_t   ht_used;
+};
+
+static uint32_t fdb_hash_str(const char *s)
+{
+    uint32_t h = 2166136261U;
+    while (*s) {
+        h ^= (uint8_t)*s++;
+        h *= 16777619U;
+    }
+    return h ? h : 1U;
+}
+
+static bool fdb_pool_init(struct fdb_str_pool *p)
+{
+    memset(p, 0, sizeof(*p));
+    p->cap = 65536;
+    p->buf = malloc(p->cap);
+    p->ht_cap = 4096;
+    p->ht_off = calloc(p->ht_cap, sizeof(uint32_t));
+    p->ht_hash = calloc(p->ht_cap, sizeof(uint32_t));
+    if (!p->buf || !p->ht_off || !p->ht_hash) {
+        free(p->buf); free(p->ht_off); free(p->ht_hash);
+        memset(p, 0, sizeof(*p));
+        return false;
+    }
+    p->buf[0] = '\0';
+    p->used = 1;
+    return true;
+}
+
+static void fdb_pool_free(struct fdb_str_pool *p)
+{
+    free(p->buf);
+    free(p->ht_off);
+    free(p->ht_hash);
+    memset(p, 0, sizeof(*p));
+}
+
+static bool fdb_pool_rehash(struct fdb_str_pool *p, size_t new_cap)
+{
+    uint32_t *no = calloc(new_cap, sizeof(uint32_t));
+    uint32_t *nh = calloc(new_cap, sizeof(uint32_t));
+    if (!no || !nh) { free(no); free(nh); return false; }
+    size_t mask = new_cap - 1;
+    for (size_t i = 0; i < p->ht_cap; i++) {
+        if (!p->ht_hash[i]) continue;
+        size_t slot = p->ht_hash[i] & mask;
+        while (nh[slot]) slot = (slot + 1) & mask;
+        nh[slot] = p->ht_hash[i];
+        no[slot] = p->ht_off[i];
+    }
+    free(p->ht_off);
+    free(p->ht_hash);
+    p->ht_off = no;
+    p->ht_hash = nh;
+    p->ht_cap = new_cap;
+    return true;
+}
+
+static uint32_t fdb_pool_intern(struct fdb_str_pool *p, const char *s, bool dedup)
+{
+    if (!s || !s[0]) return 0;
+    size_t len = strlen(s) + 1;
+    uint32_t h = 0;
+    if (dedup) {
+        if ((p->ht_used + 1) * 10 >= p->ht_cap * 7)
+            fdb_pool_rehash(p, p->ht_cap * 2);
+        h = fdb_hash_str(s);
+        size_t mask = p->ht_cap - 1;
+        size_t slot = h & mask;
+        while (p->ht_hash[slot]) {
+            if (p->ht_hash[slot] == h && strcmp(p->buf + p->ht_off[slot], s) == 0)
+                return p->ht_off[slot];
+            slot = (slot + 1) & mask;
+        }
+        if (p->used + len > p->cap) {
+            size_t nc = p->cap * 2;
+            while (nc < p->used + len) nc *= 2;
+            char *nb = realloc(p->buf, nc);
+            if (!nb) return 0;
+            p->buf = nb;
+            p->cap = nc;
+        }
+        uint32_t off = (uint32_t)p->used;
+        memcpy(p->buf + off, s, len);
+        p->used += len;
+        p->ht_hash[slot] = h;
+        p->ht_off[slot] = off;
+        p->ht_used++;
+        return off;
+    }
+    if (p->used + len > p->cap) {
+        size_t nc = p->cap * 2;
+        while (nc < p->used + len) nc *= 2;
+        char *nb = realloc(p->buf, nc);
+        if (!nb) return 0;
+        p->buf = nb;
+        p->cap = nc;
+    }
+    uint32_t off = (uint32_t)p->used;
+    memcpy(p->buf + off, s, len);
+    p->used += len;
+    return off;
+}
+
+static int64_t get_dir_mtime(const char *path)
+{
+    struct stat st;
+    if (stat(path, &st) != 0) return 0;
+    return (int64_t)st.st_mtime;
+}
+
+static bool file_db_save(const struct ipod_db *db)
+{
+    if (!db || db->track_count <= 0) return false;
+    mkdir("/mnt/sdcard/.system", 0755);
+
+    struct fdb_str_pool pool;
+    if (!fdb_pool_init(&pool)) return false;
+
+    struct file_db_track_disk *dtracks = calloc((size_t)db->track_count, sizeof(*dtracks));
+    if (!dtracks) {
+        fdb_pool_free(&pool);
+        return false;
+    }
+
+    for (int i = 0; i < db->track_count; i++) {
+        const struct ipod_track *t = &db->tracks[i];
+        struct file_db_track_disk *d = &dtracks[i];
+        d->track_id         = t->track_id;
+        d->title_off        = fdb_pool_intern(&pool, t->title, false);
+        d->artist_off       = fdb_pool_intern(&pool, t->artist, true);
+        d->album_off        = fdb_pool_intern(&pool, t->album, true);
+        d->genre_off        = fdb_pool_intern(&pool, t->genre, true);
+        d->fs_path_off      = fdb_pool_intern(&pool, t->fs_path, false);
+        d->rb_path_off      = fdb_pool_intern(&pool, t->rb_path, false);
+        d->duration_ms      = t->duration_ms;
+        d->track_num        = t->track_num;
+        d->year             = t->year;
+        d->rating           = t->rating;
+        d->flags            = t->is_favorite ? 1U : 0U;
+        d->play_count       = t->play_count;
+        d->last_played_mac  = t->last_played_mac;
+        d->skip_count       = t->skip_count;
+        d->last_skipped_mac = t->last_skipped_mac;
+        d->bookmark_ms      = t->bookmark_ms;
+    }
+
+    struct file_db_header hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic          = FILE_DB_MAGIC;
+    hdr.version        = FILE_DB_VERSION;
+    hdr.track_count    = (uint32_t)db->track_count;
+    hdr.artist_count   = (uint32_t)db->artist_count;
+    hdr.album_count    = (uint32_t)db->album_count;
+    hdr.music_mtime    = get_dir_mtime("/mnt/sdcard/Music");
+    hdr.sdcard_mtime   = get_dir_mtime("/mnt/sdcard");
+    hdr.tracks_offset  = sizeof(hdr);
+    hdr.artists_offset = hdr.tracks_offset + (uint64_t)hdr.track_count * sizeof(struct file_db_track_disk);
+    hdr.albums_offset  = hdr.artists_offset + (uint64_t)hdr.artist_count * sizeof(struct ipod_group);
+    hdr.strings_offset = hdr.albums_offset + (uint64_t)hdr.album_count * sizeof(struct ipod_group);
+    hdr.strings_size   = (uint64_t)pool.used;
+    hdr.total_size     = hdr.strings_offset + hdr.strings_size;
+
+    FILE *f = fopen(FILE_DB_TMP_PATH, "wb");
+    if (!f) {
+        free(dtracks);
+        fdb_pool_free(&pool);
+        return false;
+    }
+
+    bool ok = true;
+    if (fwrite(&hdr, 1, sizeof(hdr), f) != sizeof(hdr)) ok = false;
+    if (ok && hdr.track_count > 0 &&
+        fwrite(dtracks, sizeof(*dtracks), hdr.track_count, f) != hdr.track_count) ok = false;
+    if (ok && hdr.artist_count > 0 &&
+        fwrite(db->artists, sizeof(struct ipod_group), hdr.artist_count, f) != hdr.artist_count) ok = false;
+    if (ok && hdr.album_count > 0 &&
+        fwrite(db->albums, sizeof(struct ipod_group), hdr.album_count, f) != hdr.album_count) ok = false;
+    if (ok && pool.used > 0 &&
+        fwrite(pool.buf, 1, pool.used, f) != pool.used) ok = false;
+    if (ok && fflush(f) != 0) ok = false;
+    if (ok) fsync(fileno(f));
+    fclose(f);
+
+    free(dtracks);
+    fdb_pool_free(&pool);
+
+    if (!ok) {
+        unlink(FILE_DB_TMP_PATH);
+        return false;
+    }
+    if (rename(FILE_DB_TMP_PATH, FILE_DB_PATH) != 0) {
+        unlink(FILE_DB_TMP_PATH);
+        return false;
+    }
+    return true;
+}
+
+static const char *fdb_str_at(const char *pool, uint64_t pool_sz, uint32_t off)
+{
+    if (!pool || off >= pool_sz) return "";
+    return pool + off;
+}
+
+static bool file_db_load_mmap(struct ipod_db *db, bool check_mtime)
+{
+    int fd = open(FILE_DB_PATH, O_RDONLY);
+    if (fd < 0) return false;
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(struct file_db_header)) {
+        close(fd);
+        return false;
+    }
+    size_t fsz = (size_t)st.st_size;
+    void *base = mmap(NULL, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (base == MAP_FAILED) return false;
+
+    const struct file_db_header *hdr = (const struct file_db_header *)base;
+    if (hdr->magic != FILE_DB_MAGIC || hdr->version != FILE_DB_VERSION ||
+        hdr->total_size != (uint64_t)fsz ||
+        hdr->track_count == 0 || hdr->track_count > DB_MAX_TRACKS ||
+        hdr->artist_count > DB_MAX_GROUPS || hdr->album_count > DB_MAX_GROUPS ||
+        hdr->strings_size == 0 ||
+        hdr->tracks_offset + (uint64_t)hdr->track_count * sizeof(struct file_db_track_disk) > hdr->total_size ||
+        hdr->artists_offset + (uint64_t)hdr->artist_count * sizeof(struct ipod_group) > hdr->total_size ||
+        hdr->albums_offset + (uint64_t)hdr->album_count * sizeof(struct ipod_group) > hdr->total_size ||
+        hdr->strings_offset + hdr->strings_size > hdr->total_size) {
+        munmap(base, fsz);
+        return false;
+    }
+
+    const char *str_pool = (const char *)base + hdr->strings_offset;
+    if (str_pool[hdr->strings_size - 1] != '\0') {
+        munmap(base, fsz);
+        return false;
+    }
+
+    if (check_mtime) {
+        int64_t cur_music = get_dir_mtime("/mnt/sdcard/Music");
+        if (cur_music != hdr->music_mtime) {
+            munmap(base, fsz);
+            return false;
+        }
+    }
+
+    struct ipod_track *tracks = calloc((size_t)hdr->track_count, sizeof(struct ipod_track));
+    if (!tracks) {
+        munmap(base, fsz);
+        return false;
+    }
+
+    const struct file_db_track_disk *dtracks =
+        (const struct file_db_track_disk *)((const uint8_t *)base + hdr->tracks_offset);
+    for (uint32_t i = 0; i < hdr->track_count; i++) {
+        const struct file_db_track_disk *d = &dtracks[i];
+        struct ipod_track *t = &tracks[i];
+        t->track_id         = d->track_id;
+        t->title            = fdb_str_at(str_pool, hdr->strings_size, d->title_off);
+        t->artist           = fdb_str_at(str_pool, hdr->strings_size, d->artist_off);
+        t->album            = fdb_str_at(str_pool, hdr->strings_size, d->album_off);
+        t->genre            = fdb_str_at(str_pool, hdr->strings_size, d->genre_off);
+        t->fs_path          = fdb_str_at(str_pool, hdr->strings_size, d->fs_path_off);
+        t->rb_path          = fdb_str_at(str_pool, hdr->strings_size, d->rb_path_off);
+        t->duration_ms      = d->duration_ms;
+        t->track_num        = d->track_num;
+        t->year             = d->year;
+        t->rating           = d->rating;
+        t->is_favorite      = (d->flags & 1U) != 0;
+        t->play_count       = d->play_count;
+        t->last_played_mac  = d->last_played_mac;
+        t->skip_count       = d->skip_count;
+        t->last_skipped_mac = d->last_skipped_mac;
+        t->bookmark_ms      = d->bookmark_ms;
+    }
+
+    ipod_db_free(db);
+    db->tracks         = tracks;
+    db->track_count    = (int)hdr->track_count;
+    db->track_cap      = (int)hdr->track_count;
+    db->artists        = hdr->artist_count ? (struct ipod_group *)((uint8_t *)base + hdr->artists_offset) : NULL;
+    db->artist_count   = (int)hdr->artist_count;
+    db->albums         = hdr->album_count ? (struct ipod_group *)((uint8_t *)base + hdr->albums_offset) : NULL;
+    db->album_count    = (int)hdr->album_count;
+    db->mmap_base      = base;
+    db->mmap_size      = fsz;
+    db->groups_mmapped = true;
+    db->from_itunesdb  = false;
+    return true;
+}
+
+bool ipod_db_load_ex(struct ipod_db *db, bool use_ipod_db, bool force_rescan, ipod_db_progress_cb cb, void *user)
 {
     ipod_db_free(db);
-    if (!ensure_track_cap(db, 2048)) return false;
-
-    struct scan_ctx sctx = { .cb = cb, .user = user, .dirs_scanned = 0, .cancelled = false };
 
     if (!use_ipod_db) {
+        if (!force_rescan && file_db_load_mmap(db, true))
+            return true;
+        if (!ensure_track_cap(db, 2048)) return false;
+        struct scan_ctx sctx = { .cb = cb, .user = user, .dirs_scanned = 0, .cancelled = false };
         scan_dir_mp3(db, "/mnt/sdcard/Music", 0, false, &sctx);
         if (!sctx.cancelled)
             scan_dir_mp3(db, "/mnt/sdcard", 0, true, &sctx);
         if (db->track_count > 1)
             qsort(db->tracks, (size_t)db->track_count, sizeof(struct ipod_track), cmp_track);
         build_groups(db);
+        if (!sctx.cancelled && db->track_count > 0 && file_db_save(db)) {
+            /* Reload via read-only mmap so heap string slabs & group copies are freed immediately */
+            file_db_load_mmap(db, false);
+        }
         return db->track_count > 0;
     }
+
+    if (cb) cb(0, 0, "iTunesDB", user);
+    if (!ensure_track_cap(db, 2048)) return false;
 
     const char *db_paths[] = {
         "/mnt/sdcard/iPod_Control/iTunes/iTunesDB",
@@ -1311,13 +1675,25 @@ bool ipod_db_load(struct ipod_db *db, bool use_ipod_db, ipod_db_progress_cb cb, 
     }
 
     if (db->track_count == 0) {
+        if (!force_rescan && file_db_load_mmap(db, true))
+            return true;
+        struct scan_ctx sctx = { .cb = cb, .user = user, .dirs_scanned = 0, .cancelled = false };
         scan_dir_mp3(db, "/mnt/sdcard/iPod_Control/Music", 0, false, &sctx);
         if (!sctx.cancelled)
             scan_dir_mp3(db, "/mnt/sdcard/Music", 0, false, &sctx);
         if (db->track_count > 1)
             qsort(db->tracks, (size_t)db->track_count, sizeof(struct ipod_track), cmp_track);
+        build_groups(db);
+        if (!sctx.cancelled && db->track_count > 0 && file_db_save(db))
+            file_db_load_mmap(db, false);
+        return db->track_count > 0;
     }
 
     build_groups(db);
     return db->track_count > 0;
+}
+
+bool ipod_db_load(struct ipod_db *db, bool use_ipod_db, ipod_db_progress_cb cb, void *user)
+{
+    return ipod_db_load_ex(db, use_ipod_db, false, cb, user);
 }

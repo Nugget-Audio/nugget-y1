@@ -743,6 +743,7 @@ struct itdb_track {
     uint16_t tracknum;
     uint16_t discnum;
     uint8_t  rating_ipod;  /* 0..100 */
+    uint8_t  artwork_flag; /* 1=has artwork, 2=no artwork, 0=unknown */
     uint8_t  played_mark;
     bool     is_video;
     bool     is_favorite;
@@ -992,6 +993,8 @@ static bool parse_itunesdb(const uint8_t *buf, size_t sz,
             tr->skipcount = rd32le(mhit + 0x98);
             tr->lastskipped_mac = rd32le(mhit + 0xa0);
         }
+        if (hlen >= 168)
+            tr->artwork_flag = mhit[164];
         if (hlen >= 180)
             tr->played_mark = mhit[0xb2];
         if (hlen >= 212)
@@ -1092,6 +1095,11 @@ struct art_slot {
     char     ithmb_rel[64];
 };
 
+struct art_dbid_map {
+    uint64_t song_dbid;
+    int      slot_idx;
+};
+
 static int cmp_art_id(const void *a, const void *b)
 {
     const struct art_slot *sa = (const struct art_slot *)a;
@@ -1100,6 +1108,18 @@ static int cmp_art_id(const void *a, const void *b)
     if (sa->art_id > sb->art_id) return 1;
     return 0;
 }
+
+static int cmp_art_dbid(const void *a, const void *b)
+{
+    const struct art_dbid_map *da = (const struct art_dbid_map *)a;
+    const struct art_dbid_map *db = (const struct art_dbid_map *)b;
+    if (da->song_dbid < db->song_dbid) return -1;
+    if (da->song_dbid > db->song_dbid) return 1;
+    return 0;
+}
+
+static struct art_dbid_map *g_art_by_dbid = NULL;
+static int g_art_by_dbid_count = 0;
 
 static const struct art_slot *find_art_slot(const struct art_slot *slots, int count,
                                             uint32_t art_id, uint64_t song_dbid)
@@ -1116,10 +1136,23 @@ static const struct art_slot *find_art_slot(const struct art_slot *slots, int co
                 hi = mid - 1;
         }
     }
-    if (song_dbid != 0) {
-        for (int i = 0; i < count; i++) {
-            if (slots[i].song_dbid == song_dbid)
-                return &slots[i];
+    if (song_dbid != 0 && count > 0) {
+        if (g_art_by_dbid && g_art_by_dbid_count == count) {
+            int lo = 0, hi = g_art_by_dbid_count - 1;
+            while (lo <= hi) {
+                int mid = lo + (hi - lo) / 2;
+                if (g_art_by_dbid[mid].song_dbid == song_dbid)
+                    return &slots[g_art_by_dbid[mid].slot_idx];
+                if (g_art_by_dbid[mid].song_dbid < song_dbid)
+                    lo = mid + 1;
+                else
+                    hi = mid - 1;
+            }
+        } else {
+            for (int i = 0; i < count; i++) {
+                if (slots[i].song_dbid == song_dbid)
+                    return &slots[i];
+            }
         }
     }
     return NULL;
@@ -1206,7 +1239,7 @@ static struct art_slot *parse_artwork_db(int *out_count)
                 break;
             uint32_t mhdr = rd32le(mhod + 4);
             uint32_t mtotal = rd32le(mhod + 8);
-            uint32_t mtype = rd32le(mhod + 12);
+            uint16_t mtype = rd16le(mhod + 12);
             if (mtotal == 0 || mpos + mtotal > itotal || mhdr > mtotal)
                 break;
 
@@ -1233,7 +1266,7 @@ static struct art_slot *parse_artwork_db(int *out_count)
                             if (memcmp(fm, "mhod", 4) != 0)
                                 break;
                             uint32_t ftotal = rd32le(fm + 8);
-                            uint32_t ftype = rd32le(fm + 12);
+                            uint16_t ftype = rd16le(fm + 12);
                             if (ftotal == 0 || fnpos + ftotal > ntotal)
                                 break;
                             if (ftype == 3 && ftotal > 36) {
@@ -1306,6 +1339,14 @@ static bool load_ithmb_pixels(const struct art_slot *slot, uint16_t **out_px)
     if (tight_sz == 0 || tight_sz > 8 * 1024 * 1024)
         return false;
 
+    size_t read_sz = tight_sz;
+    size_t src_row = tight_row;
+    if (slot->image_size > tight_sz && slot->image_size <= 8 * 1024 * 1024 &&
+        slot->height > 0 && (slot->image_size % (uint32_t)slot->height) == 0) {
+        src_row = (size_t)(slot->image_size / (uint32_t)slot->height);
+        read_sz = (size_t)slot->image_size;
+    }
+
     char ipath[512];
     snprintf(ipath, sizeof(ipath), "%s/%s", IPOD_ARTWORK_DIR, slot->ithmb_rel);
     int fd = open(ipath, O_RDONLY);
@@ -1317,15 +1358,15 @@ static bool load_ithmb_pixels(const struct art_slot *slot, uint16_t **out_px)
         return false;
     }
 
-    uint8_t *raw = (uint8_t *)malloc(tight_sz);
+    uint8_t *raw = (uint8_t *)malloc(read_sz);
     if (!raw) {
         close(fd);
         return false;
     }
 
     size_t got = 0;
-    while (got < tight_sz) {
-        ssize_t r = read(fd, raw + got, tight_sz - got);
+    while (got < read_sz) {
+        ssize_t r = read(fd, raw + got, read_sz - got);
         if (r <= 0) {
             if (r < 0 && errno == EINTR)
                 continue;
@@ -1338,6 +1379,18 @@ static bool load_ithmb_pixels(const struct art_slot *slot, uint16_t **out_px)
     if (got < tight_sz) {
         free(raw);
         return false;
+    }
+
+    if (src_row != tight_row && got >= read_sz) {
+        uint8_t *packed = (uint8_t *)malloc(tight_sz);
+        if (!packed) {
+            free(raw);
+            return false;
+        }
+        for (int y = 0; y < (int)slot->height; y++)
+            memcpy(packed + (size_t)y * tight_row, raw + (size_t)y * src_row, tight_row);
+        free(raw);
+        raw = packed;
     }
 
     *out_px = (uint16_t *)raw;
@@ -1424,6 +1477,9 @@ static void free_native_state_locked(void)
     free(g_art_slots);
     g_art_slots = NULL;
     g_art_slot_count = 0;
+    free(g_art_by_dbid);
+    g_art_by_dbid = NULL;
+    g_art_by_dbid_count = 0;
     free(g_by_path);
     g_by_path = NULL;
     if (g_native_loaded) {
@@ -2054,6 +2110,21 @@ static bool ensure_native_loaded_locked(void)
     free(db_buf);
 
     g_art_slots = parse_artwork_db(&g_art_slot_count);
+    free(g_art_by_dbid);
+    g_art_by_dbid = NULL;
+    g_art_by_dbid_count = 0;
+    if (g_art_slots && g_art_slot_count > 0) {
+        g_art_by_dbid = (struct art_dbid_map *)malloc((size_t)g_art_slot_count * sizeof(struct art_dbid_map));
+        if (g_art_by_dbid) {
+            for (int i = 0; i < g_art_slot_count; i++) {
+                g_art_by_dbid[i].song_dbid = g_art_slots[i].song_dbid;
+                g_art_by_dbid[i].slot_idx = i;
+            }
+            g_art_by_dbid_count = g_art_slot_count;
+            if (g_art_by_dbid_count > 1)
+                qsort(g_art_by_dbid, (size_t)g_art_by_dbid_count, sizeof(struct art_dbid_map), cmp_art_dbid);
+        }
+    }
     ensure_root_symlinks();
     return true;
 }
@@ -2331,7 +2402,7 @@ bool y1_ipod_native_has_albumart(const char *rb_path)
     }
 
     const struct itdb_track *tr = &g_itdb.tracks[tidx];
-    const struct art_slot *slot = (tr->art_id || tr->dbid)
+    const struct art_slot *slot = (tr->artwork_flag != 2 && (tr->art_id || tr->dbid))
         ? find_art_slot(g_art_slots, g_art_slot_count, tr->art_id, tr->dbid)
         : NULL;
     pthread_mutex_unlock(&g_native_lock);
@@ -2361,7 +2432,7 @@ bool y1_ipod_native_load_albumart_rgb565(const char *rb_path,
     }
 
     const struct itdb_track *tr = &g_itdb.tracks[tidx];
-    const struct art_slot *slot = (tr->art_id || tr->dbid)
+    const struct art_slot *slot = (tr->artwork_flag != 2 && (tr->art_id || tr->dbid))
         ? find_art_slot(g_art_slots, g_art_slot_count, tr->art_id, tr->dbid)
         : NULL;
     if (!slot) {
@@ -2731,15 +2802,56 @@ struct ipod_photo_slot {
     uint32_t timestamp;
     uint16_t width;
     uint16_t height;
+    int16_t  hpad;
+    int16_t  vpad;
     char     base_dir[128];
     char     ithmb_rel[96];
+};
+
+struct ipod_photo_album {
+    char  name[96];
+    bool  is_master;
+    int  *photo_indices;
+    int   photo_count;
 };
 
 static pthread_mutex_t        g_photo_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct ipod_photo_slot *g_photo_slots = NULL;
 static int                    g_photo_slot_count = 0;
+static struct ipod_photo_album *g_photo_albums = NULL;
+static int                    g_photo_album_count = 0;
 static time_t                 g_photo_db_mtime = 0;
 static off_t                  g_photo_db_size = 0;
+
+static void free_photo_albums_locked(void)
+{
+    if (g_photo_albums) {
+        for (int i = 0; i < g_photo_album_count; i++)
+            free(g_photo_albums[i].photo_indices);
+        free(g_photo_albums);
+        g_photo_albums = NULL;
+    }
+    g_photo_album_count = 0;
+}
+
+static bool photo_fmt_is_interlaced_uyvy(uint32_t fmt)
+{
+    return (fmt == 1019U || fmt == 1067U);
+}
+
+static bool photo_fmt_is_rgb565_be(uint32_t fmt)
+{
+    return (fmt == 1013U || fmt == 1016U || fmt == 1017U);
+}
+
+static int find_photo_slot_by_id_locked(uint32_t photo_id)
+{
+    for (int i = 0; i < g_photo_slot_count; i++) {
+        if (g_photo_slots[i].photo_id == photo_id)
+            return i;
+    }
+    return -1;
+}
 
 static void reload_photo_db_locked(void)
 {
@@ -2764,6 +2876,7 @@ static void reload_photo_db_locked(void)
         free(g_photo_slots);
         g_photo_slots = NULL;
         g_photo_slot_count = 0;
+        free_photo_albums_locked();
         g_photo_db_mtime = 0;
         g_photo_db_size = 0;
         return;
@@ -2775,6 +2888,7 @@ static void reload_photo_db_locked(void)
     free(g_photo_slots);
     g_photo_slots = NULL;
     g_photo_slot_count = 0;
+    free_photo_albums_locked();
     g_photo_db_mtime = st.st_mtime;
     g_photo_db_size = st.st_size;
 
@@ -2790,6 +2904,8 @@ static void reload_photo_db_locked(void)
     size_t pos = fhdr;
     const uint8_t *mhli = NULL;
     size_t mhli_sz = 0;
+    const uint8_t *mhla = NULL;
+    size_t mhla_sz = 0;
 
     for (uint32_t s = 0; s < sections && pos + 16 <= sz; s++) {
         const uint8_t *mhsd = buf + pos;
@@ -2801,7 +2917,9 @@ static void reload_photo_db_locked(void)
         if (stype == 1) {
             mhli = buf + pos + shdr;
             mhli_sz = stotal - shdr;
-            break;
+        } else if (stype == 2) {
+            mhla = buf + pos + shdr;
+            mhla_sz = stotal - shdr;
         }
         pos += stotal;
     }
@@ -2835,12 +2953,17 @@ static void reload_photo_db_locked(void)
         if (ihdr < 28 || itotal < ihdr || ipos + itotal > mhli_sz) break;
 
         uint32_t photo_id = rd32le(mhii + 16);
-        uint32_t ts_mac = (ihdr >= 40) ? rd32le(mhii + 36) : 0;
+        /* In Photo Database mhii: +40 = orig_date, +44 = digitized_date (Mac HFS+ epoch 1904) */
+        uint32_t ts_mac = 0;
+        if (ihdr >= 44) ts_mac = rd32le(mhii + 40);
+        if (ts_mac <= MAC_EPOCH_OFFSET && ihdr >= 48) ts_mac = rd32le(mhii + 44);
+        if (ts_mac <= MAC_EPOCH_OFFSET && ihdr >= 40) ts_mac = rd32le(mhii + 36);
         uint32_t ts_unix = (ts_mac > MAC_EPOCH_OFFSET) ? (ts_mac - MAC_EPOCH_OFFSET) : 0;
 
         struct ipod_photo_slot best;
         memset(&best, 0, sizeof(best));
         uint32_t best_area = 0;
+        bool best_prog_rgb = false;
 
         size_t mpos = ihdr;
         for (uint32_t c = 0; c < children && mpos + 16 <= itotal; c++) {
@@ -2848,7 +2971,7 @@ static void reload_photo_db_locked(void)
             if (memcmp(mhod, "mhod", 4) != 0) break;
             uint32_t mhdr = rd32le(mhod + 4);
             uint32_t mtotal = rd32le(mhod + 8);
-            uint32_t mtype = rd32le(mhod + 12);
+            uint16_t mtype = rd16le(mhod + 12);
             if (mtotal == 0 || mpos + mtotal > itotal || mhdr > mtotal) break;
 
             if (mtype == 2 && mhdr + 36 <= mtotal) {
@@ -2861,6 +2984,8 @@ static void reload_photo_db_locked(void)
                         uint32_t fmt = rd32le(mhni + 16);
                         uint32_t off = rd32le(mhni + 20);
                         uint32_t isz = rd32le(mhni + 24);
+                        int16_t  vpad = (int16_t)rd16le(mhni + 28);
+                        int16_t  hpad = (int16_t)rd16le(mhni + 30);
                         uint16_t h = rd16le(mhni + 32);
                         uint16_t w = rd16le(mhni + 34);
 
@@ -2870,7 +2995,7 @@ static void reload_photo_db_locked(void)
                             const uint8_t *fm = mhni + fnpos;
                             if (memcmp(fm, "mhod", 4) != 0) break;
                             uint32_t ftotal = rd32le(fm + 8);
-                            uint32_t ftype = rd32le(fm + 12);
+                            uint16_t ftype = rd16le(fm + 12);
                             if (ftotal == 0 || fnpos + ftotal > ntotal) break;
                             if (ftype == 3 && ftotal > 36) {
                                 uint32_t flen = rd32le(fm + 24);
@@ -2893,8 +3018,14 @@ static void reload_photo_db_locked(void)
                         while (*rel == ':' || *rel == '/') rel++;
 
                         uint32_t area = (uint32_t)w * (uint32_t)h;
-                        if (w > 0 && h > 0 && isz >= (uint32_t)w * h * 2 && area > best_area) {
+                        /* Prefer crisp progressive RGB565 (>= 220x176) over interlaced TV-out,
+                         * otherwise pick largest valid format. */
+                        bool prog_rgb = !photo_fmt_is_interlaced_uyvy(fmt) && (area >= 220U * 176U);
+                        bool better = (prog_rgb && !best_prog_rgb) ||
+                                      (prog_rgb == best_prog_rgb && area > best_area);
+                        if (w > 0 && h > 0 && isz >= (uint32_t)w * h * 2 && better) {
                             best_area = area;
+                            best_prog_rgb = prog_rgb;
                             best.photo_id = photo_id;
                             best.format_id = fmt;
                             best.ithmb_offset = off;
@@ -2902,6 +3033,8 @@ static void reload_photo_db_locked(void)
                             best.timestamp = ts_unix;
                             best.width = w;
                             best.height = h;
+                            best.hpad = hpad;
+                            best.vpad = vpad;
                             snprintf(best.base_dir, sizeof(best.base_dir), "%s", base_dir);
                             snprintf(best.ithmb_rel, sizeof(best.ithmb_rel), "%s", rel);
                             for (char *q = best.ithmb_rel; *q; q++) {
@@ -2918,8 +3051,81 @@ static void reload_photo_db_locked(void)
         ipos += itotal;
     }
 
-    free(buf);
     g_photo_slot_count = found;
+
+    /* Parse mhsd type 2: mhla -> mhba (Photo Albums) */
+    if (mhla && mhla_sz >= 12 && memcmp(mhla, "mhla", 4) == 0 && found > 0) {
+        uint32_t ahdr = rd32le(mhla + 4);
+        uint32_t acount = rd32le(mhla + 8);
+        if (ahdr >= 12 && acount > 0 && acount <= 1024) {
+            g_photo_albums = (struct ipod_photo_album *)calloc(acount, sizeof(struct ipod_photo_album));
+            if (g_photo_albums) {
+                size_t apos = ahdr;
+                int afound = 0;
+                for (uint32_t a = 0; a < acount && apos + 32 <= mhla_sz; a++) {
+                    const uint8_t *mhba = mhla + apos;
+                    if (memcmp(mhba, "mhba", 4) != 0) break;
+                    uint32_t bhdr = rd32le(mhba + 4);
+                    uint32_t btotal = rd32le(mhba + 8);
+                    uint32_t mhod_cnt = rd32le(mhba + 12);
+                    uint32_t mhia_cnt = rd32le(mhba + 16);
+                    if (bhdr < 32 || btotal < bhdr || apos + btotal > mhla_sz) break;
+
+                    struct ipod_photo_album *alb = &g_photo_albums[afound];
+                    memset(alb, 0, sizeof(*alb));
+                    alb->is_master = (mhba[30] == 1);
+                    snprintf(alb->name, sizeof(alb->name), alb->is_master ? "All Photos" : "Album %u", a + 1);
+
+                    size_t cpos = bhdr;
+                    for (uint32_t m = 0; m < mhod_cnt && cpos + 16 <= btotal; m++) {
+                        const uint8_t *mhod = mhba + cpos;
+                        if (memcmp(mhod, "mhod", 4) != 0) break;
+                        uint32_t mtotal = rd32le(mhod + 8);
+                        uint16_t mtype = rd16le(mhod + 12);
+                        if (mtotal == 0 || cpos + mtotal > btotal) break;
+                        if (mtype == 1 && mtotal > 36) {
+                            uint32_t slen = rd32le(mhod + 24);
+                            if (slen > mtotal - 36) slen = mtotal - 36;
+                            if (mhod[28] == 2) {
+                                decode_utf16(mhod + 36, slen, false, alb->name, sizeof(alb->name));
+                            } else {
+                                size_t cp = slen < sizeof(alb->name) - 1 ? slen : sizeof(alb->name) - 1;
+                                memcpy(alb->name, mhod + 36, cp);
+                                alb->name[cp] = '\0';
+                            }
+                        }
+                        cpos += mtotal;
+                    }
+
+                    if (mhia_cnt > 0 && mhia_cnt <= 65536) {
+                        alb->photo_indices = (int *)malloc((size_t)mhia_cnt * sizeof(int));
+                        if (alb->photo_indices) {
+                            for (uint32_t k = 0; k < mhia_cnt && cpos + 20 <= btotal; k++) {
+                                const uint8_t *mhia = mhba + cpos;
+                                if (memcmp(mhia, "mhia", 4) != 0) break;
+                                uint32_t ktotal = rd32le(mhia + 8);
+                                if (ktotal == 0 || cpos + ktotal > btotal) break;
+                                uint32_t pid = rd32le(mhia + 16);
+                                int pidx = find_photo_slot_by_id_locked(pid);
+                                if (pidx >= 0)
+                                    alb->photo_indices[alb->photo_count++] = pidx;
+                                cpos += ktotal;
+                            }
+                        }
+                    }
+
+                    if (alb->photo_count > 0)
+                        afound++;
+                    else
+                        free(alb->photo_indices);
+                    apos += btotal;
+                }
+                g_photo_album_count = afound;
+            }
+        }
+    }
+
+    free(buf);
 }
 
 int y1_ipod_photo_count(void)
@@ -2946,9 +3152,57 @@ bool y1_ipod_photo_get_info(int idx, struct y1_ipod_photo_info *out)
     out->width     = s->width;
     out->height    = s->height;
     out->timestamp = s->timestamp;
-    snprintf(out->name, sizeof(out->name), "Photo %d", idx + 1);
+    if (s->timestamp > 0) {
+        time_t tt = (time_t)s->timestamp;
+        struct tm tmv;
+        if (localtime_r(&tt, &tmv))
+            strftime(out->name, sizeof(out->name), "%Y-%m-%d", &tmv);
+        else
+            snprintf(out->name, sizeof(out->name), "Photo %d", idx + 1);
+    } else {
+        snprintf(out->name, sizeof(out->name), "Photo %d", idx + 1);
+    }
     pthread_mutex_unlock(&g_photo_lock);
     return true;
+}
+
+int y1_ipod_photo_album_count(void)
+{
+    pthread_mutex_lock(&g_photo_lock);
+    reload_photo_db_locked();
+    int cnt = g_photo_album_count;
+    pthread_mutex_unlock(&g_photo_lock);
+    return cnt;
+}
+
+bool y1_ipod_photo_album_get_info(int album_idx, struct y1_ipod_photo_album_info *out)
+{
+    if (album_idx < 0 || !out) return false;
+    pthread_mutex_lock(&g_photo_lock);
+    reload_photo_db_locked();
+    if (album_idx >= g_photo_album_count) {
+        pthread_mutex_unlock(&g_photo_lock);
+        return false;
+    }
+    const struct ipod_photo_album *a = &g_photo_albums[album_idx];
+    memset(out, 0, sizeof(*out));
+    snprintf(out->name, sizeof(out->name), "%s", a->name);
+    out->photo_count = a->photo_count;
+    out->is_master = a->is_master;
+    pthread_mutex_unlock(&g_photo_lock);
+    return true;
+}
+
+int y1_ipod_photo_album_get_photo_index(int album_idx, int item_idx)
+{
+    if (album_idx < 0 || item_idx < 0) return -1;
+    pthread_mutex_lock(&g_photo_lock);
+    reload_photo_db_locked();
+    int res = -1;
+    if (album_idx < g_photo_album_count && item_idx < g_photo_albums[album_idx].photo_count)
+        res = g_photo_albums[album_idx].photo_indices[item_idx];
+    pthread_mutex_unlock(&g_photo_lock);
+    return res;
 }
 
 static inline int clamp255_i(int v) { return v < 0 ? 0 : (v > 255 ? 255 : v); }
@@ -2969,10 +3223,19 @@ bool y1_ipod_photo_load_rgb565(int idx, uint16_t **out_rgb565, int *out_w, int *
     struct ipod_photo_slot s = g_photo_slots[idx];
     pthread_mutex_unlock(&g_photo_lock);
 
+    size_t tight_row = (size_t)s.width * 2U;
     size_t npx = (size_t)s.width * (size_t)s.height;
     size_t raw_sz = npx * 2U;
     if (raw_sz == 0 || raw_sz > 8 * 1024 * 1024)
         return false;
+
+    size_t read_sz = raw_sz;
+    size_t src_row = tight_row;
+    if (s.image_size > raw_sz && s.image_size <= 8 * 1024 * 1024 &&
+        s.height > 0 && (s.image_size % (uint32_t)s.height) == 0) {
+        src_row = (size_t)(s.image_size / (uint32_t)s.height);
+        read_sz = (size_t)s.image_size;
+    }
 
     char ipath[512];
     snprintf(ipath, sizeof(ipath), "%s/%s", s.base_dir, s.ithmb_rel);
@@ -2988,14 +3251,14 @@ bool y1_ipod_photo_load_rgb565(int idx, uint16_t **out_rgb565, int *out_w, int *
         return false;
     }
 
-    uint8_t *raw = (uint8_t *)malloc(raw_sz);
+    uint8_t *raw = (uint8_t *)malloc(read_sz);
     if (!raw) {
         close(fd);
         return false;
     }
     size_t got = 0;
-    while (got < raw_sz) {
-        ssize_t r = read(fd, raw + got, raw_sz - got);
+    while (got < read_sz) {
+        ssize_t r = read(fd, raw + got, read_sz - got);
         if (r <= 0) {
             if (r < 0 && errno == EINTR) continue;
             break;
@@ -3008,34 +3271,83 @@ bool y1_ipod_photo_load_rgb565(int idx, uint16_t **out_rgb565, int *out_w, int *
         return false;
     }
 
-    /* FormatId 1019 (720x480 TV-out) is UYVY 4:2:2; all other iPod 5.5G formats are RGB565 LE */
-    if (s.format_id == 1019) {
-        uint16_t *rgb = (uint16_t *)malloc(raw_sz);
-        if (!rgb) {
+    uint16_t *full_rgb = NULL;
+    if (photo_fmt_is_interlaced_uyvy(s.format_id)) {
+        /* FormatId 1019/1067 (720x480 TV-out) is field-interlaced UYVY 4:2:2:
+         * first h/2 rows = even scanlines, second h/2 rows = odd scanlines. */
+        full_rgb = (uint16_t *)malloc(raw_sz);
+        if (!full_rgb) {
             free(raw);
             return false;
         }
-        for (size_t i = 0; i + 1 < npx; i += 2) {
-            const uint8_t *p = raw + i * 2;
-            int u  = (int)p[0] - 128;
-            int y0 = (int)p[1];
-            int v  = (int)p[2] - 128;
-            int y1 = (int)p[3];
-            int r0 = clamp255_i(y0 + ((359 * v) >> 8));
-            int g0 = clamp255_i(y0 - ((88 * u + 183 * v) >> 8));
-            int b0 = clamp255_i(y0 + ((454 * u) >> 8));
-            int r1 = clamp255_i(y1 + ((359 * v) >> 8));
-            int g1 = clamp255_i(y1 - ((88 * u + 183 * v) >> 8));
-            int b1 = clamp255_i(y1 + ((454 * u) >> 8));
-            rgb[i]     = (uint16_t)(((r0 >> 3) << 11) | ((g0 >> 2) << 5) | (b0 >> 3));
-            rgb[i + 1] = (uint16_t)(((r1 >> 3) << 11) | ((g1 >> 2) << 5) | (b1 >> 3));
+        int half_h = (int)s.height / 2;
+        for (int r = 0; r < (int)s.height; r++) {
+            int dst_y = (r < half_h) ? (r * 2) : ((r - half_h) * 2 + 1);
+            if (dst_y >= (int)s.height) dst_y = (int)s.height - 1;
+            const uint8_t *srow = raw + (size_t)r * src_row;
+            uint16_t *drow = full_rgb + (size_t)dst_y * (size_t)s.width;
+            for (int x = 0; x + 1 < (int)s.width; x += 2) {
+                const uint8_t *p = srow + (size_t)x * 2U;
+                int u  = (int)p[0] - 128;
+                int c0 = 298 * ((int)p[1] - 16);
+                int v  = (int)p[2] - 128;
+                int c1 = 298 * ((int)p[3] - 16);
+                int r0 = clamp255_i((c0 + 409 * v + 128) >> 8);
+                int g0 = clamp255_i((c0 - 100 * u - 208 * v + 128) >> 8);
+                int b0 = clamp255_i((c0 + 516 * u + 128) >> 8);
+                int r1 = clamp255_i((c1 + 409 * v + 128) >> 8);
+                int g1 = clamp255_i((c1 - 100 * u - 208 * v + 128) >> 8);
+                int b1 = clamp255_i((c1 + 516 * u + 128) >> 8);
+                drow[x]     = (uint16_t)(((r0 >> 3) << 11) | ((g0 >> 2) << 5) | (b0 >> 3));
+                drow[x + 1] = (uint16_t)(((r1 >> 3) << 11) | ((g1 >> 2) << 5) | (b1 >> 3));
+            }
         }
         free(raw);
-        *out_rgb565 = rgb;
     } else {
-        *out_rgb565 = (uint16_t *)raw;
+        if (src_row != tight_row && got >= read_sz) {
+            full_rgb = (uint16_t *)malloc(raw_sz);
+            if (!full_rgb) {
+                free(raw);
+                return false;
+            }
+            for (int y = 0; y < (int)s.height; y++)
+                memcpy((uint8_t *)full_rgb + (size_t)y * tight_row, raw + (size_t)y * src_row, tight_row);
+            free(raw);
+        } else {
+            full_rgb = (uint16_t *)raw;
+        }
+        if (photo_fmt_is_rgb565_be(s.format_id)) {
+            for (size_t i = 0; i < npx; i++) {
+                uint16_t v = full_rgb[i];
+                full_rgb[i] = (uint16_t)((v >> 8) | (v << 8));
+            }
+        }
     }
 
+    /* Apply hpad/vpad cropping if present */
+    int x0 = (s.hpad > 0) ? (int)s.hpad : 0;
+    int y0 = (s.vpad > 0) ? (int)s.vpad : 0;
+    int cw = (int)s.width - 2 * x0;
+    int ch = (int)s.height - 2 * y0;
+    if (x0 > 0 || y0 > 0) {
+        if (cw > 0 && ch > 0) {
+            uint16_t *cropped = (uint16_t *)malloc((size_t)cw * (size_t)ch * sizeof(uint16_t));
+            if (cropped) {
+                for (int y = 0; y < ch; y++) {
+                    memcpy(cropped + (size_t)y * (size_t)cw,
+                           full_rgb + (size_t)(y0 + y) * (size_t)s.width + (size_t)x0,
+                           (size_t)cw * sizeof(uint16_t));
+                }
+                free(full_rgb);
+                *out_rgb565 = cropped;
+                *out_w = cw;
+                *out_h = ch;
+                return true;
+            }
+        }
+    }
+
+    *out_rgb565 = full_rgb;
     *out_w = (int)s.width;
     *out_h = (int)s.height;
     return true;

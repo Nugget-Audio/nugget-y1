@@ -10,7 +10,7 @@
 #include <string.h>
 #include <sys/stat.h>
 
-#define BOOK_MAX_ENTRIES 256
+#define BOOK_MAX_ENTRIES 4096
 #define BOOK_MAX_BYTES   (512 * 1024)
 #define BOOK_MAX_LINES   16384
 
@@ -19,8 +19,9 @@ struct book_entry {
     char path[512];
 };
 
-static struct book_entry g_books[BOOK_MAX_ENTRIES];
+static struct book_entry *g_books = NULL;
 static int g_book_count = 0;
+static int g_book_cap = 0;
 
 static char *g_book_buf = NULL;
 static const char *g_book_lines[BOOK_MAX_LINES];
@@ -142,6 +143,14 @@ static void book_scan_folder(const char *dir_path)
         if (de->d_name[0] == '.') continue;
         if (!ab_ends_with_ci(de->d_name, ".txt") && !ab_ends_with_ci(de->d_name, ".md"))
             continue;
+        if (g_book_count >= g_book_cap) {
+            int nc = g_book_cap > 0 ? g_book_cap * 2 : 64;
+            if (nc > BOOK_MAX_ENTRIES) nc = BOOK_MAX_ENTRIES;
+            struct book_entry *nb = realloc(g_books, sizeof(*nb) * (size_t)nc);
+            if (!nb) break;
+            g_books = nb;
+            g_book_cap = nc;
+        }
         struct book_entry *e = &g_books[g_book_count++];
         snprintf(e->path, sizeof(e->path), "%s/%s", dir_path, de->d_name);
         snprintf(e->name, sizeof(e->name), "%s", de->d_name);
@@ -296,15 +305,16 @@ static bool book_open(int idx, int max_cols)
     return true;
 }
 
-#define GENRE_MAX_ENTRIES 256
+#define GENRE_MAX_ENTRIES 4096
 
 struct genre_entry {
     char name[64];
     int  track_count;
 };
 
-static struct genre_entry g_genres[GENRE_MAX_ENTRIES];
+static struct genre_entry *g_genres = NULL;
 static int g_genre_count = 0;
+static int g_genre_cap = 0;
 
 static int genre_cmp(const void *a, const void *b)
 {
@@ -316,28 +326,95 @@ static int genre_cmp(const void *a, const void *b)
 static void genres_rebuild(const struct ipod_db *db)
 {
     g_genre_count = 0;
-    if (!db || !db->tracks) return;
+    if (!db || !db->tracks || db->track_count <= 0) return;
+
+    /* Open-addressing hash table for O(N) genre aggregation on large DBs */
+    int ht_cap = 512;
+    int *ht = malloc(sizeof(int) * (size_t)ht_cap);
+    if (ht) {
+        for (int k = 0; k < ht_cap; k++) ht[k] = -1;
+    }
+
     for (int i = 0; i < db->track_count; i++) {
         const char *g = (db->tracks[i].genre && db->tracks[i].genre[0])
                             ? db->tracks[i].genre
                             : "Unknown Genre";
         int found = -1;
-        for (int j = 0; j < g_genre_count; j++) {
-            if (strcasecmp(g_genres[j].name, g) == 0) { found = j; break; }
-        }
-        if (found >= 0) {
-            g_genres[found].track_count++;
-        } else if (g_genre_count < GENRE_MAX_ENTRIES) {
-            snprintf(g_genres[g_genre_count].name, sizeof(g_genres[g_genre_count].name), "%s", g);
-            g_genres[g_genre_count].track_count = 1;
-            g_genre_count++;
+        if (ht) {
+            if ((g_genre_count + 1) * 10 >= ht_cap * 7) {
+                int ncap = ht_cap * 2;
+                int *nht = malloc(sizeof(int) * (size_t)ncap);
+                if (nht) {
+                    for (int k = 0; k < ncap; k++) nht[k] = -1;
+                    int nmask = ncap - 1;
+                    for (int idx = 0; idx < g_genre_count; idx++) {
+                        uint32_t h = 2166136261U;
+                        for (const char *p = g_genres[idx].name; *p; p++)
+                            h = (h ^ (uint8_t)tolower((unsigned char)*p)) * 16777619U;
+                        int slot = (int)(h & (uint32_t)nmask);
+                        while (nht[slot] >= 0) slot = (slot + 1) & nmask;
+                        nht[slot] = idx;
+                    }
+                    free(ht);
+                    ht = nht;
+                    ht_cap = ncap;
+                }
+            }
+            uint32_t h = 2166136261U;
+            for (const char *p = g; *p; p++)
+                h = (h ^ (uint8_t)tolower((unsigned char)*p)) * 16777619U;
+            int mask = ht_cap - 1;
+            int slot = (int)(h & (uint32_t)mask);
+            while (ht[slot] >= 0) {
+                if (strcasecmp(g_genres[ht[slot]].name, g) == 0) {
+                    found = ht[slot];
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+            if (found >= 0) {
+                g_genres[found].track_count++;
+            } else if (g_genre_count < GENRE_MAX_ENTRIES) {
+                if (g_genre_count >= g_genre_cap) {
+                    int nc = g_genre_cap > 0 ? g_genre_cap * 2 : 64;
+                    if (nc > GENRE_MAX_ENTRIES) nc = GENRE_MAX_ENTRIES;
+                    struct genre_entry *ng = realloc(g_genres, sizeof(*ng) * (size_t)nc);
+                    if (!ng) continue;
+                    g_genres = ng;
+                    g_genre_cap = nc;
+                }
+                int idx = g_genre_count++;
+                snprintf(g_genres[idx].name, sizeof(g_genres[idx].name), "%s", g);
+                g_genres[idx].track_count = 1;
+                ht[slot] = idx;
+            }
+        } else {
+            for (int j = 0; j < g_genre_count; j++) {
+                if (strcasecmp(g_genres[j].name, g) == 0) { found = j; break; }
+            }
+            if (found >= 0) {
+                g_genres[found].track_count++;
+            } else if (g_genre_count < GENRE_MAX_ENTRIES) {
+                if (g_genre_count >= g_genre_cap) {
+                    int nc = g_genre_cap > 0 ? g_genre_cap * 2 : 64;
+                    if (nc > GENRE_MAX_ENTRIES) nc = GENRE_MAX_ENTRIES;
+                    struct genre_entry *ng = realloc(g_genres, sizeof(*ng) * (size_t)nc);
+                    if (!ng) continue;
+                    g_genres = ng;
+                    g_genre_cap = nc;
+                }
+                int idx = g_genre_count++;
+                snprintf(g_genres[idx].name, sizeof(g_genres[idx].name), "%s", g);
+                g_genres[idx].track_count = 1;
+            }
         }
     }
+    free(ht);
     if (g_genre_count > 1)
         qsort(g_genres, (size_t)g_genre_count, sizeof(g_genres[0]), genre_cmp);
 }
 
-#define YEAR_MAX_ENTRIES 128
+#define YEAR_MAX_ENTRIES 1024
 
 struct year_entry {
     uint16_t year;
@@ -345,8 +422,9 @@ struct year_entry {
     int      track_count;
 };
 
-static struct year_entry g_years[YEAR_MAX_ENTRIES];
+static struct year_entry *g_years = NULL;
 static int g_year_count = 0;
+static int g_year_cap = 0;
 
 static int year_cmp(const void *a, const void *b)
 {
@@ -360,7 +438,7 @@ static int year_cmp(const void *a, const void *b)
 static void years_rebuild(const struct ipod_db *db)
 {
     g_year_count = 0;
-    if (!db || !db->tracks) return;
+    if (!db || !db->tracks || db->track_count <= 0) return;
     for (int i = 0; i < db->track_count; i++) {
         uint16_t yr = db->tracks[i].year;
         int found = -1;
@@ -370,11 +448,19 @@ static void years_rebuild(const struct ipod_db *db)
         if (found >= 0) {
             g_years[found].track_count++;
         } else if (g_year_count < YEAR_MAX_ENTRIES) {
-            g_years[g_year_count].year = yr;
-            if (yr > 0) snprintf(g_years[g_year_count].label, sizeof(g_years[g_year_count].label), "%u", (unsigned)yr);
-            else snprintf(g_years[g_year_count].label, sizeof(g_years[g_year_count].label), "Unknown Year");
-            g_years[g_year_count].track_count = 1;
-            g_year_count++;
+            if (g_year_count >= g_year_cap) {
+                int nc = g_year_cap > 0 ? g_year_cap * 2 : 64;
+                if (nc > YEAR_MAX_ENTRIES) nc = YEAR_MAX_ENTRIES;
+                struct year_entry *ny = realloc(g_years, sizeof(*ny) * (size_t)nc);
+                if (!ny) continue;
+                g_years = ny;
+                g_year_cap = nc;
+            }
+            int idx = g_year_count++;
+            g_years[idx].year = yr;
+            if (yr > 0) snprintf(g_years[idx].label, sizeof(g_years[idx].label), "%u", (unsigned)yr);
+            else snprintf(g_years[idx].label, sizeof(g_years[idx].label), "Unknown Year");
+            g_years[idx].track_count = 1;
         }
     }
     if (g_year_count > 1)

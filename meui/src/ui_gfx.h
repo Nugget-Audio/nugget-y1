@@ -105,5 +105,7 @@ void gfx_draw_text_ellipsize(int x, int y, int max_w, const char *utf8, float si
                              enum ui_font_weight weight, uint32_t color);
 
 void gfx_draw_icon(const char *name, int x, int y, int size_px, uint32_t color);
+void gfx_draw_spinner(int cx, int cy, int size_px, uint32_t color, uint64_t now_ms, float alpha);
+void gfx_draw_loading_overlay(const char *title, const char *subtitle, uint64_t start_ms, uint64_t now_ms);
 
 #endif /* MEUI_UI_GFX_H */

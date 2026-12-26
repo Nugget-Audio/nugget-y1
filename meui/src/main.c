@@ -37,8 +37,10 @@ enum screen_id {
     SCR_ALBUMS,
     SCR_PLAYLISTS,
     SCR_FAV_RATINGS,
+    SCR_PHOTO_ALBUMS,
     SCR_PHOTOS,
     SCR_PHOTO_VIEW,
+    SCR_VIDEOS_MENU,
     SCR_VIDEOS,
     SCR_VIDEO_PLAY,
     SCR_FILTERED_SONGS,
@@ -324,8 +326,8 @@ static bool     g_art_pan_to_corner = true;
 static int      g_art_pan_last_corner = -1;
 static float    g_art_pan_cur_x = 0.5f, g_art_pan_cur_y = 0.5f;
 
-/* Wallpaper / Font file picker */
-#define WP_MAX_ENTRIES 256
+/* Wallpaper / Font file picker (dynamically grown for large directories) */
+#define WP_MAX_ENTRIES 4096
 struct wp_entry {
     char name[128];
     char path[384];
@@ -333,12 +335,29 @@ struct wp_entry {
     bool is_clear;
     bool is_album_art;
 };
-static char            g_wp_dir[256] = "/mnt/sdcard";
-static struct wp_entry g_wp_items[WP_MAX_ENTRIES];
-static int             g_wp_count = 0;
-static bool            g_picker_is_font = false;
-static int             g_wp_album_art = 0;
-static int             g_last_wp_art_track = -2;
+static char             g_wp_dir[256] = "/mnt/sdcard";
+static struct wp_entry *g_wp_items = NULL;
+static int              g_wp_count = 0;
+static int              g_wp_cap = 0;
+static bool             g_picker_is_font = false;
+static int              g_wp_album_art = 0;
+static int              g_last_wp_art_track = -2;
+
+static struct wp_entry *wp_push_entry(void)
+{
+    if (g_wp_count >= WP_MAX_ENTRIES) return NULL;
+    if (g_wp_count >= g_wp_cap) {
+        int nc = g_wp_cap > 0 ? g_wp_cap * 2 : 64;
+        if (nc > WP_MAX_ENTRIES) nc = WP_MAX_ENTRIES;
+        struct wp_entry *ni = realloc(g_wp_items, sizeof(*ni) * (size_t)nc);
+        if (!ni) return NULL;
+        g_wp_items = ni;
+        g_wp_cap = nc;
+    }
+    struct wp_entry *e = &g_wp_items[g_wp_count++];
+    memset(e, 0, sizeof(*e));
+    return e;
+}
 
 /* Play/Pause 1s hold-to-stop */
 static bool     g_play_held = false;
@@ -1167,42 +1186,36 @@ static void scan_picker_dir(const char *dir, bool is_font)
     g_picker_is_font = is_font;
     snprintf(g_wp_dir, sizeof(g_wp_dir), "%s", dir);
     g_wp_count = 0;
-    if (!is_font && (gfx_has_wallpaper() || g_wp_album_art) && g_wp_count < WP_MAX_ENTRIES) {
-        snprintf(g_wp_items[g_wp_count].name, sizeof(g_wp_items[0].name), "%s",
-                 TR_ID(STR_CLEAR_WALLPAPER));
-        g_wp_items[g_wp_count].path[0] = '\0';
-        g_wp_items[g_wp_count].is_dir = false;
-        g_wp_items[g_wp_count].is_clear = true;
-        g_wp_items[g_wp_count].is_album_art = false;
-        g_wp_count++;
-    } else if (is_font && gfx_has_custom_font() && g_wp_count < WP_MAX_ENTRIES) {
-        snprintf(g_wp_items[g_wp_count].name, sizeof(g_wp_items[0].name), "%s",
-                 TR_ID(STR_RESET_DEFAULT_FONT));
-        g_wp_items[g_wp_count].path[0] = '\0';
-        g_wp_items[g_wp_count].is_dir = false;
-        g_wp_items[g_wp_count].is_clear = true;
-        g_wp_items[g_wp_count].is_album_art = false;
-        g_wp_count++;
+    if (!is_font && (gfx_has_wallpaper() || g_wp_album_art)) {
+        struct wp_entry *e = wp_push_entry();
+        if (e) {
+            snprintf(e->name, sizeof(e->name), "%s", TR_ID(STR_CLEAR_WALLPAPER));
+            e->is_clear = true;
+        }
+    } else if (is_font && gfx_has_custom_font()) {
+        struct wp_entry *e = wp_push_entry();
+        if (e) {
+            snprintf(e->name, sizeof(e->name), "%s", TR_ID(STR_RESET_DEFAULT_FONT));
+            e->is_clear = true;
+        }
     }
-    if (!is_font && strcmp(g_wp_dir, "/mnt/sdcard") == 0 && g_wp_count < WP_MAX_ENTRIES) {
-        snprintf(g_wp_items[g_wp_count].name, sizeof(g_wp_items[0].name), "%s",
-                 TR_ID(STR_USE_ALBUM_ART));
-        g_wp_items[g_wp_count].path[0] = '\0';
-        g_wp_items[g_wp_count].is_dir = false;
-        g_wp_items[g_wp_count].is_clear = false;
-        g_wp_items[g_wp_count].is_album_art = true;
-        g_wp_count++;
+    if (!is_font && strcmp(g_wp_dir, "/mnt/sdcard") == 0) {
+        struct wp_entry *e = wp_push_entry();
+        if (e) {
+            snprintf(e->name, sizeof(e->name), "%s", TR_ID(STR_USE_ALBUM_ART));
+            e->is_album_art = true;
+        }
     }
-    if (strcmp(g_wp_dir, "/mnt/sdcard") != 0 && g_wp_count < WP_MAX_ENTRIES) {
-        snprintf(g_wp_items[g_wp_count].name, sizeof(g_wp_items[0].name), "..");
-        snprintf(g_wp_items[g_wp_count].path, sizeof(g_wp_items[0].path), "%s", g_wp_dir);
-        char *sl = strrchr(g_wp_items[g_wp_count].path, '/');
-        if (sl && sl != g_wp_items[g_wp_count].path) *sl = '\0';
-        else snprintf(g_wp_items[g_wp_count].path, sizeof(g_wp_items[0].path), "/mnt/sdcard");
-        g_wp_items[g_wp_count].is_dir = true;
-        g_wp_items[g_wp_count].is_clear = false;
-        g_wp_items[g_wp_count].is_album_art = false;
-        g_wp_count++;
+    if (strcmp(g_wp_dir, "/mnt/sdcard") != 0) {
+        struct wp_entry *e = wp_push_entry();
+        if (e) {
+            snprintf(e->name, sizeof(e->name), "..");
+            snprintf(e->path, sizeof(e->path), "%s", g_wp_dir);
+            char *sl = strrchr(e->path, '/');
+            if (sl && sl != e->path) *sl = '\0';
+            else snprintf(e->path, sizeof(e->path), "/mnt/sdcard");
+            e->is_dir = true;
+        }
     }
     int sort_start = g_wp_count;
     DIR *d = opendir(g_wp_dir);
@@ -1216,11 +1229,11 @@ static void scan_picker_dir(const char *dir, bool is_font)
         if (stat(full, &st) != 0) continue;
         bool match = is_font ? has_font_ext(de->d_name) : has_image_ext(de->d_name);
         if (S_ISDIR(st.st_mode) || (S_ISREG(st.st_mode) && match)) {
-            snprintf(g_wp_items[g_wp_count].name, sizeof(g_wp_items[0].name), "%.127s", de->d_name);
-            snprintf(g_wp_items[g_wp_count].path, sizeof(g_wp_items[0].path), "%.383s", full);
-            g_wp_items[g_wp_count].is_dir = S_ISDIR(st.st_mode);
-            g_wp_items[g_wp_count].is_clear = false;
-            g_wp_count++;
+            struct wp_entry *e = wp_push_entry();
+            if (!e) break;
+            snprintf(e->name, sizeof(e->name), "%.127s", de->d_name);
+            snprintf(e->path, sizeof(e->path), "%.383s", full);
+            e->is_dir = S_ISDIR(st.st_mode);
         }
     }
     closedir(d);
@@ -1409,6 +1422,25 @@ static void reload_library(void)
 /* =========================================================================
  * Screen Power Management (Fade In/Out + Keep Audio Playing!) & USB Mode
  * ========================================================================= */
+static bool          g_sleep_have_prev_delta = false;
+static int64_t       g_sleep_prev_delta_ns = 0;
+static bool          g_sleep_have_wake_irqs = false;
+static unsigned long g_sleep_prev_wake_irqs = 0;
+
+static void capture_pre_sleep_baseline(void)
+{
+    struct timespec rt, mt;
+    if (clock_gettime(CLOCK_REALTIME, &rt) == 0 &&
+        clock_gettime(CLOCK_MONOTONIC, &mt) == 0) {
+        g_sleep_prev_delta_ns =
+            ((int64_t)rt.tv_sec - (int64_t)mt.tv_sec) * 1000000000LL +
+            ((int64_t)rt.tv_nsec - (int64_t)mt.tv_nsec);
+        g_sleep_have_prev_delta = true;
+    }
+    g_sleep_prev_wake_irqs = y1_input_read_wake_irq_count();
+    g_sleep_have_wake_irqs = true;
+}
+
 static void enter_screen_off(void)
 {
     if (g_screen_off) return;
@@ -1423,7 +1455,7 @@ static void enter_screen_off(void)
 
     struct player_status st;
     player_get_status(&st);
-    bool keep_awake = st.playing || player_is_rx_active();
+    bool keep_awake = st.playing || player_is_rx_active() || y1_fm_is_powered();
     if (keep_awake) {
         /* Keep audio playing smoothly when screen turns off; clamp wired playback to 390MHz single-core */
         y1_power_set_idle_sleep(false);
@@ -1434,9 +1466,10 @@ static void enter_screen_off(void)
         if (bt_stream)
             update_cpu_power_state(false, true);
     } else {
-        player_wait_audio_closed(200);
+        player_wait_audio_closed(500);
         y1_cpu_set_screen_off_clamp(true);
         invalidate_cpu_cache();
+        capture_pre_sleep_baseline();
         y1_power_set_idle_sleep(true);
     }
 }
@@ -1448,6 +1481,8 @@ static void exit_screen_off(const struct player_status *st)
     if (!g_screen_off) return;
     y1_mod_publish_int("sleep.exit", "sleeping", 0);
     g_screen_off = false;
+    g_sleep_have_prev_delta = false;
+    g_sleep_have_wake_irqs = false;
     g_last_activity_ms = now_ms();
     y1_power_set_idle_sleep(false);
     y1_cpu_set_screen_off_clamp(false);
@@ -2063,7 +2098,9 @@ static void format_star_rating(uint8_t rating, char *buf, size_t len)
 static int current_list_count(void)
 {
     if (g_screen == SCR_COVERFLOW) return g_db.album_count;
+    if (g_screen == SCR_PHOTO_ALBUMS) return 1 + photos_album_count();
     if (g_screen == SCR_PHOTOS) return photos_count();
+    if (g_screen == SCR_VIDEOS_MENU) return 4;
     if (g_screen == SCR_VIDEOS) return videos_count();
     if (g_screen == SCR_SONGS) return g_db.track_count;
     if (g_screen == SCR_ARTISTS) return g_db.artist_count;
@@ -2102,7 +2139,16 @@ static void render_list_screen(const struct player_status *st, int ox)
     else if (g_screen == SCR_ALBUMS) { hdr = TR_ID(STR_ALBUMS); ico = "disc-3"; }
     else if (g_screen == SCR_PLAYLISTS) { hdr = TR_ID(STR_PLAYLISTS); ico = "list-music"; }
     else if (g_screen == SCR_FAV_RATINGS) { hdr = TR("Ratings", "별점"); ico = "heart"; }
-    else if (g_screen == SCR_VIDEOS) { hdr = TR_ID(STR_VIDEOS); ico = "film"; }
+    else if (g_screen == SCR_PHOTO_ALBUMS) { hdr = TR_ID(STR_PHOTOS); ico = "images"; }
+    else if (g_screen == SCR_VIDEOS_MENU) { hdr = TR_ID(STR_VIDEOS); ico = "film"; }
+    else if (g_screen == SCR_VIDEOS) {
+        int vf = videos_get_category_filter();
+        if (vf == VID_CAT_MOVIE) hdr = TR("Movies", "영화");
+        else if (vf == VID_CAT_TVSHOW) hdr = TR("TV Shows", "TV 프로그램");
+        else if (vf == VID_CAT_MUSICVID) hdr = TR("Music Videos", "뮤직 비디오");
+        else hdr = TR_ID(STR_VIDEOS);
+        ico = "film";
+    }
     else if (g_screen == SCR_FILTERED_SONGS) { hdr = g_filter_title; ico = "music"; }
     else if (g_screen == SCR_BOOKS) { hdr = TR("Books", "전자책"); ico = "book-open"; }
     else if (g_screen == SCR_GENRES) { hdr = TR("Genres", "장르"); ico = "music"; }
@@ -2273,6 +2319,35 @@ static void render_list_screen(const struct player_status *st, int ox)
             gfx_draw_text_ellipsize(x + 44, y + 10, w - 64, g_years[idx].label,
                                     21.0f, sel ? UI_FONT_SEMIBOLD : UI_FONT_REGULAR, fg);
             gfx_set_marquee_active(false);
+        } else if (g_screen == SCR_PHOTO_ALBUMS) {
+            const char *aname = (idx == 0) ? TR("All Photos", "모든 사진") : photos_album_name(idx - 1);
+            int acnt = (idx == 0) ? photos_total_count() : photos_album_photo_count(idx - 1);
+            gfx_draw_icon("images", x + 14, y + 20, 28, COL_TEXT);
+            gfx_draw_text_ellipsize(x + 52, y + 7, w - 94, aname, 24.5f, UI_FONT_SEMIBOLD, COL_TEXT);
+            char sub[48];
+            snprintf(sub, sizeof(sub), "%d %s", acnt, acnt == 1 ? TR("Photo", "사진") : TR("Photos", "사진"));
+            gfx_draw_text(x + 52, y + 39, sub, 19.0f, UI_FONT_REGULAR, COL_TEXT_DIM);
+            gfx_draw_icon("chevron-right", x + w - 34, y + 22, 24, COL_TEXT_DIM);
+        } else if (g_screen == SCR_VIDEOS_MENU) {
+            const char *vlabels[4] = {
+                TR("Movies", "영화"),
+                TR("TV Shows", "TV 프로그램"),
+                TR("Music Videos", "뮤직 비디오"),
+                TR("All Videos", "모든 동영상")
+            };
+            int vcnts[4] = {
+                videos_count_by_category(VID_CAT_MOVIE),
+                videos_count_by_category(VID_CAT_TVSHOW),
+                videos_count_by_category(VID_CAT_MUSICVID),
+                videos_total_count()
+            };
+            int vi_idx = (idx >= 0 && idx < 4) ? idx : 3;
+            gfx_draw_icon("film", x + 14, y + 20, 28, COL_TEXT);
+            gfx_draw_text_ellipsize(x + 52, y + 7, w - 94, vlabels[vi_idx], 24.5f, UI_FONT_SEMIBOLD, COL_TEXT);
+            char sub[48];
+            snprintf(sub, sizeof(sub), "%d %s", vcnts[vi_idx], vcnts[vi_idx] == 1 ? TR("Video", "동영상") : TR("Videos", "동영상"));
+            gfx_draw_text(x + 52, y + 39, sub, 19.0f, UI_FONT_REGULAR, COL_TEXT_DIM);
+            gfx_draw_icon("chevron-right", x + w - 34, y + 22, 24, COL_TEXT_DIM);
         } else if (g_screen == SCR_VIDEOS) {
             const struct video_item *vi = videos_get(idx);
             if (vi) {
@@ -3474,7 +3549,9 @@ static void execute_playlist_pick(void)
 
 static void render_photos_grid(const struct player_status *st, int ox)
 {
-    draw_header(TR_ID(STR_PHOTOS), "images", st);
+    int cur_alb = photos_current_album();
+    const char *hdr = (cur_alb >= 0) ? photos_album_name(cur_alb) : TR("All Photos", "모든 사진");
+    draw_header(hdr && hdr[0] ? hdr : TR_ID(STR_PHOTOS), "images", st);
     int total = photos_count();
     if (total == 0) {
         gfx_fill_round_rect(24 + ox, 110, UI_W - 48, 120, 34, COL_SURFACE);
@@ -4037,11 +4114,21 @@ static void handle_short_select(const struct player_status *st)
         else if (g_home_sel == 6) push_screen(SCR_FAV_RATINGS);
         else if (g_home_sel == 7) {
             photos_scan();
-            push_screen(SCR_PHOTOS);
+            if (photos_album_count() > 0) {
+                push_screen(SCR_PHOTO_ALBUMS);
+            } else {
+                photos_select_album(-1);
+                push_screen(SCR_PHOTOS);
+            }
         }
         else if (g_home_sel == 8) {
             videos_scan();
-            push_screen(SCR_VIDEOS);
+            if (g_use_ipod_db) {
+                push_screen(SCR_VIDEOS_MENU);
+            } else {
+                videos_set_category_filter(-1);
+                push_screen(SCR_VIDEOS);
+            }
         }
         else if (g_home_sel == 9) {
             struct y1_kbd_config kcfg;
@@ -4116,7 +4203,16 @@ static void handle_short_select(const struct player_status *st)
     int total = current_list_count();
     if (total <= 0) return;
 
-    if (g_screen == SCR_PHOTOS) {
+    if (g_screen == SCR_PHOTO_ALBUMS) {
+        photos_select_album(g_list_sel == 0 ? -1 : (g_list_sel - 1));
+        push_screen(SCR_PHOTOS);
+    } else if (g_screen == SCR_VIDEOS_MENU) {
+        if (g_list_sel == 0) videos_set_category_filter(VID_CAT_MOVIE);
+        else if (g_list_sel == 1) videos_set_category_filter(VID_CAT_TVSHOW);
+        else if (g_list_sel == 2) videos_set_category_filter(VID_CAT_MUSICVID);
+        else videos_set_category_filter(-1);
+        push_screen(SCR_VIDEOS);
+    } else if (g_screen == SCR_PHOTOS) {
         g_photo_idx = g_list_sel;
         g_photo_zoom = 1.0f;
         g_photo_slideshow = false;
@@ -5166,7 +5262,7 @@ int main(void)
         } else if (g_mfb_clicks > 0 || g_menu_pending)
             wait_ms = 25;
         else if (g_screen_off)
-            wait_ms = (st.playing || player_is_rx_active()) ? 1000 : (y1_power_is_mem_suspended() ? 50 : 200);
+            wait_ms = (st.playing || player_is_rx_active() || y1_fm_is_powered()) ? 1000 : 5000;
         else if (dirty || anim_pending)
             wait_ms = (last_render_dur_ms < 15) ? (16 - (int)last_render_dur_ms) : 1;
         else if (home_art_anim)
@@ -5307,10 +5403,6 @@ int main(void)
         /* Detect resume from kernel mem suspend and also ensure idle mem suspend
          * is entered if playback paused/ended while the screen was already off. */
         if (g_screen_off) {
-            static bool have_prev_delta = false;
-            static int64_t prev_delta_ns = 0;
-            static bool have_wake_irqs = false;
-            static unsigned long prev_wake_irqs = 0;
             bool mem_resumed = false;
             struct timespec rt, mt;
             if (clock_gettime(CLOCK_REALTIME, &rt) == 0 &&
@@ -5318,11 +5410,11 @@ int main(void)
                 int64_t delta_ns =
                     ((int64_t)rt.tv_sec - (int64_t)mt.tv_sec) * 1000000000LL +
                     ((int64_t)rt.tv_nsec - (int64_t)mt.tv_nsec);
-                if (have_prev_delta && (delta_ns - prev_delta_ns) > 200000000LL) {
+                if (g_sleep_have_prev_delta && (delta_ns - g_sleep_prev_delta_ns) > 200000000LL) {
                     mem_resumed = true;
                 }
-                prev_delta_ns = delta_ns;
-                have_prev_delta = true;
+                g_sleep_prev_delta_ns = delta_ns;
+                g_sleep_have_prev_delta = true;
             }
             if (mem_resumed) {
                 /* Hold wakelock & disable autosleep BEFORE checking debounce/IRQs so
@@ -5343,10 +5435,10 @@ int main(void)
                         break;
                     }
                 }
-                if (!woke && have_wake_irqs) {
+                if (!woke && g_sleep_have_wake_irqs) {
                     unsigned long cur_irqs = y1_input_read_wake_irq_count();
-                    if (cur_irqs != prev_wake_irqs) {
-                        prev_wake_irqs = cur_irqs;
+                    if (cur_irqs != g_sleep_prev_wake_irqs) {
+                        g_sleep_prev_wake_irqs = cur_irqs;
                         woke = true;
                         woke_btn = Y1_BTN_SELECT;
                     }
@@ -5359,18 +5451,17 @@ int main(void)
                     dirty = false;
                 }
             } else {
-                prev_wake_irqs = y1_input_read_wake_irq_count();
-                have_wake_irqs = true;
+                g_sleep_prev_wake_irqs = y1_input_read_wake_irq_count();
+                g_sleep_have_wake_irqs = true;
             }
             if (g_screen_off && !g_usb_active) {
                 player_get_status(&st);
                 if (!st.playing && !player_is_rx_active() && !y1_fm_is_powered()) {
                     if (mem_resumed || !y1_power_is_mem_suspended()) {
-                        player_wait_audio_closed(300);
+                        player_wait_audio_closed(500);
                         y1_cpu_set_screen_off_clamp(true);
                         invalidate_cpu_cache();
-                        prev_wake_irqs = y1_input_read_wake_irq_count();
-                        have_wake_irqs = true;
+                        capture_pre_sleep_baseline();
                         y1_power_set_idle_sleep(true);
                     }
                 }
