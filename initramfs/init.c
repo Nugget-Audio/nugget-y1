@@ -4916,6 +4916,24 @@ static void init_normal_boot_hardware(void)
         access("/proc/y1_wheel_pads", F_OK) != 0) {
         (void)!system("insmod /lib/modules/nugget_wheel_pads.ko");
     }
+    if (access("/lib/modules/nugget_cntvct.ko", F_OK) == 0 &&
+        access("/proc/y1_cntvct", F_OK) != 0) {
+        (void)!system("insmod /lib/modules/nugget_cntvct.ko");
+    }
+    if (access("/lib/modules/nugget_raw_gadget.ko", F_OK) == 0 &&
+        access("/sys/class/misc/raw-gadget/dev", F_OK) != 0) {
+        (void)!system("insmod /lib/modules/nugget_raw_gadget.ko");
+    }
+    if (access("/dev/raw-gadget", F_OK) != 0 &&
+        access("/sys/class/misc/raw-gadget/dev", R_OK) == 0) {
+        char rg_dev[32] = {0};
+        int rg_maj = 0, rg_min = 0;
+        if (read_text_file("/sys/class/misc/raw-gadget/dev", rg_dev, sizeof(rg_dev)) &&
+            sscanf(rg_dev, "%d:%d", &rg_maj, &rg_min) == 2) {
+            mknod("/dev/raw-gadget", S_IFCHR | 0666, makedev(rg_maj, rg_min));
+            chmod("/dev/raw-gadget", 0666);
+        }
+    }
     init_bluetooth_subsystem();
 }
 

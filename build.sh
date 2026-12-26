@@ -1458,7 +1458,7 @@ if [[ "$BUILD_BOOTIMG" -eq 1 ]]; then
             -c "$SCRIPT_DIR/kernel_mods/ipod_vpd.c" \
             -o "$ROOTFS_DIR/lib/modules/ipod_vpd.ko"
     fi
-    for kmod in nugget_wheel_fw nugget_wheel_pads; do
+    for kmod in nugget_wheel_fw nugget_wheel_pads nugget_cntvct nugget_raw_gadget; do
         if [[ -f "$SCRIPT_DIR/kernel_mods/${kmod}.c" ]]; then
             mkdir -p "$ROOTFS_DIR/lib/modules"
             "${CC[@]}" -O2 -Wall -Wextra -marm -march=armv7-a -mfloat-abi=soft \

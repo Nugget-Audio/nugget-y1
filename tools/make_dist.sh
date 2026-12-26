@@ -95,6 +95,12 @@ if [[ "${BUILD_MYLUNCH:-1}" -eq 1 && -f "$MYLUNCH_DIR/build.sh" ]]; then
     fi
 fi
 
+VPOD_DIR="${VPOD_DIR:-$SCRIPT_DIR/../../y2linux-vpod}"
+if [[ "${BUILD_VPOD:-1}" -eq 1 && -f "$VPOD_DIR/tools/package-nugget-y1.sh" ]]; then
+    echo "[*] Building & packaging vPod (vpod_pkg.zip)..."
+    sh "$VPOD_DIR/tools/package-nugget-y1.sh" --nugget-dir "$SCRIPT_DIR" --copy-to-nugget
+fi
+
 # 4. Package standalone liby1 SDK archive
 if [[ "${DIST_INCLUDE_SDK:-1}" -eq 1 ]]; then
     echo "[*] Assembling liby1-sdk.zip for developers..."
