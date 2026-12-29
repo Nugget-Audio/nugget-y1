@@ -936,6 +936,7 @@ static int  g_cf_order_count = 0;
 static const char *cf_album_artist(int album_idx)
 {
     if (album_idx < 0 || album_idx >= g_db.album_count) return "";
+    if (g_db.albums[album_idx].is_compilation) return "Various Artists";
     int ti = g_db.albums[album_idx].first_track_idx;
     if (ti >= 0 && ti < g_db.track_count && g_db.tracks[ti].artist[0])
         return g_db.tracks[ti].artist;
@@ -1660,6 +1661,10 @@ static bool track_matches_album_filter(const struct ipod_track *tr)
     if (g_artist_album_mode == 2) {
         return tr->year == g_artist_album_year;
     }
+    if (strcasecmp(g_artist_album_artist, "Compilations") == 0)
+        return tr->is_compilation;
+    if (tr->is_compilation)
+        return false;
     const char *a = tr->artist[0] ? tr->artist : "Unknown Artist";
     return strcasecmp(a, g_artist_album_artist) == 0;
 }
@@ -2314,7 +2319,9 @@ static void render_list_screen(const struct player_status *st, int ox)
                     gfx_draw_icon(ico, x + 20, y + 20, 28, COL_TEXT);
                 }
                 text_x = x + 66;
-                if (ft->artist[0])
+                if (g->is_compilation || ft->is_compilation)
+                    snprintf(sub, sizeof(sub), "%s", TR("Various Artists", "여러 아티스트"));
+                else if (ft->artist[0])
                     snprintf(sub, sizeof(sub), "%s", ft->artist);
             } else {
                 gfx_draw_icon(ico, x + 14, y + 20, 28, COL_TEXT);

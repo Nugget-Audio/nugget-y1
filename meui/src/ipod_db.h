@@ -29,6 +29,7 @@ struct ipod_track {
     uint16_t    year;
     uint8_t     rating;          /* 0..100 (0..5 stars) */
     bool        is_favorite;
+    bool        is_compilation;
     uint32_t    play_count;
     uint32_t    last_played_mac;
     uint32_t    skip_count;
@@ -40,6 +41,7 @@ struct ipod_group {
     char name[96];
     int  track_count;
     int  first_track_idx;
+    bool is_compilation;
 };
 
 struct ipod_playlist {
