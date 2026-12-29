@@ -1,80 +1,93 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Innioasis Y1 (MT6572) CPUFreq Driver
+ * Innioasis Y1 (MT6572) CPUFreq + VPROC DVFS Driver
  *
  * Exposes standard /sys/devices/system/cpu/cpu0/cpufreq/ (governors,
- * scaling_min_freq, scaling_max_freq, scaling_setspeed, scaling_cur_freq)
- * and programs MT6572 APMIXEDSYS ARMPLL_CON1 (0x10209204) + TOP_CKDIV1
- * (0x10001008) across the verified MT6572 OPP table (299..1300 MHz).
+ * scaling_min_freq, scaling_max_freq, scaling_setspeed, scaling_cur_freq),
+ * programs MT6572 glitch-free synchronous TOP_CKDIV1 (/1, /2, /4) dividers,
+ * and scales MT6323 buck_vproc voltage (1.05V..1.25V) in lockstep with
+ * frequency transitions for real battery savings.
  */
 #include <linux/cpufreq.h>
 #include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
-
-#define MT6572_APMIXED_BASE  0x10209000UL
-#define MT6572_ARMPLL_CON1   0x0204
-#define MT6572_ARMPLL_CHG    BIT(31)
+#include <linux/regulator/consumer.h>
 
 #define MT6572_INFRACFG_BASE 0x10001000UL
 #define MT6572_TOP_CKDIV1    0x0008
 
-/* MT6572 TOP_CKDIV1[4:0]: 0x00 = /1, 0x0a = /2, 0x0b = /4 */
+/* MT6572 TOP_CKDIV1[4:0] glitch-free synchronous ARMPLL dividers:
+ *   0x00 = /1 (~1001 MHz), 0x0a = /2 (~500 MHz), 0x0b = /4 (~250 MHz) */
 #define CKDIV1_DIV1          0x00
 #define CKDIV1_DIV2          0x0a
+#define CKDIV1_DIV4          0x0b
 
 struct y1_opp {
 	unsigned int freq_khz;
-	u32 pcw;      /* 26 MHz * pcw / 16384 = VCO kHz (with posdiv=1 -> /2) */
-	u8 posdiv;    /* 0=/1, 1=/2 */
-	u8 ckdiv1;    /* TOP_CKDIV1[4:0] */
+	u8  ckdiv1;
+	int uv_min;
+	int uv_max;
 };
 
 static const struct y1_opp y1_opps[] = {
-	/* 299 MHz  = 1196 MHz VCO / 2 (posdiv=1) / 2 (ckdiv1=/2) */
-	{  299000, 0x000b8000, 1, CKDIV1_DIV2 },
-	/* 494 MHz  =  988 MHz VCO / 1 (posdiv=0) / 2 (ckdiv1=/2) */
-	{  494000, 0x00098000, 0, CKDIV1_DIV2 },
-	/* 598 MHz  = 1196 MHz VCO / 2 (posdiv=1) / 1 (ckdiv1=/1) */
-	{  598000, 0x000b8000, 1, CKDIV1_DIV1 },
-	/* 747.5MHz = 1495 MHz VCO / 2 (posdiv=1) / 1 (ckdiv1=/1) */
-	{  747500, 0x000e6000, 1, CKDIV1_DIV1 },
-	/* 1001 MHz = 1001 MHz VCO / 1 (posdiv=0) / 1 (ckdiv1=/1) */
-	{ 1001000, 0x0009a000, 0, CKDIV1_DIV1 },
-	/* 1196 MHz = 1196 MHz VCO / 1 (posdiv=0) / 1 (ckdiv1=/1) */
-	{ 1196000, 0x000b8000, 0, CKDIV1_DIV1 },
-	/* 1300 MHz = 1300 MHz VCO / 1 (posdiv=0) / 1 (ckdiv1=/1) */
-	{ 1300000, 0x000c8000, 0, CKDIV1_DIV1 },
+	{  299000, CKDIV1_DIV4, 1050000, 1250000 }, /* /4 (~250 MHz) @ 1.05V */
+	{  494000, CKDIV1_DIV2, 1100000, 1250000 }, /* /2 (~500 MHz) @ 1.10V */
+	{  598000, CKDIV1_DIV2, 1100000, 1250000 }, /* /2 (~500 MHz) @ 1.10V */
+	{  747500, CKDIV1_DIV1, 1150000, 1250000 }, /* /1 (~1001 MHz) @ 1.15V */
+	{ 1001000, CKDIV1_DIV1, 1150000, 1250000 }, /* /1 (~1001 MHz) @ 1.15V */
+	{ 1196000, CKDIV1_DIV1, 1200000, 1250000 }, /* /1 @ 1.20V */
+	{ 1300000, CKDIV1_DIV1, 1250000, 1250000 }, /* /1 @ 1.25V */
 };
 
 static struct cpufreq_frequency_table y1_freq_table[ARRAY_SIZE(y1_opps) + 1];
 
 struct y1_cpufreq_ctx {
-	void __iomem *apmixed;
 	void __iomem *infracfg;
+	struct regulator *vproc;
 	struct mutex lock;
 	unsigned int cur_khz;
+	int cur_uv;
 	bool hw_valid;
 };
 
 static struct y1_cpufreq_ctx g_y1_cf;
 
-static void y1_cpufreq_apply_hw(const struct y1_opp *opp)
+static void y1_cpufreq_set_ckdiv(u8 ckdiv1)
 {
 	u32 ckdiv;
 
-	/* Use ONLY MT6572's glitch-free synchronous TOP_CKDIV1 divider (/1, /2).
-	 * Writing ARMPLL_CON1 while the CPU is executing from ARMPLL without
-	 * first muxing to MAINPLL/26MHz hangs the CPU. */
 	if (!g_y1_cf.hw_valid || !g_y1_cf.infracfg)
 		return;
 
 	ckdiv = readl(g_y1_cf.infracfg + MT6572_TOP_CKDIV1);
-	ckdiv = (ckdiv & ~0x1fU) | (opp->ckdiv1 & 0x1fU);
+	ckdiv = (ckdiv & ~0x1fU) | (ckdiv1 & 0x1fU);
 	writel(ckdiv, g_y1_cf.infracfg + MT6572_TOP_CKDIV1);
 	udelay(5);
+}
+
+static void y1_cpufreq_apply_hw(const struct y1_opp *opp)
+{
+	bool scaling_up = (opp->freq_khz > g_y1_cf.cur_khz);
+
+	/* Raise VPROC BEFORE raising clock divider; lower clock divider BEFORE
+	 * lowering VPROC so the Cortex-A7 cores never undervolt during a step. */
+	if (scaling_up && g_y1_cf.vproc && opp->uv_min > g_y1_cf.cur_uv) {
+		if (regulator_set_voltage(g_y1_cf.vproc, opp->uv_min, opp->uv_max) == 0) {
+			g_y1_cf.cur_uv = opp->uv_min;
+			udelay(30);
+		}
+	}
+
+	y1_cpufreq_set_ckdiv(opp->ckdiv1);
+
+	if (!scaling_up && g_y1_cf.vproc && opp->uv_min < g_y1_cf.cur_uv) {
+		if (regulator_set_voltage(g_y1_cf.vproc, opp->uv_min, opp->uv_max) == 0)
+			g_y1_cf.cur_uv = opp->uv_min;
+	}
 }
 
 static unsigned int y1_cpufreq_get(unsigned int cpu)
@@ -114,10 +127,11 @@ static struct cpufreq_driver y1_cpufreq_driver = {
 	.init         = y1_cpufreq_init,
 };
 
-static int __init y1_cpufreq_driver_init(void)
+static int y1_cpufreq_probe(struct platform_device *pdev)
 {
+	struct device *dev = &pdev->dev;
 	unsigned int i;
-	u32 con1 = 0;
+	int ret;
 
 	mutex_init(&g_y1_cf.lock);
 	for (i = 0; i < ARRAY_SIZE(y1_opps); i++) {
@@ -126,20 +140,45 @@ static int __init y1_cpufreq_driver_init(void)
 	}
 	y1_freq_table[ARRAY_SIZE(y1_opps)].frequency = CPUFREQ_TABLE_END;
 
-	g_y1_cf.apmixed = ioremap(MT6572_APMIXED_BASE, 0x1000);
-	g_y1_cf.infracfg = ioremap(MT6572_INFRACFG_BASE, 0x1000);
+	g_y1_cf.infracfg = devm_ioremap(dev, MT6572_INFRACFG_BASE, 0x1000);
 	g_y1_cf.cur_khz = 1001000;
+	g_y1_cf.cur_uv = 1150000;
+	g_y1_cf.hw_valid = (g_y1_cf.infracfg != NULL);
 
-	if (g_y1_cf.infracfg)
-		g_y1_cf.hw_valid = true;
+	g_y1_cf.vproc = devm_regulator_get_optional(dev, "vproc");
+	if (IS_ERR(g_y1_cf.vproc)) {
+		if (PTR_ERR(g_y1_cf.vproc) == -EPROBE_DEFER)
+			return -EPROBE_DEFER;
+		g_y1_cf.vproc = NULL;
+	} else if (g_y1_cf.vproc) {
+		int uv = regulator_get_voltage(g_y1_cf.vproc);
+		if (uv > 0)
+			g_y1_cf.cur_uv = uv;
+	}
 
-	pr_info("y1-cpufreq: MT6572 cpufreq ready (boot=%u kHz, ckdiv1=0x%08x, hw=%d)\n",
-		g_y1_cf.cur_khz,
-		g_y1_cf.infracfg ? readl(g_y1_cf.infracfg + MT6572_TOP_CKDIV1) : 0,
-		g_y1_cf.hw_valid ? 1 : 0);
-	return cpufreq_register_driver(&y1_cpufreq_driver);
+	ret = cpufreq_register_driver(&y1_cpufreq_driver);
+	if (ret)
+		return ret;
+
+	dev_info(dev, "MT6572 DVFS cpufreq ready (boot=%u kHz, vproc=%d uV, hw=%d)\n",
+		 g_y1_cf.cur_khz, g_y1_cf.cur_uv, g_y1_cf.hw_valid ? 1 : 0);
+	return 0;
 }
-late_initcall(y1_cpufreq_driver_init);
 
-MODULE_DESCRIPTION("Innioasis Y1 MT6572 CPUFreq driver");
+static const struct of_device_id y1_cpufreq_match[] = {
+	{ .compatible = "innioasis,y1-cpufreq" },
+	{}
+};
+MODULE_DEVICE_TABLE(of, y1_cpufreq_match);
+
+static struct platform_driver y1_cpufreq_plat_driver = {
+	.probe = y1_cpufreq_probe,
+	.driver = {
+		.name = "y1-cpufreq",
+		.of_match_table = y1_cpufreq_match,
+	},
+};
+builtin_platform_driver(y1_cpufreq_plat_driver);
+
+MODULE_DESCRIPTION("Innioasis Y1 MT6572 CPUFreq + VPROC DVFS driver");
 MODULE_LICENSE("GPL");

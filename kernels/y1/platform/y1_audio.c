@@ -306,6 +306,7 @@ static const struct snd_pcm_hardware y1_pcm_hw = {
 static int y1_pcm_open(struct snd_pcm_substream *ss)
 {
 	struct y1_audio *a = snd_pcm_substream_chip(ss);
+	clk_prepare_enable(a->clk);
 	ss->runtime->hw = y1_pcm_hw;
 	a->substream = ss;
 	return 0;
@@ -340,6 +341,7 @@ static int y1_pcm_close(struct snd_pcm_substream *ss)
 		gpiod_set_value_cansleep(a->spk_gpio, 0);
 	y1_pmic_dac_disable(a);
 	a->substream = NULL;
+	clk_disable_unprepare(a->clk);
 	return 0;
 }
 
@@ -467,6 +469,7 @@ static enum hrtimer_restart y1_cap_timer_cb(struct hrtimer *t)
 static int y1_cap_open(struct snd_pcm_substream *ss)
 {
 	struct y1_audio *a = snd_pcm_substream_chip(ss);
+	clk_prepare_enable(a->clk);
 	ss->runtime->hw = y1_cap_hw;
 	a->cap_substream = ss;
 	return 0;
@@ -484,6 +487,7 @@ static int y1_cap_close(struct snd_pcm_substream *ss)
 		writel(readl(a->afe + AFE_ADDA_UL_SRC_CON0) & ~1U, a->afe + AFE_ADDA_UL_SRC_CON0);
 	y1_pmic_ul_disable(a);
 	a->cap_substream = NULL;
+	clk_disable_unprepare(a->clk);
 	return 0;
 }
 
@@ -696,6 +700,7 @@ static int y1_trans_sw_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *u
 	a->transparency_on = on;
 	if (on) {
 		unsigned int rate = a->active_rate ? a->active_rate : 48000;
+		clk_prepare_enable(a->clk);
 		writel(0x60004000U, a->afe + AFE_TOP_CON0);
 		writel(readl(a->afe + AFE_DAC_CON0) | 1U, a->afe + AFE_DAC_CON0);
 		writel(0xf74f0000U, a->afe + AFE_ADDA_DL_SRC2_CON1);
@@ -721,6 +726,7 @@ static int y1_trans_sw_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *u
 		}
 		if (!a->running && !a->substream)
 			y1_pmic_dac_disable(a);
+		clk_disable_unprepare(a->clk);
 	}
 	return 1;
 }
@@ -1071,9 +1077,10 @@ static int y1_audio_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, a);
 	g_y1_audio = a;
-	/* Power down preloader-leftover MT6323 analog DAC/HP rails at boot so idle
-	 * and BT-only sessions don't waste power on unused analog bias. */
+	/* Power down preloader-leftover MT6323 analog DAC/HP rails and gate AFE clock
+	 * at boot so idle and BT-only sessions don't waste power on unused audio hardware. */
 	y1_pmic_dac_disable(a);
+	clk_disable_unprepare(a->clk);
 	proc_create("y1_audio", 0644, NULL, &y1_audio_proc_ops);
 	dev_info(dev, "MT6572 AFE + MT6323 DAC ALSA card ready (pmic=%p, dma=%pad, irq=%d)\n",
 		 a->pmic, &a->dma_addr, a->irq);

@@ -51,6 +51,7 @@
 #define MT6572_EINT_MASK_CLR  0x100
 #define MT6572_EINT_SENS_SET  0x180
 #define MT6572_EINT_POL_SET   0x340
+#define MT6572_EINT_D0EN_AP   0x400
 #define MT6572_EINT_D0EN      0xf00
 
 struct y1_pmic_keys {
@@ -253,6 +254,8 @@ static void y1_pmic_setup_irq_hw(struct y1_pmic_keys *pk)
 		writel(pk->eint_bit, pk->eint_base + MT6572_EINT_MASK_SET);
 		writel(pk->eint_bit, pk->eint_base + MT6572_EINT_SENS_SET);
 		writel(pk->eint_bit, pk->eint_base + MT6572_EINT_POL_SET);
+		writel(readl(pk->eint_base + MT6572_EINT_D0EN_AP) | pk->eint_bit,
+		       pk->eint_base + MT6572_EINT_D0EN_AP);
 		writel(readl(pk->eint_base + MT6572_EINT_D0EN) | pk->eint_bit,
 		       pk->eint_base + MT6572_EINT_D0EN);
 		writel(pk->eint_bit, pk->eint_base + MT6572_EINT_INTACK);

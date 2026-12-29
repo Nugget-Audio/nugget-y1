@@ -267,12 +267,11 @@ static void cpu_set_mode_locked(int mode)
 
         switch (mode) {
         case INNI_CPU_MODE_POWERSAVE:
-            /* Clamp strictly to the lowest MT6572 OPP (299 MHz) using 'userspace'
-             * governor BEFORE tightening bounds so ondemand cannot spike frequency. */
+            /* Lock strictly to the lowest MT6572 OPP (299 MHz / /4 divider / 1.05V)
+             * using the kernel 'powersave' governor so frequency can NEVER jump. */
             inni_sysfs_write("/proc/cpufreq/usb_raise_freq", "0\n");
-            write_cpu_node(cpu, "scaling_governor", "userspace\n");
+            write_cpu_node(cpu, "scaling_governor", "powersave\n");
             write_cpu_freq_bounds(cpu, min_f, min_f);
-            write_cpu_node(cpu, "scaling_setspeed", min_f);
             inni_sysfs_write("/proc/cpufreq/cpufreq_cur_freq", min_f);
             break;
 
@@ -297,13 +296,27 @@ static void cpu_set_mode_locked(int mode)
         case INNI_CPU_MODE_DYNAMIC:
         default:
         {
-            /* Ondemand min_opp (299 MHz) - customizable dynamic_max_khz (default 1001 MHz) */
+            /* Smooth battery-friendly dynamic scaling (299 MHz .. dynamic_max_khz).
+             * Prefer 'conservative' on Nugget 6.18 so frequency doesn't spike wildly
+             * to 1 GHz on brief 10ms UI ticks; fall back to tuned 'ondemand'. */
             cpu_load_dynamic_max_from_conf();
             char max_str[24];
             snprintf(max_str, sizeof(max_str), "%d\n", dynamic_max_khz);
             inni_sysfs_write("/proc/cpufreq/usb_raise_freq", "0\n");
             write_cpu_freq_bounds(cpu, min_f, max_str);
-            write_cpu_node(cpu, "scaling_governor", "ondemand\n");
+            char gov_path[96];
+            snprintf(gov_path, sizeof(gov_path),
+                     "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_governor", cpu);
+            if (!inni_sysfs_write(gov_path, "conservative\n")) {
+                write_cpu_node(cpu, "scaling_governor", "ondemand\n");
+                inni_sysfs_write("/sys/devices/system/cpu/cpufreq/ondemand/sampling_rate", "100000\n");
+                inni_sysfs_write("/sys/devices/system/cpu/cpufreq/ondemand/up_threshold", "90\n");
+            } else {
+                inni_sysfs_write("/sys/devices/system/cpu/cpufreq/conservative/sampling_rate", "100000\n");
+                inni_sysfs_write("/sys/devices/system/cpu/cpufreq/conservative/up_threshold", "85\n");
+                inni_sysfs_write("/sys/devices/system/cpu/cpufreq/conservative/down_threshold", "40\n");
+                inni_sysfs_write("/sys/devices/system/cpu/cpufreq/conservative/freq_step", "25\n");
+            }
             break;
         }
         }

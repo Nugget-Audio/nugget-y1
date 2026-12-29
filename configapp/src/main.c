@@ -966,15 +966,14 @@ static void act_open_font(void)
 
 static int get_cpu_mode(void)
 {
-    int idx = g_cfg.cpu_mode + 1;
-    return (idx < 0 || idx > 5) ? 0 : idx;
+    int idx = g_cfg.cpu_mode;
+    return (idx < 0 || idx > 4) ? 0 : idx;
 }
 static void set_cpu_mode(int v)
 {
-    g_cfg.cpu_mode = (v <= 0) ? -1 : ((v > 5) ? 4 : (v - 1));
+    g_cfg.cpu_mode = (v < 0) ? 0 : ((v > 4) ? 4 : v);
     save_settings_conf();
-    if (g_cfg.cpu_mode >= 0)
-        inni_cpu_set_mode(g_cfg.cpu_mode);
+    inni_cpu_set_mode(g_cfg.cpu_mode);
     inni_cpu_set_dynamic_max_mhz(g_cfg.dynamic_max_mhz);
     inni_audio_set_dma_buffer_kb(g_cfg.audio_dma_kb);
     inni_audio_set_speaker_support_enabled(g_cfg.speaker_enabled != 0);
@@ -2422,7 +2421,7 @@ static void set_speaker_volume_pct(int v) {
 }
 
 static struct cfg_item cpu_items[] = {
-    { "cpu_mode",         STR_CPU_GOVERNOR_EN,     STR_CPU_GOVERNOR_KO,     NULL, NULL, "cpu",     CFG_TYPE_CHOICE,   0, 5, 1, NULL, cpu_mode_choices, cpu_mode_choices_ko, 6, get_cpu_mode,     set_cpu_mode,     NULL, NULL },
+    { "cpu_mode",         STR_CPU_GOVERNOR_EN,     STR_CPU_GOVERNOR_KO,     NULL, NULL, "cpu",     CFG_TYPE_CHOICE,   0, 4, 1, NULL, cpu_mode_choices, cpu_mode_choices_ko, 5, get_cpu_mode,     set_cpu_mode,     NULL, NULL },
     { "dynamic_max_mhz",  "Dynamic Max Clock",     "동적 최대 클럭",         "Max frequency in Dynamic mode", "동적 모드 최대 CPU 클럭", "cpu", CFG_TYPE_CHOICE, 0, 5, 1, NULL, dyn_max_choices, dyn_max_choices, 6, get_dynamic_max, set_dynamic_max, NULL, NULL },
     { "dual_core",        STR_DUAL_CORE_EN,        STR_DUAL_CORE_KO,        NULL, NULL, "cpu",     CFG_TYPE_TRISTATE, 0, 2, 1, NULL, NULL,             NULL,                0, get_dual_core,    set_dual_core,    NULL, NULL },
     { "screen_off_clamp", STR_SCREEN_OFF_CLAMP_EN, STR_SCREEN_OFF_CLAMP_KO, STR_CLAMP_TO_390MHZ_OFF_SCREEN_EN, STR_CLAMP_TO_390MHZ_OFF_SCREEN_KO, "sliders", CFG_TYPE_TRISTATE, 0, 2, 1, NULL, NULL, NULL, 0, get_screen_clamp, set_screen_clamp, NULL, NULL },

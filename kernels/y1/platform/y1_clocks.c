@@ -140,7 +140,8 @@ static int y1_clocks_probe(struct platform_device *pdev)
 		g->lock = lock;
 		init.name = y1_clk_defs[i].name;
 		init.ops = &y1_gate_ops;
-		init.flags = CLK_IGNORE_UNUSED;
+		/* Allow CCF to gate unused GPU (MFG) and Audio clocks for battery life */
+		init.flags = (i == Y1_CLK_MFG || i == Y1_CLK_AUDIO) ? 0 : CLK_IGNORE_UNUSED;
 		g->hw.init = &init;
 		ret = devm_clk_hw_register(dev, &g->hw);
 		if (ret)

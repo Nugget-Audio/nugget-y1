@@ -128,7 +128,7 @@
 
 			pmic_keys: pmic-keys {
 				compatible = "innioasis,y1-pmic-keys";
-				interrupts = <GIC_SPI 76 IRQ_TYPE_LEVEL_LOW>;
+				interrupts = <GIC_SPI 76 IRQ_TYPE_LEVEL_HIGH>;
 				innioasis,eint-base = <0x1000b000>;
 				innioasis,eint-num = <16>;
 				wakeup-source;
@@ -152,7 +152,7 @@
 				regulators {
 					compatible = "mediatek,mt6323-regulator";
 
-					buck_vproc {
+					buck_vproc: buck_vproc {
 						regulator-name = "vproc";
 						regulator-min-microvolt = <700000>;
 						regulator-max-microvolt = <1493750>;
@@ -327,7 +327,7 @@
 				pinctrl-names = "default";
 				pinctrl-0 = <&wheel_eint_state>;
 				reset-gpios = <&pio 134 GPIO_ACTIVE_LOW>;
-				interrupts = <GIC_SPI 76 IRQ_TYPE_LEVEL_LOW>;
+				interrupts = <GIC_SPI 76 IRQ_TYPE_LEVEL_HIGH>;
 				innioasis,eint-base = <0x1000b000>;
 				innioasis,eint-num = <2>;
 			};
@@ -433,6 +433,13 @@
 			vcn28-supply = <&vcn28>;
 			vcn33-bt-supply = <&vcn33_bt>;
 			vcn33-wifi-supply = <&vcn33_wifi>;
+			status = "okay";
+		};
+
+		/* MT6572 CPUFreq DVFS (TOP_CKDIV1 + MT6323 buck_vproc voltage scaling) */
+		y1_cpufreq: y1-cpufreq {
+			compatible = "innioasis,y1-cpufreq";
+			vproc-supply = <&buck_vproc>;
 			status = "okay";
 		};
 	};

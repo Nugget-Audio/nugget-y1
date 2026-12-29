@@ -5,10 +5,10 @@
 #define TR_ID(id)  TR(id##_EN, id##_KO)
 
 static const char *cpu_mode_choices[] = {
-    "Dynamic", "Powersave 390M", "Balanced 1.0G", "Perf 1.2G", "Turbo 1.3G"
+    "Dynamic", "Powersave 299M", "Balanced 1.0G", "Perf 1.2G", "Turbo 1.3G"
 };
 static const char *cpu_mode_choices_ko[] = {
-    "자동 (Dynamic)", "절전 390M", "균형 1.0G", "고성능 1.2G", "터보 1.3G"
+    "자동 (Dynamic)", "절전 299M", "균형 1.0G", "고성능 1.2G", "터보 1.3G"
 };
 
 static const char *bt_codec_choices[] = { "SBC", "SBC XQ", "AAC" };
