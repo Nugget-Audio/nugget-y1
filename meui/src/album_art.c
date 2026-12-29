@@ -1,5 +1,5 @@
 #include "album_art.h"
-#include "liby1.h"
+#include "innilib.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -411,7 +411,7 @@ const struct art_bitmap *album_art_get_for_track(const struct ipod_track *tr)
 
     /* 1. Native iPod ArtworkDB */
     if (tr->rb_path[0] &&
-        y1_ipod_native_load_albumart_rgb565(tr->rb_path, &slot->bmp.rgb565, &slot->bmp.w, &slot->bmp.h)) {
+        inni_ipod_native_load_albumart_rgb565(tr->rb_path, &slot->bmp.rgb565, &slot->bmp.w, &slot->bmp.h)) {
         slot->has_art = true;
         return &slot->bmp;
     }

@@ -8,7 +8,7 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
-#include "liby1.h"
+#include "innilib.h"
 
 #ifdef HAVE_WPE_WEBKIT
 #include <glib.h>
@@ -239,7 +239,7 @@ static gboolean on_load_failed(WebKitWebView *view, WebKitLoadEvent event,
     (void)event; (void)ud;
     const char *msg = (error && error->message) ? error->message : "Unable to load page";
     const char *uri = failing_uri ? failing_uri : "";
-    y1_logf("[browser] load-failed (%s): %s", uri, msg);
+    inni_logf("[browser] load-failed (%s): %s", uri, msg);
     /* Ignore cancelled loads (e.g. user clicked a new link mid-load) */
     if (error && error->domain == WEBKIT_NETWORK_ERROR &&
         error->code == WEBKIT_NETWORK_ERROR_CANCELLED)
@@ -270,7 +270,7 @@ static gboolean on_load_failed_tls(WebKitWebView *view, const gchar *failing_uri
 {
     (void)cert; (void)ud;
     const char *uri = failing_uri ? failing_uri : "";
-    y1_logf("[browser] TLS error (%s): flags=0x%x", uri, (unsigned)errors);
+    inni_logf("[browser] TLS error (%s): flags=0x%x", uri, (unsigned)errors);
     char html[1536];
     snprintf(html, sizeof(html),
         "<!DOCTYPE html><html><head><meta charset='utf-8'>"
@@ -300,7 +300,7 @@ static void on_web_process_terminated(WebKitWebView *view,
                      : (reason == WEBKIT_WEB_PROCESS_EXCEEDED_MEMORY_LIMIT) ? "EXCEEDED_MEMORY_LIMIT"
                      : "TERMINATED_BY_API";
     fprintf(stderr, "[browser] WPEWebProcess terminated: %s\n", rstr);
-    y1_logf("[browser] WPEWebProcess terminated: %s", rstr);
+    inni_logf("[browser] WPEWebProcess terminated: %s", rstr);
 }
 
 static void on_load_progress(WebKitWebView *view, GParamSpec *pspec, gpointer user_data)

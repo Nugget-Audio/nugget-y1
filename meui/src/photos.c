@@ -1,5 +1,5 @@
 #include "photos.h"
-#include "liby1.h"
+#include "innilib.h"
 #include "stb_image.h"
 
 #include <stdio.h>
@@ -288,10 +288,10 @@ void photos_scan(void)
     scan_photo_dir("/mnt/sdcard/iPod_Control/Photos", 0);
 
     /* Also include iTunes-synced Photo Database (.ithmb) photos */
-    int ipod_cnt = y1_ipod_photo_count();
+    int ipod_cnt = inni_ipod_photo_count();
     for (int i = 0; i < ipod_cnt; i++) {
-        struct y1_ipod_photo_info pi;
-        if (y1_ipod_photo_get_info(i, &pi)) {
+        struct inni_ipod_photo_info pi;
+        if (inni_ipod_photo_get_info(i, &pi)) {
             char vpath[64];
             snprintf(vpath, sizeof(vpath), "ipodphoto:%d", i);
             push_photo(vpath, pi.name, (uint64_t)pi.timestamp);
@@ -318,21 +318,21 @@ void photos_scan(void)
     }
 
     /* Collect iTunes Photo Albums (excluding master "All Photos" which is always first) */
-    int ipod_ac = y1_ipod_photo_album_count();
+    int ipod_ac = inni_ipod_photo_album_count();
     int max_albums = ipod_ac + 64;
     if (max_albums > 0) {
         g_albums = calloc((size_t)max_albums, sizeof(struct photo_album_entry));
     }
     if (g_albums && ipod_to_all) {
         for (int a = 0; a < ipod_ac && g_album_count < max_albums; a++) {
-            struct y1_ipod_photo_album_info ai;
-            if (!y1_ipod_photo_album_get_info(a, &ai) || ai.is_master || ai.photo_count <= 0)
+            struct inni_ipod_photo_album_info ai;
+            if (!inni_ipod_photo_album_get_info(a, &ai) || ai.is_master || ai.photo_count <= 0)
                 continue;
             int *idxs = malloc(sizeof(int) * (size_t)ai.photo_count);
             if (!idxs) continue;
             int cnt = 0;
             for (int k = 0; k < ai.photo_count; k++) {
-                int pidx = y1_ipod_photo_album_get_photo_index(a, k);
+                int pidx = inni_ipod_photo_album_get_photo_index(a, k);
                 if (pidx >= 0 && pidx < ipod_cnt && ipod_to_all[pidx] >= 0)
                     idxs[cnt++] = ipod_to_all[pidx];
             }
@@ -610,7 +610,7 @@ const struct photo_bitmap *photos_get_thumb(int idx)
         int pidx = atoi(g_photos[idx].path + 10);
         uint16_t *raw565 = NULL;
         int sw = 0, sh = 0;
-        if (y1_ipod_photo_load_rgb565(pidx, &raw565, &sw, &sh) && raw565) {
+        if (inni_ipod_photo_load_rgb565(pidx, &raw565, &sw, &sh) && raw565) {
             bmp = rgb565_to_rgb565_thumb_cover(raw565, sw, sh, THUMB_W, THUMB_H);
             free(raw565);
         }
@@ -664,7 +664,7 @@ const struct photo_bitmap *photos_get_full(int idx)
         int pidx = atoi(g_photos[idx].path + 10);
         uint16_t *raw565 = NULL;
         int sw = 0, sh = 0;
-        if (!y1_ipod_photo_load_rgb565(pidx, &raw565, &sw, &sh) || !raw565)
+        if (!inni_ipod_photo_load_rgb565(pidx, &raw565, &sw, &sh) || !raw565)
             return NULL;
         g_full_bmp.rgb565 = raw565;
         g_full_bmp.w = sw;

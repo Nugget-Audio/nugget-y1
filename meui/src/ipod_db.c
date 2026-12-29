@@ -1,6 +1,6 @@
 #define _FILE_OFFSET_BITS 64
 #include "ipod_db.h"
-#include "liby1.h"
+#include "innilib.h"
 
 #include <stdio.h>
 #include <stdlib.h>

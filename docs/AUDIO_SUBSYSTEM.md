@@ -1,94 +1,83 @@
 🌐 [한국어](kr/AUDIO_SUBSYSTEM.md) | **English**
 
-# Audio Subsystem: MediaTek EAC & MT6323
+# Audio Subsystem (Nugget OS 3.0.0 — Linux 6.18.56 & InniLib 2.0)
 
-This document details the audio hardware architecture, driver interface, sample rate switching, transient pop mitigation, and gain staging on the Innioasis Y1 hosted Rockbox port.
+This document details the audio hardware architecture, pure-C ALSA PCM playback & capture drivers, hardware Transparency Mode, headphone jack/MFB sensing, and gain staging in **Nugget OS 3.0.0** across **Innioasis Y1** and **Innioasis Y2**.
 
 ---
 
-## 1. Hardware Signal Path
+## 1. Hardware Signal Path (Nugget 6.18.56)
 
 ```mermaid
 flowchart LR
-    RB["Rockbox Codec Engine\n(16-bit Stereo PCM)"]
-    DEV["/dev/eac\n(MediaTek EAC Device Node)"]
-    DSP["MT6572 Audio DSP\n(I2S Digital Filters)"]
-    PMIC["MT6323 PMIC\n(Stereo DAC & Headphone Amp)"]
-    HP["3.5mm Headphone Jack\n(accdet Sensing)"]
+    APP["Rockbox / MeUI / Apps\n(16-bit Stereo PCM)"]
+    HAL["InniLib 2.0 (inni_audio.c)\nPure-C ALSA ioctls + A11y DSP"]
+    ALSA["ALSA Card 0 (y1audio / y2)\n/dev/snd/pcmC0D0p & pcmC0D0c\n/dev/snd/controlC0"]
+    AFE["MT6572 / MT6582 AFE\nDL1 Playback + VUL Capture\n+ HW Hear-Through (I03->O03/O04)"]
+    DAC["Y1: MT6323 PMIC DAC/ADC\nY2: CS43131 DAC + AW87559"]
+    HP["3.5mm Jack & Mic\n(/proc/y1_jack + ACCDET MFB)"]
 
-    RB -->|write PCM frames| DEV
-    DEV -->|DMA FIFO| DSP
-    DSP -->|I2S Bus| PMIC
-    PMIC -->|Analog Out| HP
+    APP -->|PCM / Mixer| HAL
+    HAL -->|SNDRV_PCM / CTL IOCTL| ALSA
+    ALSA -->|Coherent DMA| AFE
+    AFE -->|NewIF / I2S| DAC
+    DAC -->|Analog Out / Mic In| HP
 ```
 
 ---
 
-## 2. Kernel Interface: `/dev/eac`
+## 2. Nugget 6.18 Pure-C ALSA Interface (`y1_audio.c` & `inni_audio.c`)
 
-Downstream MediaTek kernel 3.4.67 routes digital PCM audio through the Enhanced Audio Controller character device (`/dev/eac`) instead of standard ALSA PCM devices.
+Nugget OS 3.0.0 talks directly to Linux ALSA character devices via `SNDRV_PCM_IOCTL_*` and `SNDRV_CTL_IOCTL_*` with **zero `libasound` dependency**:
 
-### 2.1 Configuration Parameters
-- Sample Rates: 44,100 Hz and 48,000 Hz native hardware clocking.
-- Encoding: 16-bit signed integer (`int16_t`), little-endian, stereo interleaved (L, R, L, R...).
-- Frame Size: 4 bytes per stereo sample pair.
-- Buffer Depth: 8,192 bytes (2,048 stereo frames, ~46.4ms buffer latency at 44.1 kHz).
-- Thread Scheduling: `SCHED_FIFO` real-time priority 80.
+### 2.1 Playback Stream (`/dev/snd/pcmC0D0p`)
+- **Format**: 16-bit signed little-endian (`S16_LE`), stereo interleaved, `44,100 Hz` and `48,000 Hz`.
+- **DMA**: 64 KB coherent ring buffer (`AFE_DL1_BASE..END`), IRQ1-driven with `hrtimer` fallback, zeroed cleanly on `prepare()`.
+- **Y1 Audio Quality Sequence (`y1_audio.c`)**:
+  - Soft-mutes PMIC digital downlink (`AFE_DL_SDM_CON0/1 = 0xffff`) and gates PMIC NewIF + `top_ctl_trigger()` before analog setup.
+  - Powers up MT6323 analog VREF/DAC + headphone amp **without** energizing microphone preamps (`PREAMPL/R`), `ADCL/R`, or `MICBIAS` during pure playback, eliminating analog hiss injection on the headphone rail.
+  - Defaults `Speaker Playback Switch` to `OFF` so speaker output does not bleed while headphones are connected.
+  - Programs `AFE_ADDA_DL_SRC2_CON0` to `0x73001803` (44.1 kHz) / `0x83001803` (48 kHz) with bit 1 (`DL_2_GAIN_ON_CTL`) enabled and brings up AFE `I2S_CON1` + PMIC `NEWIF_CFG1` + `UL_DL_CON0` in exact lockstep.
 
----
+### 2.2 Microphone Capture Stream (`/dev/snd/pcmC0D0c`)
+- **Format**: `S16_LE` stereo, `8 / 16 / 32 / 48 kHz`, 32 KB coherent MT6572 VUL DMA ring (`AFE_VUL_BASE..END`, IRQ2 + `hrtimer` fallback).
+- **Analog Uplink**: Enables MT6323 `MICBIAS`, `PREAMPL/R`, `ADCL/R`, and selects `MUX_IN_MIC1` (`AIN0`, built-in mic) or `MUX_IN_MIC2` (`AIN1`, headset TRRS mic with clean DC `ACCDET_SWCTRL = 0x0070` bias).
+- **Userspace Filtering (`inni_audio_rec_read`)**: Applies a 1st-order ~60 Hz DC-blocking high-pass filter and a gentle ~9 kHz low-pass filter.
 
-## 3. Transient Pop & Click Elimination
+### 2.3 ALSA Mixer Controls (`/dev/snd/controlC0`)
 
-### 3.1 Failure Mechanisms
-1. **PLL Divisor Shifts:** Switching audio clocks between 44.1 kHz and 48.0 kHz abruptly disrupted the MT6323 delta-sigma modulator, causing DC offset steps.
-2. **Buffer Flush Truncation:** Halting audio without draining the FIFO left the output biased away from 0V, generating a transient click when the amplifier powered down.
-3. **FM Radio Sharing:** Shared analog paths caused line interference during digital audio initialization.
-
-### 3.2 Implemented Fixes
-- **Digital Settling Buffer:** Before closing the audio device or altering sample rate dividers, 256 samples of zero-amplitude PCM ($0x0000$) are written to `/dev/eac` to allow the analog reconstruction filters to settle to neutral ground.
-- **Hardware Mute Sequencing:** The analog headphone amplifier line is muted prior to PLL clock changes, and unmuted only after valid frames pre-fill the DMA ring buffer.
-- **Identical Rate Bypass:** Track transitions with identical sample rates bypass driver reconfiguration entirely for seamless gapless playback.
-
----
-
-## 4. Gain Staging & Volume Control
-
-Gain management combines digital attenuation with analog PGA control:
-- **Digital Gain:** Software PCM attenuation up to 0 dBFS (avoiding digital clipping).
-- **Analog Headphone PGA (`MT6323_AUDTOP_CON5`, `0x70a`):** `y1_audio_set_hp_analog_gain(idx_l, idx_r)` writes 3-bit gain indices (`0..7`, 2 dB/step) to bits `[14:12]` (L) and `[10:8]` (R) while preserving headphone mux/power bits `[4:0]` (`0x0014`).
+| Control Name | Type / Range | Purpose |
+| :--- | :--- | :--- |
+| `Master Playback Volume` | Integer `0..100` | Coarse playback volume mapped with rounded PGA index. |
+| `Headphone PGA Index` | 2× Integer `0..7` (L/R) | Exact MT6323 `AUDTOP_CON5` analog PGA (`0` = loudest, `7` = quietest, 2 dB/step) with 1-step depop ramping (500 µs/step). |
+| `Speaker Playback Switch` | Boolean `0..1` | Enables/disables speaker amplifier GPIO (defaults OFF). |
+| `Transparency Switch` | Boolean `0..1` | Enables/disables hardware UL ADC → DL DAC hear-through (`AFE_CONN1` bit 19, `AFE_CONN2` bit 3). |
+| `Transparency Volume` | Integer `0..100` | `0` mutes hear-through interconnect; `1..100` maps to MT6323 Mic PGA steps `1..5` (`+6..+30 dB`). |
+| `Capture Source` | Integer `0..1` | `0` = Built-in Internal Mic (`AIN0`), `1` = Wired Headset TRRS Mic (`AIN1`). |
+| `Capture PGA` | Integer `0..5` | MT6323 uplink mic preamp gain (`0..+30 dB`, 6 dB/step). |
 
 ---
 
-## 5. Headphone Detection
+## 3. Gain Staging & Bluetooth AVRCP Absolute Volume
 
-The 3.5mm jack state is exposed by the `accdet` driver via `/sys/class/switch/h2w/state`:
-- `0`: No jack inserted
-- `1`: 4-pole TRRS headset (with microphone)
-- `2`: 3-pole TRS headphones
-
-`liby1` exposes `y1_jack_get_raw_state()`, `y1_jack_is_inserted()`, and `y1_jack_has_mic()`. Inline remote button events (MFB) are delivered via the `ACCDET` `/dev/input/event*` device, with debounce tuned by `y1_pmic_tune_accdet_debounce()`.
+- **Wired Output**: Rockbox (`pcm-eac.c`) combines software PCM attenuation (<= 0 dBFS) with exact L/R hardware analog PGA (`inni_audio_set_hp_analog_gain(idx_l, idx_r)` -> `"Headphone PGA Index"`).
+- **Bluetooth Output**: When `inni_bt_has_absolute_volume()` is true, PCM stays at unity `0 dBFS` (mute only at min/0%) to avoid double attenuation; non-Absolute-Volume sinks map smoothly across `-48 dB..0 dB`.
+- **Accessibility DSP (`inni_a11y.c`)**: Hooked in both `inni_audio_write_pcm()` and `inni_bt_a2dp_write_pcm()` for system-wide mono downmix, L/R balance, and volume limiting.
 
 ---
 
-## 6. Sample Rate Switching & Inter-Channel Phase Synchronization
+## 4. Headphone Jack Detection & MFB (`y1_pmic_keys.c` + `inni_input.c`)
 
-### 6.1 Frequency Switching Audio Degradation
-Repeated switching between tracks of different sample rates (e.g., 44.1 kHz $\leftrightarrow$ 48.0 kHz) led to progressive audio quality loss: vocals lost center presence, high frequencies suffered comb filtering, and the stereo image collapsed into a diffuse background reverberation ("muddier sound getting further away") despite unchanged RMS level.
+- **MT6323 ACCDET Hardware**: `y1_pmic_keys.c` ungates the 32 kHz ACCDET clock (`TOP_CKPDN_CON1_CLR = 0x0200`), enables `ACCDET_CTRL (0x077c)` + `ACCDET_SWCTRL (0x077e)`, and sets ~12 ms hook-key debounce (`0x0786/0x0788`).
+- **Jack State (`/proc/y1_jack`)**:
+  - `0`: Unplugged
+  - `1`: 4-pole TRRS headset (with microphone)
+  - `2`: 3-pole TRS headphones
+- **Inline Remote (MFB)**: Reported via the `ACCDET` evdev device (`KEY_PLAYPAUSE`) and mapped by `inni_input_poll()` to `INNI_BTN_HEADSET_MFB`.
+- **Transparency Safety**: `inni_jack_is_settled(1000)` waits 1 second after plug-in before enabling hardware hear-through to prevent jack-insertion pops.
 
-### 6.2 Root Cause Analysis
-1. **Inter-Channel Frame Alignment Desynchronization (`pcm_worker`):**
-   When `write(eac_fd)` returned a partial byte count (non-multiple of 4), `written &= ~3` stripped unaligned bytes from the user-space counter while the kernel circular buffer advanced by the unaligned count. On the subsequent write iteration, the user-space buffer offset started at a 2-byte misaligned boundary, swapping Left and Right channels and introducing a 1-sample inter-channel time delay ($d = 1 / f_s \approx 22.7\,\mu\text{s}$). With successive rate transitions, this phase shift accumulated, producing severe comb filtering and destructive center-channel cancellation.
-2. **PMIC FIR Reconstruction Filter Corruption:**
-   Reconfiguring `AFE_PMIC_NEWIF_CFG0` (0x108), `AFE_I2S_CON1` (0x34), PMIC NewIF frequency (`0x4024`), and PMIC Codec rate (`0x4002`) while PMIC Downlink (`0x4014`) and PMIC Audio Digital Master (`0x4000`) were active disrupted the internal FIR decimation and interpolation filter delay lines in the MT6323, corrupting the reconstruction filter state.
-3. **Stuck PMIC CDC Clock Sync Trigger:**
-   The function `top_ctl_trigger()` calculated `toggle = ((~val) << 8) & 0x300` using register `0x4016`. Because bits 0 and 1 of `0x4016` read zero, shifting by 8 produced a constant `0x300`, preventing the necessary clock sync edge on subsequent transitions.
-4. **Kernel Ring Buffer Stale Data & Unaligned Pointers:**
-   Changing clock rates without resetting the 32 KB coherent DL1 DMA buffer left stale samples from the previous song playing at the new clock rate and allowed kernel read/write pointers to begin at arbitrary non-zero offsets. Concurrently, `sink_set_freq()` ran without holding `sink_lock()`, allowing `pcm_worker` to write audio data during hardware register programming.
+---
 
-### 6.3 Implementation
-- **Zero-Padding Frame Alignment:** In `pcm_worker`, when `written & 3 != 0`, zero padding (`4 - unaligned` bytes) is written directly to `/dev/eac` to restore the kernel ring buffer to a 4-byte boundary. User-space pointers advance by the full frame size (`written + pad_len`), maintaining 4-byte stereo alignment and eliminating channel swapping or phase delay.
-- **PMIC Gating:** In `sink_set_freq()`, PMIC downlink (`0x4014`) and master (`0x4000`) are gated to 0 before altering sample rate dividers, and re-enabled after registers and digital gain (`0x4006`, `0x4008` = 0 dB) are settled.
-- **Ring Buffer Pointer Reset:** On sample rate changes, `AUDDRV_FREE_DL1_BUF`, `AUDDRV_ALLOCATE_DL1_BUF`, and `SET_MEMIF_FP` reset kernel circular buffer pointers to 0.
-- **Toggling CDC Clock Trigger:** In `pcm-eac.c` and `unmute_eac.c`, `top_ctl_trigger()` toggles clock sync bits using `(val ^ 0x300) & 0x300`.
-- **Concurrency Locking:** `sink_set_freq()` is wrapped in `sink_lock()` and `sink_unlock()`, clearing `pcm_data` under `pcm_mtx` so Rockbox feeds newly aligned frames only after hardware stabilization.
+## 5. Legacy Linux 3.4.67 Fallback (`/dev/eac`)
 
+When `inni_kernel_is_nugget()` is `false`, `inni_audio.c` falls back to `/dev/eac` ioctls (`AUDDRV_ALLOCATE_DL1_BUF`, `AUDDRV_SET_AFEREG`, `AUDDRV_SET_ANAREG`) and `/sys/class/switch/h2w/state`, retaining 4-byte zero-padded frame alignment and PMIC NewIF gating on sample rate transitions.

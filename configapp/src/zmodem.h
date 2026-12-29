@@ -129,7 +129,7 @@ static void zm_send_hex_hdr(uint8_t type, uint32_t pos)
     };
     uint16_t crc = zm_crc16_buf(hdr, 5);
     char out[32];
-    int n = snprintf(out, sizeof(out), "**\x18B%02x%02x%02x%02x%02x%02x%02x\r\n",
+    int n = snprintf(out, sizeof(out), "**\x18" "B%02x%02x%02x%02x%02x%02x%02x\r\n",
                      hdr[0], hdr[1], hdr[2], hdr[3], hdr[4],
                      (crc >> 8) & 0xFF, crc & 0xFF);
     zm_write_raw(out, (size_t)n);

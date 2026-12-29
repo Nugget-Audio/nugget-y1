@@ -1,5 +1,5 @@
 #include "audio_player.h"
-#include "liby1.h"
+#include "innilib.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -510,12 +510,12 @@ static void apply_hw_volume(int vol_pct)
     if (vol_pct < 0) vol_pct = 0;
     if (vol_pct > 100) vol_pct = 100;
     int gain = volume_pct_to_hp_idx(vol_pct);
-    y1_audio_set_hp_analog_gain(gain, gain);
-    y1_audio_set_fm_volume_cb(volume_pct_to_cb(vol_pct));
-    if (y1_fm_is_powered()) {
+    inni_audio_set_hp_analog_gain(gain, gain);
+    inni_audio_set_fm_volume_cb(volume_pct_to_cb(vol_pct));
+    if (inni_fm_is_powered()) {
         int fm_vol = (vol_pct == 0) ? 0 : ((vol_pct * 15 + 50) / 100);
         if (fm_vol > 15) fm_vol = 15;
-        y1_fm_set_volume(fm_vol);
+        inni_fm_set_volume(fm_vol);
     }
 }
 
@@ -559,8 +559,8 @@ static int             g_out_vol = 70;
 
 static int volume_pct_to_active_sw_q12(int vol_pct)
 {
-    if (!g_rx_active && (y1_bt_is_connected() || y1_bt_a2dp_is_streaming())) {
-        if (y1_bt_has_absolute_volume())
+    if (!g_rx_active && (inni_bt_is_connected() || inni_bt_a2dp_is_streaming())) {
+        if (inni_bt_has_absolute_volume())
             return (vol_pct <= 0) ? 0 : 4096;
         return volume_pct_to_bt_sw_q12(vol_pct);
     }
@@ -737,7 +737,7 @@ static void pace_bt_a2dp_write(const int16_t *pcm, size_t frames, uint32_t sr)
         g_bt_pace_ns = now;
     }
 
-    while (g_running && y1_bt_a2dp_is_streaming()) {
+    while (g_running && inni_bt_a2dp_is_streaming()) {
         now = ap_now_ns();
         if (now >= g_bt_pace_ns)
             break;
@@ -748,9 +748,9 @@ static void pace_bt_a2dp_write(const int16_t *pcm, size_t frames, uint32_t sr)
         usleep((useconds_t)rem_us);
     }
 
-    while (g_running && y1_bt_a2dp_is_streaming()) {
-        if (y1_bt_a2dp_get_ring_free() >= frames) {
-            y1_bt_a2dp_write_pcm(pcm, frames * 4, sr);
+    while (g_running && inni_bt_a2dp_is_streaming()) {
+        if (inni_bt_a2dp_get_ring_free() >= frames) {
+            inni_bt_a2dp_write_pcm(pcm, frames * 4, sr);
             g_bt_pace_ns += chunk_ns;
             return;
         }
@@ -821,14 +821,14 @@ static void *audio_output_worker(void *arg)
                 pthread_mutex_unlock(&g_out_mtx);
 
                 if (still_paused) {
-                    if (y1_audio_is_open() && !y1_fm_is_powered() && !y1_audio_get_transparency() && !y1_audio_rec_is_active()) {
-                        y1_audio_set_dma_running(false);
-                        y1_audio_close();
+                    if (inni_audio_is_open() && !inni_fm_is_powered() && !inni_audio_get_transparency() && !inni_audio_rec_is_active()) {
+                        inni_audio_set_dma_running(false);
+                        inni_audio_close();
                         wired_sr = 0;
                     }
-                    if (dma_active && !y1_fm_is_powered() && !y1_audio_get_transparency() && !y1_audio_rec_is_active()) {
-                        y1_audio_wake_lock(false);
-                        y1_audio_set_deep_idle(true);
+                    if (dma_active && !inni_fm_is_powered() && !inni_audio_get_transparency() && !inni_audio_rec_is_active()) {
+                        inni_audio_wake_lock(false);
+                        inni_audio_set_deep_idle(true);
                         dma_active = false;
                     }
                     pthread_mutex_lock(&g_out_mtx);
@@ -852,22 +852,22 @@ static void *audio_output_worker(void *arg)
         }
 
         if (!dma_active) {
-            y1_audio_set_deep_idle(rx_mode ? false : true);
-            y1_audio_wake_lock(true);
+            inni_audio_set_deep_idle(rx_mode ? false : true);
+            inni_audio_wake_lock(true);
             dma_active = true;
         }
 
-        if (!rx_mode && (y1_bt_is_connected() || y1_bt_a2dp_is_streaming())) {
-            if (y1_audio_is_open()) {
-                y1_audio_set_dma_running(false);
-                y1_audio_close();
+        if (!rx_mode && (inni_bt_is_connected() || inni_bt_a2dp_is_streaming())) {
+            if (inni_audio_is_open()) {
+                inni_audio_set_dma_running(false);
+                inni_audio_close();
                 wired_sr = 0;
                 pthread_mutex_lock(&g_out_mtx);
                 g_out_hw_open = false;
                 pthread_cond_broadcast(&g_out_cond);
                 pthread_mutex_unlock(&g_out_mtx);
             }
-            if (y1_bt_a2dp_is_streaming()) {
+            if (inni_bt_a2dp_is_streaming()) {
                 pace_bt_a2dp_write(chunk, got, sr);
             } else {
                 g_bt_pace_ns = 0;
@@ -875,30 +875,30 @@ static void *audio_output_worker(void *arg)
             }
         } else {
             g_bt_pace_ns = 0;
-            if (!y1_audio_is_open()) {
-                if (y1_audio_open(sr) == 0) {
+            if (!inni_audio_is_open()) {
+                if (inni_audio_open(sr) == 0) {
                     apply_hw_volume(vol);
                     wired_sr = sr;
-                    y1_audio_set_dma_running(true);
+                    inni_audio_set_dma_running(true);
                     pthread_mutex_lock(&g_out_mtx);
                     g_out_hw_open = true;
                     pthread_mutex_unlock(&g_out_mtx);
                 }
             } else if (wired_sr != sr) {
-                y1_audio_set_sample_rate(sr);
+                inni_audio_set_sample_rate(sr);
                 wired_sr = sr;
             }
-            y1_audio_write_pcm(chunk, got * 4);
+            inni_audio_write_pcm(chunk, got * 4);
         }
     }
 
-    if (y1_audio_is_open()) {
-        y1_audio_set_dma_running(false);
-        y1_audio_close();
+    if (inni_audio_is_open()) {
+        inni_audio_set_dma_running(false);
+        inni_audio_close();
     }
     if (dma_active) {
-        y1_audio_wake_lock(false);
-        y1_audio_set_deep_idle(true);
+        inni_audio_wake_lock(false);
+        inni_audio_set_deep_idle(true);
     }
     pthread_mutex_lock(&g_out_mtx);
     g_out_hw_open = false;
@@ -947,7 +947,9 @@ static void *audio_worker(void *arg)
         seek_delta = g_seek_req_ms;
         g_has_seek_req = false;
         g_seek_req_ms = 0;
-        vol_pct = g_volume_pct;
+        vol_pct = (inni_audio_get_active_route() == INNI_AUDIO_ROUTE_SPEAKER)
+                  ? inni_audio_get_speaker_volume_pct()
+                  : g_volume_pct;
         if (g_queue && g_queue_len > 0 && g_queue_pos >= 0 && g_queue_pos < g_queue_len)
             tr_idx = g_queue[g_queue_pos];
         planned_next_pos = peek_next_pos_locked();
@@ -1002,7 +1004,7 @@ static void *audio_worker(void *arg)
                     if (init_pos > 0)
                         ff_track_seek_ms(&cur_tr, init_pos);
 
-                    y1_bt_update_metadata(tr->title, tr->artist, tr->album, dur, init_pos, want_play ? 1 : 2);
+                    inni_bt_update_metadata(tr->title, tr->artist, tr->album, dur, init_pos, want_play ? 1 : 2);
                 } else {
                     pthread_mutex_lock(&g_mtx);
                     g_playing = false;
@@ -1080,7 +1082,7 @@ static void *audio_worker(void *arg)
                     if (abort_sleep)
                         break;
                 }
-                int wait_ms = ab_active ? 80 : (y1_display_is_early_suspended() ? 600 : 250);
+                int wait_ms = ab_active ? 80 : (inni_display_is_early_suspended() ? 600 : 250);
                 struct timespec ts;
                 add_ms_to_ts(&ts, wait_ms);
                 pthread_mutex_lock(&g_out_mtx);
@@ -1118,7 +1120,7 @@ static void *audio_worker(void *arg)
 
         if (frames < 2304) {
             if (cur_rb_path[0])
-                y1_ipod_native_record_play(cur_rb_path, 1, (uint32_t)time(NULL), 0);
+                inni_ipod_native_record_play(cur_rb_path, 1, (uint32_t)time(NULL), 0);
 
             ff_track_close(&cur_tr);
             cur_open = false;
@@ -1150,7 +1152,7 @@ static void *audio_worker(void *arg)
                 g_dur_ms = ndur;
                 pthread_mutex_unlock(&g_mtx);
 
-                y1_bt_update_metadata(ntr->title, ntr->artist, ntr->album, ndur, 0, 1);
+                inni_bt_update_metadata(ntr->title, ntr->artist, ntr->album, ndur, 0, 1);
 
                 if (new_sr == cur_sr) {
                     size_t rem = 2304 - frames;
@@ -1560,16 +1562,22 @@ void player_seek_delta_ms(int delta_ms)
 
 void player_set_volume(int vol_pct)
 {
-    pthread_mutex_lock(&g_mtx);
     if (vol_pct < 0) vol_pct = 0;
     if (vol_pct > 100) vol_pct = 100;
+    if (inni_audio_get_active_route() == INNI_AUDIO_ROUTE_SPEAKER) {
+        inni_audio_set_speaker_volume_pct(vol_pct);
+        return;
+    }
+    pthread_mutex_lock(&g_mtx);
     bool changed = (g_volume_pct != vol_pct);
     g_volume_pct = vol_pct;
     apply_hw_volume(g_volume_pct);
     pthread_mutex_unlock(&g_mtx);
-    if (changed && y1_bt_is_connected()) {
-        uint8_t abs_vol = (uint8_t)((vol_pct * 127 + 50) / 100);
-        y1_bt_set_absolute_volume(abs_vol);
+    if (inni_bt_is_connected()) {
+        if (changed)
+            inni_audio_set_route_volume_pct(INNI_AUDIO_ROUTE_BLUETOOTH, vol_pct);
+    } else {
+        inni_audio_set_route_volume_pct(INNI_AUDIO_ROUTE_HEADPHONE, vol_pct);
     }
 }
 
@@ -1585,6 +1593,13 @@ void player_sync_bt_volume(int vol_pct)
 
 void player_adjust_volume(int delta_pct)
 {
+    if (inni_audio_get_active_route() == INNI_AUDIO_ROUTE_SPEAKER) {
+        int sv = inni_audio_get_speaker_volume_pct() + delta_pct;
+        if (sv < 0) sv = 0;
+        if (sv > 100) sv = 100;
+        inni_audio_set_speaker_volume_pct(sv);
+        return;
+    }
     pthread_mutex_lock(&g_mtx);
     int old_vol = g_volume_pct;
     g_volume_pct += delta_pct;
@@ -1593,9 +1608,11 @@ void player_adjust_volume(int delta_pct)
     int new_vol = g_volume_pct;
     apply_hw_volume(g_volume_pct);
     pthread_mutex_unlock(&g_mtx);
-    if (new_vol != old_vol && y1_bt_is_connected()) {
-        uint8_t abs_vol = (uint8_t)((new_vol * 127 + 50) / 100);
-        y1_bt_set_absolute_volume(abs_vol);
+    if (inni_bt_is_connected()) {
+        if (new_vol != old_vol)
+            inni_audio_set_route_volume_pct(INNI_AUDIO_ROUTE_BLUETOOTH, new_vol);
+    } else {
+        inni_audio_set_route_volume_pct(INNI_AUDIO_ROUTE_HEADPHONE, new_vol);
     }
 }
 
@@ -1685,7 +1702,9 @@ void player_get_status(struct player_status *out)
     out->playing    = g_playing;
     out->pos_ms     = g_pos_ms;
     out->dur_ms     = g_dur_ms;
-    out->volume_pct = g_volume_pct;
+    out->volume_pct = (inni_audio_get_active_route() == INNI_AUDIO_ROUTE_SPEAKER)
+                      ? inni_audio_get_speaker_volume_pct()
+                      : g_volume_pct;
     out->shuffle    = g_shuffle;
     out->repeat     = g_repeat;
     out->ab_state   = g_ab_state;

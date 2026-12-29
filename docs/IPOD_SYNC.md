@@ -1,8 +1,8 @@
 🌐 [한국어](kr/IPOD_SYNC.md) | **English**
 
-# iPod 5.5G USB Mode & Native iTunes Integration
+# iPod 5.5G USB Mode & Native iTunes Integration (Nugget OS 3.0.0)
 
-Nugget for Innioasis Y1 includes **native iTunes database integration** built directly into Rockbox via `liby1`, paired with Apple iPod 5.5G (Enhanced) hardware spoofing (`patch_kernel_ipod.py` + `ipod_vpd.ko`).
+Nugget OS **3.0.0** includes **native iTunes database integration** built directly into Rockbox via **InniLib 2.0**, paired with Apple iPod 5.5G (Enhanced) hardware spoofing over **Linux 6.18.56 ConfigFS + built-in `/proc/y1_ipod_vpd`** (with legacy 3.4 `ipod_vpd.ko` fallback).
 
 This allows the Innioasis Y1 to connect directly to **Apple iTunes (Windows & macOS)**, **macOS Finder / Apple Music**, or third-party managers (**libgpod**, **Foobar2000 foo_dop**, **MediaMonkey**, **Clementine**) as an authentic 80GB iPod Video (5.5th Generation, Model `MA448` / `MA450`), while Rockbox reads `iTunesDB`, `ArtworkDB`, `.ithmb` artwork, and playlists directly in memory **without writing translated `.tcd`, `.bmp`, or `.m3u8` files to the SD card**.
 
@@ -100,10 +100,16 @@ Instead of translating `iTunesDB` into `.tcd` / `.bmp` / `.m3u8` files on disk, 
 
 ## 3. Component & Kernel Spoofing Details
 
-### 3.1 Kernel USB & SCSI EVPD Spoofing (`patch_kernel_ipod.py` + `ipod_vpd.ko`)
-- **`patch_kernel_ipod.py`** patches the MT6572 kernel for authentic iPod 5.5G enumeration:
-  - Single LUN (`MaxLUN = 0`), 16-bit SCSI INQUIRY `AllocationLength` clamp, space-padded `"Apple   iPod            1.62"` standard inquiry, and `bNumConfigurations = 2` (Config 2 for Apple Mobile Device / Finder support).
-- **`ipod_vpd.ko`** (loaded dynamically when `y1_ipod_usb_mode` is ON) serves SCSI INQUIRY EVPD pages (`0x00`, `0xC0`, `0xC2..0xFF`) containing the `SysInfoExtended` XML descriptor required by iTunes (Windows) and Finder/Music.app (macOS).
+### 3.1 Nugget 6.18 ConfigFS & Built-In SCSI EVPD (`y1_ipod_vpd.c`)
+- **ConfigFS Gadget (`/sys/kernel/config/usb_gadget/nugget`)**:
+  - `idVendor=0x05ac`, `idProduct=0x1209`, `bcdDevice=0x0002`, `bMaxPacketSize0=0x40`, `configs/c.1/bmAttributes=0xc0` (self-powered), `MaxPower=500`.
+  - Strictly **Single-LUN** (`mass_storage.usb0/lun.0` only; `lun.1` removed and any `acm.usb0` / `ffs.adb` functions unlinked).
+  - Exact 28-byte inquiry string: `"Apple   iPod            1.62"`.
+- **Built-in Kernel EVPD Responder (`/proc/y1_ipod_vpd`, `05-ipod-vpd-inquiry.patch`)**:
+  - Enabled by writing `"on <serial> <guid>\n"` to `/proc/y1_ipod_vpd` before binding `UDC` (`musb-hdrc.1.auto`).
+  - Serves 16-bit SCSI INQUIRY responses for standard INQUIRY (`EVPD=0`) and EVPD pages **`0x00`** (Supported VPD Pages), **`0x80`** (Unit Serial Number, required by Windows/iTunes), **`0xC0`** (Apple XML page directory), and **`0xC2..0xFF`** (`SysInfoExtended` XML).
+- **Note on Serial Console**: When **Serial ON** (`acm.usb0`) is active, mass storage is intentionally blocked to keep the serial shell alive. Turn Serial OFF before connecting to iTunes.
+- **Legacy 3.4 Fallback**: On legacy 3.4 kernels, `inni_usb.c` falls back to `/sys/class/android_usb/android0` + `ipod_vpd.ko` (`bicr=2`).
 
 ### 3.2 USB 2.0 Mass Storage Speed Tuning (`y1_usb_tune_performance`)
 When USB Mass Storage is attached, `y1_usb.c` (and `initramfs/init.c`) automatically tunes the MicroSD block queue and CPU:

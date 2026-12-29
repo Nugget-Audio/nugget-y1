@@ -8,7 +8,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "liby1.h"
+#include "innilib.h"
 #include "ui_gfx.h"
 #include "hangul_ime.h"
 #include "wpe_host.h"
@@ -382,26 +382,26 @@ static void update_browser_cpu_governor(uint64_t t, bool active_now)
     int target_mode;
     int target_dual;
     if (g_power_save) {
-        target_mode = Y1_CPU_MODE_POWERSAVE;
+        target_mode = INNI_CPU_MODE_POWERSAVE;
         target_dual = 0;
     } else if (active_now || (t >= g_last_load_ms && (t - g_last_load_ms) < 1800ULL)) {
-        target_mode = Y1_CPU_MODE_TURBO; /* 1.3 GHz max boost */
+        target_mode = INNI_CPU_MODE_TURBO; /* 1.3 GHz max boost */
         target_dual = 1;
     } else if (t >= g_last_load_ms && (t - g_last_load_ms) < 3800ULL) {
-        target_mode = Y1_CPU_MODE_BALANCED; /* 1001 MHz cooldown */
+        target_mode = INNI_CPU_MODE_BALANCED; /* 1001 MHz cooldown */
         target_dual = 1;
     } else {
-        target_mode = Y1_CPU_MODE_POWERSAVE; /* 390 MHz idle power save */
+        target_mode = INNI_CPU_MODE_POWERSAVE; /* 390 MHz idle power save */
         target_dual = 0;
     }
 
     if (target_dual != g_cur_dual_core) {
         g_cur_dual_core = target_dual;
-        y1_cpu_set_dual_core(target_dual != 0);
+        inni_cpu_set_dual_core(target_dual != 0);
     }
     if (target_mode != g_cur_cpu_mode) {
         g_cur_cpu_mode = target_mode;
-        y1_cpu_set_mode(target_mode);
+        inni_cpu_set_mode(target_mode);
     }
 }
 
@@ -501,7 +501,7 @@ static void apply_brightness(int pct)
     if (pct < 1) pct = 1;
     if (pct > 100) pct = 100;
     g_brightness = pct;
-    y1_backlight_set_percent(g_brightness);
+    inni_backlight_set_percent(g_brightness);
 }
 
 static int volume_pct_to_cb(int vol_pct)
@@ -529,11 +529,11 @@ static void apply_audio_volume(int vol_pct)
     if (vol_pct > 100) vol_pct = 100;
     g_audio_vol = vol_pct;
     int gain = volume_pct_to_hp_idx(vol_pct);
-    y1_audio_set_hp_analog_gain(gain, gain);
-    y1_audio_set_fm_volume_cb(volume_pct_to_cb(vol_pct));
-    if (y1_bt_is_connected()) {
+    inni_audio_set_hp_analog_gain(gain, gain);
+    inni_audio_set_fm_volume_cb(volume_pct_to_cb(vol_pct));
+    if (inni_bt_is_connected()) {
         uint8_t avrcp_vol = (uint8_t)((vol_pct * 127) / 100);
-        y1_bt_set_absolute_volume(avrcp_vol);
+        inni_bt_set_absolute_volume(avrcp_vol);
     }
 }
 
@@ -645,7 +645,7 @@ static char g_osk_target_ssid[64] = "";
 static char g_osk_buf[256] = "";
 static int  g_osk_len = 0;
 static int  g_osk_cursor = 0;
-static int  g_osk_lang = Y1_KBD_LANG_ID_EN;
+static int  g_osk_lang = INNI_KBD_LANG_ID_EN;
 static int  g_osk_page = 0;
 static int  g_osk_shift = 0;
 static int  g_osk_row = 0;
@@ -661,9 +661,9 @@ static void open_osk(enum osk_purpose purpose, const char *initial, const char *
              (int)sizeof(g_osk_buf) - 1, initial ? initial : "");
     g_osk_len = (int)strlen(g_osk_buf);
     g_osk_cursor = g_osk_len;
-    struct y1_kbd_config kcfg;
-    y1_kbd_get(&kcfg);
-    g_osk_lang = y1_kbd_first_enabled_lang(kcfg.enabled_langs_mask);
+    struct inni_kbd_config kcfg;
+    inni_kbd_get(&kcfg);
+    g_osk_lang = inni_kbd_first_enabled_lang(kcfg.enabled_langs_mask);
     g_osk_page = 0;
     g_osk_shift = 0;
     g_osk_row = 0;
@@ -735,7 +735,7 @@ static void submit_osk(void)
     g_osk_len = (int)strlen(g_osk_buf);
 
     if (g_osk_purpose == OSK_WIFI_PSK) {
-        y1_wifi_connect(g_osk_target_ssid, g_osk_buf);
+        inni_wifi_connect(g_osk_target_ssid, g_osk_buf);
         show_toast(TR("Connecting to Wi-Fi...", "Wi-Fi 연결 중..."), 1800);
         return;
     }
@@ -785,18 +785,18 @@ static void br_osk_draw_key(int x, int y, int w, int h, bool sel,
 
 static int br_osk_row_len(int row)
 {
-    struct y1_kbd_config kcfg;
-    y1_kbd_get(&kcfg);
+    struct inni_kbd_config kcfg;
+    inni_kbd_get(&kcfg);
     int n = 0;
     if (row == 0 || row == 1) {
-        y1_kbd_row_keys_lang(kcfg.layout, g_osk_lang, g_osk_page, g_osk_shift, row, &n);
+        inni_kbd_row_keys_lang(kcfg.layout, g_osk_lang, g_osk_page, g_osk_shift, row, &n);
         return n;
     }
     if (row == 2) {
-        y1_kbd_row_keys_lang(kcfg.layout, g_osk_lang, g_osk_page, g_osk_shift, 2, &n);
+        inni_kbd_row_keys_lang(kcfg.layout, g_osk_lang, g_osk_page, g_osk_shift, 2, &n);
         return n + 2;
     }
-    return (y1_kbd_enabled_count(kcfg.enabled_langs_mask) > 1) ? 6 : 5;
+    return (inni_kbd_enabled_count(kcfg.enabled_langs_mask) > 1) ? 6 : 5;
 }
 
 static void br_osk_draw_wrapped_text(int tx, int y0, int line0_w, int full_w,
@@ -873,7 +873,7 @@ static void render_meui_osk(void)
     gfx_fill_rect(0, 0, UI_W, UI_H, COL_BG);
 
     char clk[24];
-    time_t now = (time_t)y1_rtc_get_time();
+    time_t now = (time_t)inni_rtc_get_time();
     struct tm *tm = localtime(&now);
     if (tm) {
         int h12 = tm->tm_hour % 12; if (h12 == 0) h12 = 12;
@@ -891,33 +891,33 @@ static void render_meui_osk(void)
     br_osk_draw_wrapped_text(24, 20, px - 38, UI_W - 48, g_osk_buf, g_osk_len, g_osk_cursor, placeholder);
 
     gfx_fill_round_rect(px, 6, pill_w, 48, 24, COL_SURFACE);
-    gfx_draw_battery_icon(px + 14, 14, y1_battery_percent(), y1_battery_is_charging(), 0);
+    gfx_draw_battery_icon(px + 14, 14, inni_battery_percent(), inni_battery_is_charging(), 0);
     gfx_draw_text(px + 82, 17, clk, 22.0f, UI_FONT_SEMIBOLD, COL_TEXT);
 
     int sy = 128;
     gfx_fill_round_rect_corners(0, sy, UI_W, 232, 30, 30, 0, 0, COL_SURFACE);
 
-    struct y1_kbd_config kcfg;
-    y1_kbd_get(&kcfg);
-    bool has_globe = (y1_kbd_enabled_count(kcfg.enabled_langs_mask) > 1);
+    struct inni_kbd_config kcfg;
+    inni_kbd_get(&kcfg);
+    bool has_globe = (inni_kbd_enabled_count(kcfg.enabled_langs_mask) > 1);
 
     int kw = 39, gap = 6, kh = 42;
     int n0 = 0;
-    const char *const *r0 = y1_kbd_row_keys_lang(kcfg.layout, g_osk_lang, g_osk_page, g_osk_shift, 0, &n0);
+    const char *const *r0 = inni_kbd_row_keys_lang(kcfg.layout, g_osk_lang, g_osk_page, g_osk_shift, 0, &n0);
     int x0 = (UI_W - (n0 * kw + (n0 - 1) * gap)) / 2;
     int y0 = sy + 16;
     for (int c = 0; c < n0; c++)
         br_osk_draw_key(x0 + c * (kw + gap), y0, kw, kh, (g_osk_row == 0 && g_osk_col == c), r0[c], NULL, COL_TEXT);
 
     int n1 = 0;
-    const char *const *r1 = y1_kbd_row_keys_lang(kcfg.layout, g_osk_lang, g_osk_page, g_osk_shift, 1, &n1);
+    const char *const *r1 = inni_kbd_row_keys_lang(kcfg.layout, g_osk_lang, g_osk_page, g_osk_shift, 1, &n1);
     int x1 = (UI_W - (n1 * kw + (n1 - 1) * gap)) / 2;
     int y1 = y0 + kh + 10;
     for (int c = 0; c < n1; c++)
         br_osk_draw_key(x1 + c * (kw + gap), y1, kw, kh, (g_osk_row == 1 && g_osk_col == c), r1[c], NULL, COL_TEXT);
 
     int n2 = 0;
-    const char *const *r2 = y1_kbd_row_keys_lang(kcfg.layout, g_osk_lang, g_osk_page, g_osk_shift, 2, &n2);
+    const char *const *r2 = inni_kbd_row_keys_lang(kcfg.layout, g_osk_lang, g_osk_page, g_osk_shift, 2, &n2);
     int x2 = x0;
     int y2 = y1 + kh + 10;
     /* Shift key ALWAYS keeps the Shift icon */
@@ -942,7 +942,7 @@ static void render_meui_osk(void)
 
     int y3 = y2 + kh + 10;
     int x3 = 20;
-    const char *mode_lbl = (g_osk_page == 1) ? y1_kbd_lang_short(g_osk_lang) : "123";
+    const char *mode_lbl = (g_osk_page == 1) ? inni_kbd_lang_short(g_osk_lang) : "123";
     if (has_globe) {
         int r3_w[6]          = { 42, 50, 30, 30, 177, 81 };
         const char *r3_ic[6] = { "globe", NULL, "chevron-left", "chevron-right", NULL, "corner-down-left" };
@@ -1121,7 +1121,7 @@ static int      g_list_scroll_mode   = -1;
 /* Exact MeUI edge-stop / touch-gen wrap behavior for smooth clickwheel */
 static bool meui_wheel_allow_wrap(int cur, int total, int dir, int tag)
 {
-    if (total <= 1 || !y1_wheel_pads_is_enabled())
+    if (total <= 1 || !inni_wheel_pads_is_enabled())
         return true;
 
     static uint32_t s_wrap_gen = 0;
@@ -1129,7 +1129,7 @@ static bool meui_wheel_allow_wrap(int cur, int total, int dir, int tag)
     static bool     s_can_wrap_start = false;
     static bool     s_can_wrap_end = false;
 
-    uint32_t tgen = y1_wheel_pads_get_touch_gen();
+    uint32_t tgen = inni_wheel_pads_get_touch_gen();
     if (tgen != s_wrap_gen || tag != s_wrap_tag) {
         s_wrap_gen = tgen;
         s_wrap_tag = tag;
@@ -1205,7 +1205,7 @@ static void draw_meui_header(const char *title, const char *icon_name)
     gfx_draw_text(rx, 17, time_str, 22.0f, UI_FONT_SEMIBOLD, COL_TEXT);
 
     rx -= 58 + 10;
-    gfx_draw_battery_icon(rx, 14, y1_battery_percent(), y1_battery_is_charging(), 0);
+    gfx_draw_battery_icon(rx, 14, inni_battery_percent(), inni_battery_is_charging(), 0);
 
     int max_pill_w = rx - 18;
     int title_w = gfx_text_width(title ? title : "", 23.5f, UI_FONT_SEMIBOLD);
@@ -1438,11 +1438,11 @@ static void enter_sleep_mode(void)
     g_sleep_wait_release = true;
     browser_conf_save();
     y1_wpe_host_sync_storage();
-    y1_backlight_set_percent(0);
-    y1_display_enter_early_suspend();
-    y1_input_set_touch_scanning(false);
-    y1_cpu_set_screen_off_clamp(true);
-    y1_power_set_idle_sleep(true);
+    inni_backlight_set_percent(0);
+    inni_display_enter_early_suspend();
+    inni_input_set_touch_scanning(false);
+    inni_cpu_set_screen_off_clamp(true);
+    inni_power_set_idle_sleep(true);
 }
 
 static void exit_sleep_mode(void)
@@ -1450,14 +1450,14 @@ static void exit_sleep_mode(void)
     if (!g_sleeping) return;
     g_sleeping = false;
     g_sleep_wait_release = false;
-    y1_power_set_idle_sleep(false);
-    y1_cpu_set_screen_off_clamp(false);
+    inni_power_set_idle_sleep(false);
+    inni_cpu_set_screen_off_clamp(false);
     g_cur_cpu_mode = -1;
     g_cur_dual_core = -1;
     update_browser_cpu_governor(now_ms(), true);
-    y1_display_exit_early_suspend();
-    y1_input_set_touch_scanning(true);
-    y1_backlight_set_percent(g_brightness);
+    inni_display_exit_early_suspend();
+    inni_input_set_touch_scanning(true);
+    inni_backlight_set_percent(g_brightness);
 }
 
 enum settings_row {
@@ -1496,7 +1496,7 @@ enum a11y_row {
 };
 static int g_a11y_sel = 0;
 
-static struct y1_wifi_network g_wifi_nets[Y1_WIFI_MAX_NETWORKS];
+static struct inni_wifi_network g_wifi_nets[INNI_WIFI_MAX_NETWORKS];
 static int g_wifi_net_count = 0;
 static int g_wifi_sel = 0;
 
@@ -1514,15 +1514,15 @@ static int g_bt_sel = 0;
 
 static void refresh_wifi_list(void)
 {
-    g_wifi_net_count = y1_wifi_get_networks(g_wifi_nets, Y1_WIFI_MAX_NETWORKS);
+    g_wifi_net_count = inni_wifi_get_networks(g_wifi_nets, INNI_WIFI_MAX_NETWORKS);
     if (g_wifi_net_count < 0) g_wifi_net_count = 0;
 }
 
 static void refresh_bt_list(void)
 {
     g_bt_item_count = 0;
-    struct y1_bt_device cdevs[16];
-    int nc = y1_bt_get_devices(cdevs, 16);
+    struct inni_bt_device cdevs[16];
+    int nc = inni_bt_get_devices(cdevs, 16);
     for (int i = 0; i < nc && g_bt_item_count < 32; i++) {
         struct bt_ui_item *it = &g_bt_items[g_bt_item_count++];
         memset(it, 0, sizeof(*it));
@@ -1532,8 +1532,8 @@ static void refresh_bt_list(void)
         snprintf(it->name, sizeof(it->name), "%.*s", (int)sizeof(it->name) - 1,
                  cdevs[i].name[0] ? cdevs[i].name : TR("Bluetooth Audio", "블루투스 오디오"));
     }
-    struct y1_bt_ble_device bdevs[16];
-    int nb = y1_bt_ble_get_devices(bdevs, 16);
+    struct inni_bt_ble_device bdevs[16];
+    int nb = inni_bt_ble_get_devices(bdevs, 16);
     for (int i = 0; i < nb && g_bt_item_count < 32; i++) {
         struct bt_ui_item *it = &g_bt_items[g_bt_item_count++];
         memset(it, 0, sizeof(*it));
@@ -1613,18 +1613,18 @@ static void render_status_bar(const struct y1_browser_state *st)
 
     /* Compact MeUI battery icon (22x14 + 1px + 8px battery-nub SVG) */
     int bat_x = UI_W - 10 - 30;
-    gfx_draw_battery_icon_compact(bat_x, 3, y1_battery_percent(), y1_battery_is_charging());
+    gfx_draw_battery_icon_compact(bat_x, 3, inni_battery_percent(), inni_battery_is_charging());
 
     int rx = bat_x - 4 - 12;
-    bool wifi_conn = (y1_wifi_get_state() == Y1_WIFI_STATE_CONNECTED);
+    bool wifi_conn = (inni_wifi_get_state() == INNI_WIFI_STATE_CONNECTED);
     gfx_draw_icon("wifi", rx, 4, 12, wifi_conn ? COL_TEXT : COL_TEXT_MUTED);
     rx -= (4 + 12);
-    bool bt_on = y1_bt_is_enabled();
-    bool bt_conn = y1_bt_is_connected();
+    bool bt_on = inni_bt_is_enabled();
+    bool bt_conn = inni_bt_is_connected();
     gfx_draw_icon(bt_conn ? "bluetooth-connected" : "bluetooth", rx, 4, 12,
                   bt_on ? COL_TEXT : COL_TEXT_MUTED);
 
-    if (g_power_save || g_cur_cpu_mode == Y1_CPU_MODE_POWERSAVE) {
+    if (g_power_save || g_cur_cpu_mode == INNI_CPU_MODE_POWERSAVE) {
         rx -= (4 + 22);
         gfx_draw_text(rx, 3, TR("Power", "절전"), 6.5f, UI_FONT_SEMIBOLD, COL_TEXT);
         if (g_lang == 0)
@@ -1854,17 +1854,17 @@ static void render_meui_settings_page(void)
 
     char wifi_sub[64];
     snprintf(wifi_sub, sizeof(wifi_sub), "%s", TR("Off", "꺼짐"));
-    if (y1_wifi_get_state() == Y1_WIFI_STATE_CONNECTED)
-        y1_wifi_get_connected_ssid(wifi_sub, sizeof(wifi_sub));
-    else if (y1_wifi_is_enabled())
-        snprintf(wifi_sub, sizeof(wifi_sub), "%s", y1_wifi_get_status_str());
+    if (inni_wifi_get_state() == INNI_WIFI_STATE_CONNECTED)
+        inni_wifi_get_connected_ssid(wifi_sub, sizeof(wifi_sub));
+    else if (inni_wifi_is_enabled())
+        snprintf(wifi_sub, sizeof(wifi_sub), "%s", inni_wifi_get_status_str());
 
     char bt_sub[64];
     snprintf(bt_sub, sizeof(bt_sub), "%s", TR("Off", "꺼짐"));
-    if (y1_bt_is_connected())
-        snprintf(bt_sub, sizeof(bt_sub), "%s", y1_bt_get_connected_name());
-    else if (y1_bt_is_enabled())
-        snprintf(bt_sub, sizeof(bt_sub), "%s", y1_bt_get_status_str());
+    if (inni_bt_is_connected())
+        snprintf(bt_sub, sizeof(bt_sub), "%s", inni_bt_get_connected_name());
+    else if (inni_bt_is_enabled())
+        snprintf(bt_sub, sizeof(bt_sub), "%s", inni_bt_get_status_str());
 
     char vol_val[16], br_val[16];
     snprintf(vol_val, sizeof(vol_val), "%d%%", g_audio_vol);
@@ -1905,11 +1905,11 @@ static void render_meui_settings_page(void)
             break;
         case SET_WIFI:
             draw_meui_row_base(x, y, w, row_h, sel, "wifi", TR("Wi-Fi", "Wi-Fi"), wifi_sub);
-            draw_meui_value_pill(x, y, w, row_h, sel, y1_wifi_is_enabled() ? TR("On", "켜짐") : TR("Off", "꺼짐"), false);
+            draw_meui_value_pill(x, y, w, row_h, sel, inni_wifi_is_enabled() ? TR("On", "켜짐") : TR("Off", "꺼짐"), false);
             break;
         case SET_BT:
             draw_meui_row_base(x, y, w, row_h, sel, "bluetooth", TR("Bluetooth", "블루투스"), bt_sub);
-            draw_meui_value_pill(x, y, w, row_h, sel, y1_bt_is_enabled() ? TR("On", "켜짐") : TR("Off", "꺼짐"), false);
+            draw_meui_value_pill(x, y, w, row_h, sel, inni_bt_is_enabled() ? TR("On", "켜짐") : TR("Off", "꺼짐"), false);
             break;
         case SET_VOLUME:
             draw_meui_row_base(x, y, w, row_h, sel, "radio", TR("Volume", "음량"),
@@ -1968,14 +1968,14 @@ static void render_meui_wifi_page(void)
         if (y + row_h < 58 || y > UI_H) continue;
         bool sel = (i == g_wifi_sel);
         if (i == 0) {
-            draw_meui_row_base(x, y, w, row_h, sel, "wifi", TR("Wi-Fi Radio", "Wi-Fi 전원"), y1_wifi_get_status_str());
-            draw_meui_toggle(x, y, w, row_h, sel, y1_wifi_is_enabled());
+            draw_meui_row_base(x, y, w, row_h, sel, "wifi", TR("Wi-Fi Radio", "Wi-Fi 전원"), inni_wifi_get_status_str());
+            draw_meui_toggle(x, y, w, row_h, sel, inni_wifi_is_enabled());
         } else if (i == 1) {
             draw_meui_row_base(x, y, w, row_h, sel, "refresh-cw", TR("Scan Networks", "네트워크 검색"),
-                               y1_wifi_is_scanning() ? TR("Scanning...", "검색 중...") : TR("Find nearby access points", "주변 Wi-Fi 찾기"));
-            draw_meui_value_pill(x, y, w, row_h, sel, y1_wifi_is_scanning() ? "..." : TR("Scan", "검색"), true);
+                               inni_wifi_is_scanning() ? TR("Scanning...", "검색 중...") : TR("Find nearby access points", "주변 Wi-Fi 찾기"));
+            draw_meui_value_pill(x, y, w, row_h, sel, inni_wifi_is_scanning() ? "..." : TR("Scan", "검색"), true);
         } else {
-            struct y1_wifi_network *n = &g_wifi_nets[i - 2];
+            struct inni_wifi_network *n = &g_wifi_nets[i - 2];
             char sub[64];
             snprintf(sub, sizeof(sub), "%s  |  %d dBm", n->secured ? TR("Secured", "보안") : TR("Open", "개방"), n->rssi);
             draw_meui_row_base(x, y, w, row_h, sel, n->secured ? "lock" : "wifi", n->ssid, sub);
@@ -2004,10 +2004,10 @@ static void render_meui_bt_page(void)
         if (y + row_h < 58 || y > UI_H) continue;
         bool sel = (i == g_bt_sel);
         if (i == 0) {
-            draw_meui_row_base(x, y, w, row_h, sel, "bluetooth", TR("Bluetooth", "블루투스"), y1_bt_get_status_str());
-            draw_meui_toggle(x, y, w, row_h, sel, y1_bt_is_enabled());
+            draw_meui_row_base(x, y, w, row_h, sel, "bluetooth", TR("Bluetooth", "블루투스"), inni_bt_get_status_str());
+            draw_meui_toggle(x, y, w, row_h, sel, inni_bt_is_enabled());
         } else if (i == 1) {
-            bool sc_on = y1_bt_is_scanning() || y1_bt_ble_is_scanning();
+            bool sc_on = inni_bt_is_scanning() || inni_bt_ble_is_scanning();
             draw_meui_row_base(x, y, w, row_h, sel, "refresh-cw", TR("Scan Devices", "장치 검색"),
                                sc_on ? TR("Scanning Audio & BLE HID...", "오디오 및 BLE HID 검색 중...") : TR("Classic A2DP + BLE Keyboards", "A2DP 오디오 및 BLE 키보드"));
             draw_meui_value_pill(x, y, w, row_h, sel, sc_on ? "..." : TR("Scan", "검색"), true);
@@ -2239,7 +2239,7 @@ static void handle_select_long_press(void)
     } else if (g_mode == MODE_WIFI && g_wifi_sel >= 2) {
         int ni = g_wifi_sel - 2;
         if (ni >= 0 && ni < g_wifi_net_count) {
-            y1_wifi_forget(g_wifi_nets[ni].ssid);
+            inni_wifi_forget(g_wifi_nets[ni].ssid);
             show_toast(TR("Forgot Wi-Fi network", "Wi-Fi 네트워크 삭제됨"), 1400);
             refresh_wifi_list();
         }
@@ -2285,45 +2285,45 @@ static void br_osk_backspace_at_cursor(void)
 
 static void handle_osk_button(uint32_t btn)
 {
-    if (btn == Y1_BTN_MENU) {
+    if (btn == INNI_BTN_MENU) {
         g_mode = (g_osk_purpose == OSK_WIFI_PSK) ? MODE_WIFI
                : (g_osk_purpose == OSK_HOMEPAGE) ? MODE_SETTINGS
                : (g_osk_purpose == OSK_WEB_INPUT) ? MODE_PAGE : MODE_MENU;
         return;
     }
-    if (btn == Y1_BTN_PLAY) {
+    if (btn == INNI_BTN_PLAY) {
         submit_osk();
         g_mode = (g_osk_purpose == OSK_WIFI_PSK) ? MODE_WIFI
                : (g_osk_purpose == OSK_HOMEPAGE) ? MODE_SETTINGS : MODE_PAGE;
         return;
     }
     int rlen = br_osk_row_len(g_osk_row);
-    if (btn == Y1_BTN_SCROLL_FWD) {
+    if (btn == INNI_BTN_SCROLL_FWD) {
         g_osk_row = (g_osk_row + 1) % 4;
         int nl = br_osk_row_len(g_osk_row);
         if (g_osk_col >= nl) g_osk_col = nl - 1;
-    } else if (btn == Y1_BTN_SCROLL_BACK) {
+    } else if (btn == INNI_BTN_SCROLL_BACK) {
         g_osk_row = (g_osk_row + 3) % 4;
         int nl = br_osk_row_len(g_osk_row);
         if (g_osk_col >= nl) g_osk_col = nl - 1;
-    } else if (btn == Y1_BTN_RIGHT) {
+    } else if (btn == INNI_BTN_RIGHT) {
         g_osk_col = (g_osk_col + 1) % rlen;
-    } else if (btn == Y1_BTN_LEFT) {
+    } else if (btn == INNI_BTN_LEFT) {
         g_osk_col = (g_osk_col + rlen - 1) % rlen;
-    } else if (btn == Y1_BTN_SELECT) {
-        struct y1_kbd_config kcfg;
-        y1_kbd_get(&kcfg);
-        bool has_globe = (y1_kbd_enabled_count(kcfg.enabled_langs_mask) > 1);
+    } else if (btn == INNI_BTN_SELECT) {
+        struct inni_kbd_config kcfg;
+        inni_kbd_get(&kcfg);
+        bool has_globe = (inni_kbd_enabled_count(kcfg.enabled_langs_mask) > 1);
         if (g_osk_row == 0 || g_osk_row == 1) {
             int n = 0;
-            const char *const *rk = y1_kbd_row_keys_lang(kcfg.layout, g_osk_lang, g_osk_page, g_osk_shift, g_osk_row, &n);
+            const char *const *rk = inni_kbd_row_keys_lang(kcfg.layout, g_osk_lang, g_osk_page, g_osk_shift, g_osk_row, &n);
             if (g_osk_col >= 0 && g_osk_col < n) {
                 br_osk_insert_text(rk[g_osk_col]);
                 if (g_osk_page == 0 && g_osk_shift == 1) g_osk_shift = 0;
             }
         } else if (g_osk_row == 2) {
             int n = 0;
-            const char *const *rk = y1_kbd_row_keys_lang(kcfg.layout, g_osk_lang, g_osk_page, g_osk_shift, 2, &n);
+            const char *const *rk = inni_kbd_row_keys_lang(kcfg.layout, g_osk_lang, g_osk_page, g_osk_shift, 2, &n);
             if (g_osk_col == 0) {
                 hime_commit(&g_osk_ime, g_osk_buf);
                 g_osk_len = (int)strlen(g_osk_buf);
@@ -2344,7 +2344,7 @@ static void handle_osk_button(uint32_t btn)
                 hime_commit(&g_osk_ime, g_osk_buf);
                 g_osk_len = (int)strlen(g_osk_buf);
                 g_osk_cursor = g_osk_len;
-                g_osk_lang = y1_kbd_next_enabled_lang(kcfg.enabled_langs_mask, g_osk_lang);
+                g_osk_lang = inni_kbd_next_enabled_lang(kcfg.enabled_langs_mask, g_osk_lang);
                 g_osk_page = 0;
                 g_osk_shift = 0;
             } else if (adj_col == 1) {
@@ -2382,23 +2382,23 @@ static void handle_osk_button(uint32_t btn)
 static void handle_modal_button(uint32_t btn)
 {
     if (g_modal == MODAL_SLIDER_VOL) {
-        if (btn == Y1_BTN_SCROLL_FWD || btn == Y1_BTN_RIGHT) apply_audio_volume(g_audio_vol + 5);
-        else if (btn == Y1_BTN_SCROLL_BACK || btn == Y1_BTN_LEFT) apply_audio_volume(g_audio_vol - 5);
-        else if (btn == Y1_BTN_SELECT || btn == Y1_BTN_MENU) { browser_conf_save(); g_modal = MODAL_NONE; }
+        if (btn == INNI_BTN_SCROLL_FWD || btn == INNI_BTN_RIGHT) apply_audio_volume(g_audio_vol + 5);
+        else if (btn == INNI_BTN_SCROLL_BACK || btn == INNI_BTN_LEFT) apply_audio_volume(g_audio_vol - 5);
+        else if (btn == INNI_BTN_SELECT || btn == INNI_BTN_MENU) { browser_conf_save(); g_modal = MODAL_NONE; }
         return;
     }
     if (g_modal == MODAL_SLIDER_BRIGHT) {
-        if (btn == Y1_BTN_SCROLL_FWD || btn == Y1_BTN_RIGHT) apply_brightness(g_brightness + 5);
-        else if (btn == Y1_BTN_SCROLL_BACK || btn == Y1_BTN_LEFT) apply_brightness(g_brightness - 5);
-        else if (btn == Y1_BTN_SELECT || btn == Y1_BTN_MENU) { browser_conf_save(); g_modal = MODAL_NONE; }
+        if (btn == INNI_BTN_SCROLL_FWD || btn == INNI_BTN_RIGHT) apply_brightness(g_brightness + 5);
+        else if (btn == INNI_BTN_SCROLL_BACK || btn == INNI_BTN_LEFT) apply_brightness(g_brightness - 5);
+        else if (btn == INNI_BTN_SELECT || btn == INNI_BTN_MENU) { browser_conf_save(); g_modal = MODAL_NONE; }
         return;
     }
     if (g_modal == MODAL_CHOICE_FONT) {
         int nf = (int)(sizeof(k_font_sizes) / sizeof(k_font_sizes[0]));
-        if (btn == Y1_BTN_SCROLL_FWD) step_list_sel(&g_choice_sel, nf, +1, 100 + g_modal);
-        else if (btn == Y1_BTN_SCROLL_BACK) step_list_sel(&g_choice_sel, nf, -1, 100 + g_modal);
-        else if (btn == Y1_BTN_MENU) g_modal = MODAL_NONE;
-        else if (btn == Y1_BTN_SELECT) {
+        if (btn == INNI_BTN_SCROLL_FWD) step_list_sel(&g_choice_sel, nf, +1, 100 + g_modal);
+        else if (btn == INNI_BTN_SCROLL_BACK) step_list_sel(&g_choice_sel, nf, -1, 100 + g_modal);
+        else if (btn == INNI_BTN_MENU) g_modal = MODAL_NONE;
+        else if (btn == INNI_BTN_SELECT) {
             g_a11y.min_font_size = k_font_sizes[g_choice_sel];
             y1_wpe_host_apply_a11y(&g_a11y);
             browser_conf_save();
@@ -2407,10 +2407,10 @@ static void handle_modal_button(uint32_t btn)
         return;
     }
     if (g_modal == MODAL_CHOICE_SEARCH) {
-        if (btn == Y1_BTN_SCROLL_FWD) step_list_sel(&g_choice_sel, SE_COUNT, +1, 100 + g_modal);
-        else if (btn == Y1_BTN_SCROLL_BACK) step_list_sel(&g_choice_sel, SE_COUNT, -1, 100 + g_modal);
-        else if (btn == Y1_BTN_MENU) g_modal = MODAL_NONE;
-        else if (btn == Y1_BTN_SELECT) {
+        if (btn == INNI_BTN_SCROLL_FWD) step_list_sel(&g_choice_sel, SE_COUNT, +1, 100 + g_modal);
+        else if (btn == INNI_BTN_SCROLL_BACK) step_list_sel(&g_choice_sel, SE_COUNT, -1, 100 + g_modal);
+        else if (btn == INNI_BTN_MENU) g_modal = MODAL_NONE;
+        else if (btn == INNI_BTN_SELECT) {
             g_search_engine = g_choice_sel;
             browser_conf_save();
             show_toast(TR("Search engine updated", "검색 엔진이 변경되었습니다"), 1400);
@@ -2420,12 +2420,12 @@ static void handle_modal_button(uint32_t btn)
     }
     if (g_modal == MODAL_CONFIRM_CLEAR_HIST || g_modal == MODAL_CONFIRM_CLEAR_CACHE ||
         g_modal == MODAL_CONFIRM_EXIT) {
-        if (btn == Y1_BTN_SCROLL_FWD || btn == Y1_BTN_SCROLL_BACK ||
-            btn == Y1_BTN_LEFT || btn == Y1_BTN_RIGHT) {
+        if (btn == INNI_BTN_SCROLL_FWD || btn == INNI_BTN_SCROLL_BACK ||
+            btn == INNI_BTN_LEFT || btn == INNI_BTN_RIGHT) {
             g_confirm_sel = 1 - g_confirm_sel;
-        } else if (btn == Y1_BTN_MENU) {
+        } else if (btn == INNI_BTN_MENU) {
             g_modal = MODAL_NONE;
-        } else if (btn == Y1_BTN_SELECT) {
+        } else if (btn == INNI_BTN_SELECT) {
             enum modal_kind mk = g_modal;
             g_modal = MODAL_NONE;
             if (g_confirm_sel == 1) {
@@ -2448,23 +2448,23 @@ static void handle_button_press(uint32_t btn)
     }
     if (g_mode == MODE_MENU) {
         int total = menu_total_items();
-        if (btn == Y1_BTN_SCROLL_FWD) {
+        if (btn == INNI_BTN_SCROLL_FWD) {
             step_list_sel(&g_menu_sel, total, +1, MODE_MENU);
             ensure_menu_sel_visible();
-        } else if (btn == Y1_BTN_SCROLL_BACK) {
+        } else if (btn == INNI_BTN_SCROLL_BACK) {
             step_list_sel(&g_menu_sel, total, -1, MODE_MENU);
             ensure_menu_sel_visible();
-        } else if (btn == Y1_BTN_LEFT) {
+        } else if (btn == INNI_BTN_LEFT) {
             y1_wpe_host_adjust_zoom(-0.10f);
             g_saved_zoom_pct = (int)(y1_wpe_host_get_state()->zoom * 100.0f + 0.5f);
             browser_conf_save();
-        } else if (btn == Y1_BTN_RIGHT) {
+        } else if (btn == INNI_BTN_RIGHT) {
             y1_wpe_host_adjust_zoom(+0.10f);
             g_saved_zoom_pct = (int)(y1_wpe_host_get_state()->zoom * 100.0f + 0.5f);
             browser_conf_save();
-        } else if (btn == Y1_BTN_MENU) {
+        } else if (btn == INNI_BTN_MENU) {
             g_mode = MODE_PAGE;
-        } else if (btn == Y1_BTN_PLAY) {
+        } else if (btn == INNI_BTN_PLAY) {
             y1_wpe_host_go_forward();
             g_mode = MODE_PAGE;
         }
@@ -2473,17 +2473,17 @@ static void handle_button_press(uint32_t btn)
 
     if (g_mode == MODE_HISTORY) {
         int total = 1 + g_history_count;
-        if (btn == Y1_BTN_SCROLL_FWD) step_list_sel(&g_history_sel, total, +1, MODE_HISTORY);
-        else if (btn == Y1_BTN_SCROLL_BACK) step_list_sel(&g_history_sel, total, -1, MODE_HISTORY);
-        else if (btn == Y1_BTN_MENU) g_mode = MODE_MENU;
+        if (btn == INNI_BTN_SCROLL_FWD) step_list_sel(&g_history_sel, total, +1, MODE_HISTORY);
+        else if (btn == INNI_BTN_SCROLL_BACK) step_list_sel(&g_history_sel, total, -1, MODE_HISTORY);
+        else if (btn == INNI_BTN_MENU) g_mode = MODE_MENU;
         return;
     }
 
     if (g_mode == MODE_SETTINGS) {
-        if (btn == Y1_BTN_SCROLL_FWD) step_list_sel(&g_set_sel, SET_COUNT, +1, MODE_SETTINGS);
-        else if (btn == Y1_BTN_SCROLL_BACK) step_list_sel(&g_set_sel, SET_COUNT, -1, MODE_SETTINGS);
-        else if (btn == Y1_BTN_MENU) g_mode = MODE_MENU;
-        else if (btn == Y1_BTN_SELECT) {
+        if (btn == INNI_BTN_SCROLL_FWD) step_list_sel(&g_set_sel, SET_COUNT, +1, MODE_SETTINGS);
+        else if (btn == INNI_BTN_SCROLL_BACK) step_list_sel(&g_set_sel, SET_COUNT, -1, MODE_SETTINGS);
+        else if (btn == INNI_BTN_MENU) g_mode = MODE_MENU;
+        else if (btn == INNI_BTN_SELECT) {
             if (g_set_sel == SET_THEME) { apply_theme(!g_dark_mode); browser_conf_save(); }
             else if (g_set_sel == SET_SEARCH_ENGINE) {
                 g_choice_sel = g_search_engine;
@@ -2513,10 +2513,10 @@ static void handle_button_press(uint32_t btn)
     }
 
     if (g_mode == MODE_PERMS) {
-        if (btn == Y1_BTN_SCROLL_FWD) step_list_sel(&g_perms_sel, PERM_COUNT, +1, MODE_PERMS);
-        else if (btn == Y1_BTN_SCROLL_BACK) step_list_sel(&g_perms_sel, PERM_COUNT, -1, MODE_PERMS);
-        else if (btn == Y1_BTN_MENU) g_mode = MODE_SETTINGS;
-        else if (btn == Y1_BTN_SELECT) {
+        if (btn == INNI_BTN_SCROLL_FWD) step_list_sel(&g_perms_sel, PERM_COUNT, +1, MODE_PERMS);
+        else if (btn == INNI_BTN_SCROLL_BACK) step_list_sel(&g_perms_sel, PERM_COUNT, -1, MODE_PERMS);
+        else if (btn == INNI_BTN_MENU) g_mode = MODE_SETTINGS;
+        else if (btn == INNI_BTN_SELECT) {
             if (g_perms_sel == PERM_JS) g_perms.allow_js = !g_perms.allow_js;
             else if (g_perms_sel == PERM_POPUPS) g_perms.allow_popups = !g_perms.allow_popups;
             else if (g_perms_sel == PERM_GEO) g_perms.allow_geolocation = !g_perms.allow_geolocation;
@@ -2529,10 +2529,10 @@ static void handle_button_press(uint32_t btn)
     }
 
     if (g_mode == MODE_A11Y) {
-        if (btn == Y1_BTN_SCROLL_FWD) step_list_sel(&g_a11y_sel, A11Y_COUNT, +1, MODE_A11Y);
-        else if (btn == Y1_BTN_SCROLL_BACK) step_list_sel(&g_a11y_sel, A11Y_COUNT, -1, MODE_A11Y);
-        else if (btn == Y1_BTN_MENU) g_mode = MODE_SETTINGS;
-        else if (btn == Y1_BTN_SELECT) {
+        if (btn == INNI_BTN_SCROLL_FWD) step_list_sel(&g_a11y_sel, A11Y_COUNT, +1, MODE_A11Y);
+        else if (btn == INNI_BTN_SCROLL_BACK) step_list_sel(&g_a11y_sel, A11Y_COUNT, -1, MODE_A11Y);
+        else if (btn == INNI_BTN_MENU) g_mode = MODE_SETTINGS;
+        else if (btn == INNI_BTN_SELECT) {
             if (g_a11y_sel == A11Y_MIN_FONT) {
                 int nf = (int)(sizeof(k_font_sizes) / sizeof(k_font_sizes[0]));
                 g_choice_sel = 0;
@@ -2557,25 +2557,25 @@ static void handle_button_press(uint32_t btn)
 
     if (g_mode == MODE_WIFI) {
         int total = 2 + g_wifi_net_count;
-        if (btn == Y1_BTN_SCROLL_FWD) step_list_sel(&g_wifi_sel, total, +1, MODE_WIFI);
-        else if (btn == Y1_BTN_SCROLL_BACK) step_list_sel(&g_wifi_sel, total, -1, MODE_WIFI);
-        else if (btn == Y1_BTN_MENU) g_mode = MODE_SETTINGS;
+        if (btn == INNI_BTN_SCROLL_FWD) step_list_sel(&g_wifi_sel, total, +1, MODE_WIFI);
+        else if (btn == INNI_BTN_SCROLL_BACK) step_list_sel(&g_wifi_sel, total, -1, MODE_WIFI);
+        else if (btn == INNI_BTN_MENU) g_mode = MODE_SETTINGS;
         return;
     }
 
     if (g_mode == MODE_BT) {
         int total = 2 + g_bt_item_count;
-        if (btn == Y1_BTN_SCROLL_FWD) step_list_sel(&g_bt_sel, total, +1, MODE_BT);
-        else if (btn == Y1_BTN_SCROLL_BACK) step_list_sel(&g_bt_sel, total, -1, MODE_BT);
-        else if (btn == Y1_BTN_MENU) g_mode = MODE_SETTINGS;
-        else if (btn == Y1_BTN_SELECT) {
+        if (btn == INNI_BTN_SCROLL_FWD) step_list_sel(&g_bt_sel, total, +1, MODE_BT);
+        else if (btn == INNI_BTN_SCROLL_BACK) step_list_sel(&g_bt_sel, total, -1, MODE_BT);
+        else if (btn == INNI_BTN_MENU) g_mode = MODE_SETTINGS;
+        else if (btn == INNI_BTN_SELECT) {
             if (g_bt_sel == 0) {
-                y1_bt_set_enabled(!y1_bt_is_enabled());
-                show_toast(y1_bt_is_enabled() ? TR("Bluetooth Enabled", "블루투스 켜짐")
+                inni_bt_set_enabled(!inni_bt_is_enabled());
+                show_toast(inni_bt_is_enabled() ? TR("Bluetooth Enabled", "블루투스 켜짐")
                                               : TR("Bluetooth Disabled", "블루투스 꺼짐"), 1200);
             } else if (g_bt_sel == 1) {
-                y1_bt_start_scan();
-                y1_bt_ble_start_scan();
+                inni_bt_start_scan();
+                inni_bt_ble_start_scan();
                 show_toast(TR("Scanning Audio & BLE HID...", "오디오 및 BLE HID 검색 중..."), 1500);
                 refresh_bt_list();
             } else {
@@ -2583,11 +2583,11 @@ static void handle_button_press(uint32_t btn)
                 if (di >= 0 && di < g_bt_item_count) {
                     struct bt_ui_item *d = &g_bt_items[di];
                     if (d->is_ble) {
-                        if (d->connected) y1_bt_ble_disconnect(d->bdaddr);
-                        else y1_bt_ble_connect(d->bdaddr, d->addr_type);
+                        if (d->connected) inni_bt_ble_disconnect(d->bdaddr);
+                        else inni_bt_ble_connect(d->bdaddr, d->addr_type);
                     } else {
-                        if (d->connected) y1_bt_disconnect();
-                        else y1_bt_connect_device(d->bdaddr);
+                        if (d->connected) inni_bt_disconnect();
+                        else inni_bt_connect_device(d->bdaddr);
                     }
                     show_toast(d->connected ? TR("Disconnecting...", "연결 해제 중...")
                                             : TR("Connecting...", "연결 중..."), 1400);
@@ -2603,11 +2603,11 @@ static void handle_button_press(uint32_t btn)
     }
 
     /* MODE_PAGE: Spatial focus nav; Menu = Escape, Double-click Menu = Go Back */
-    if (btn == Y1_BTN_SCROLL_FWD) y1_wpe_host_send_key(Y1_BKEY_DOWN);
-    else if (btn == Y1_BTN_SCROLL_BACK) y1_wpe_host_send_key(Y1_BKEY_UP);
-    else if (btn == Y1_BTN_LEFT) y1_wpe_host_send_key(Y1_BKEY_LEFT);
-    else if (btn == Y1_BTN_RIGHT) y1_wpe_host_send_key(Y1_BKEY_RIGHT);
-    else if (btn == Y1_BTN_MENU) {
+    if (btn == INNI_BTN_SCROLL_FWD) y1_wpe_host_send_key(Y1_BKEY_DOWN);
+    else if (btn == INNI_BTN_SCROLL_BACK) y1_wpe_host_send_key(Y1_BKEY_UP);
+    else if (btn == INNI_BTN_LEFT) y1_wpe_host_send_key(Y1_BKEY_LEFT);
+    else if (btn == INNI_BTN_RIGHT) y1_wpe_host_send_key(Y1_BKEY_RIGHT);
+    else if (btn == INNI_BTN_MENU) {
         uint64_t t = now_ms();
         if ((t - g_last_menu_click_ms) <= 380) {
             g_last_menu_click_ms = 0;
@@ -2616,7 +2616,7 @@ static void handle_button_press(uint32_t btn)
             g_last_menu_click_ms = t;
             y1_wpe_host_send_keysym(0xff1bu /* WPE_KEY_Escape */, 1);
         }
-    } else if (btn == Y1_BTN_PLAY) {
+    } else if (btn == INNI_BTN_PLAY) {
         /* Reset focus to top iconic row whenever opening menu */
         g_menu_sel = MITEM_BACK;
         g_menu_scroll_target = 0.0f;
@@ -2648,25 +2648,25 @@ static void handle_select_short_release(void)
         }
     } else if (g_mode == MODE_WIFI) {
         if (g_wifi_sel == 0) {
-            y1_wifi_set_enabled(!y1_wifi_is_enabled());
-            show_toast(y1_wifi_is_enabled() ? TR("Wi-Fi Enabled", "Wi-Fi 켜짐")
+            inni_wifi_set_enabled(!inni_wifi_is_enabled());
+            show_toast(inni_wifi_is_enabled() ? TR("Wi-Fi Enabled", "Wi-Fi 켜짐")
                                             : TR("Wi-Fi Disabled", "Wi-Fi 꺼짐"), 1200);
         } else if (g_wifi_sel == 1) {
-            y1_wifi_start_scan();
+            inni_wifi_start_scan();
             show_toast(TR("Scanning Wi-Fi...", "Wi-Fi 검색 중..."), 1500);
             refresh_wifi_list();
         } else {
             int ni = g_wifi_sel - 2;
             if (ni >= 0 && ni < g_wifi_net_count) {
-                struct y1_wifi_network *n = &g_wifi_nets[ni];
+                struct inni_wifi_network *n = &g_wifi_nets[ni];
                 if (n->connected) {
-                    y1_wifi_disconnect();
+                    inni_wifi_disconnect();
                     show_toast(TR("Disconnecting Wi-Fi...", "Wi-Fi 연결 해제 중..."), 1200);
                 } else if (n->secured && !n->saved) {
                     open_osk(OSK_WIFI_PSK, "", n->ssid);
                     g_mode = MODE_URL_KB;
                 } else {
-                    y1_wifi_connect(n->ssid, n->psk);
+                    inni_wifi_connect(n->ssid, n->psk);
                     show_toast(TR("Connecting...", "연결 중..."), 1500);
                 }
             }
@@ -2793,32 +2793,32 @@ int main(int argc, char **argv)
         else start_url = argv[i];
     }
 
-    if (y1_init() != 0)
+    if (inni_init() != 0)
         return 1;
 
     /* Enable Smooth Clickwheel identically to MeUI when configured in ConfigApp */
     {
-        struct y1_wheel_config wcfg;
-        y1_wheel_reload_config();
-        y1_wheel_get_config(&wcfg);
-        if (wcfg.smooth_enabled && y1_wheel_pads_available())
-            y1_wheel_pads_set_enabled(true);
+        struct inni_wheel_config wcfg;
+        inni_wheel_reload_config();
+        inni_wheel_get_config(&wcfg);
+        if (wcfg.smooth_enabled && inni_wheel_pads_available())
+            inni_wheel_pads_set_enabled(true);
     }
 
     update_browser_cpu_governor(now_ms(), true);
 
-    y1_wifi_init();
-    y1_bt_init();
-    y1_mod_ensure_daemon();
-    y1_mod_init("browser");
-    y1_bt_set_ble_notify_callback(on_ble_hid_notify);
-    if (y1_audio_open(44100) == 0)
+    inni_wifi_init();
+    inni_bt_init();
+    inni_mod_ensure_daemon();
+    inni_mod_init("browser");
+    inni_bt_set_ble_notify_callback(on_ble_hid_notify);
+    if (inni_audio_open(44100) == 0)
         apply_audio_volume(g_audio_vol);
     apply_brightness(g_brightness);
 
     if (!gfx_init()) {
-        y1_log("[browser] gfx_init() failed");
-        y1_shutdown();
+        inni_log("[browser] gfx_init() failed");
+        inni_shutdown();
         return 1;
     }
     gfx_set_dark_mode(g_dark_mode);
@@ -2828,9 +2828,9 @@ int main(int argc, char **argv)
     render_browser_screen();
 
     if (!y1_wpe_host_init(start_url)) {
-        y1_log("[browser] y1_wpe_host_init() failed");
+        inni_log("[browser] y1_wpe_host_init() failed");
         gfx_shutdown();
-        y1_shutdown();
+        inni_shutdown();
         return 1;
     }
     apply_theme(g_dark_mode);
@@ -2842,18 +2842,18 @@ int main(int argc, char **argv)
     uint64_t last_refresh_ms = now_ms();
 
     while (g_running) {
-        if (y1_mod_is_screen_taken()) {
-            y1_mod_ack_takeover();
-            while (y1_mod_is_screen_taken() && g_running)
+        if (inni_mod_is_screen_taken()) {
+            inni_mod_ack_takeover();
+            while (inni_mod_is_screen_taken() && g_running)
                 usleep(40000);
-            struct y1_input_event fl;
-            while (y1_input_poll(&fl, 0) > 0) {}
+            struct inni_input_event fl;
+            while (inni_input_poll(&fl, 0) > 0) {}
             render_browser_screen();
             continue;
         }
         if (g_sleeping) {
-            struct y1_input_event sev;
-            if (y1_input_poll(&sev, 250) > 0 && sev.button == Y1_BTN_SELECT) {
+            struct inni_input_event sev;
+            if (inni_input_poll(&sev, 250) > 0 && sev.button == INNI_BTN_SELECT) {
                 if (g_sleep_wait_release) {
                     if (sev.value == 0) g_sleep_wait_release = false;
                 } else if (sev.value == 1) {
@@ -2869,11 +2869,11 @@ int main(int argc, char **argv)
         bool hid_active = process_ble_hid_events();
         bool frame_dirty = false;
         (void)y1_wpe_backend_get_frame(&frame_dirty);
-        bool anim_active = y1_a11y_reduce_motion() ? false : step_animations();
+        bool anim_active = inni_a11y_reduce_motion() ? false : step_animations();
         bool need_redraw = frame_dirty || anim_active || hid_active || gfx_marquee_needs_redraw();
 
         uint64_t t = now_ms();
-        uint64_t hold_thresh = (g_mode == MODE_PAGE) ? 1000ULL : (uint64_t)y1_a11y_long_press_ms();
+        uint64_t hold_thresh = (g_mode == MODE_PAGE) ? 1000ULL : (uint64_t)inni_a11y_long_press_ms();
         if (g_select_held && !g_select_long_fired && (t - g_select_down_ms) >= hold_thresh) {
             g_select_long_fired = true;
             handle_select_long_press();
@@ -2892,10 +2892,10 @@ int main(int argc, char **argv)
             static char s_mod_last_url[256] = "";
             if (st->url[0] && strcmp(st->url, s_mod_last_url) != 0) {
                 snprintf(s_mod_last_url, sizeof(s_mod_last_url), "%s", st->url);
-                y1_mod_publish_kv("page.load", "url", s_mod_last_url);
+                inni_mod_publish_kv("page.load", "url", s_mod_last_url);
             }
-            struct y1_mod_cmd mcmd;
-            while (y1_mod_poll_cmd(&mcmd)) {
+            struct inni_mod_cmd mcmd;
+            while (inni_mod_poll_cmd(&mcmd)) {
                 if (strcmp(mcmd.cmd, "open_url") == 0 && mcmd.arg[0]) {
                     y1_wpe_host_load_url(mcmd.arg);
                     need_redraw = true;
@@ -2905,7 +2905,7 @@ int main(int argc, char **argv)
                                  strcmp(mcmd.arg, "1") == 0 || mcmd.ival != 0);
                     apply_theme(dark);
                     browser_conf_save();
-                    y1_mod_publish_kv("theme.change", "theme", dark ? "dark" : "light");
+                    inni_mod_publish_kv("theme.change", "theme", dark ? "dark" : "light");
                     need_redraw = true;
                 } else if (strcmp(mcmd.cmd, "set_zoom") == 0 && mcmd.ival >= 50 && mcmd.ival <= 200) {
                     g_saved_zoom_pct = mcmd.ival;
@@ -2942,17 +2942,17 @@ int main(int argc, char **argv)
         bool had_input = false;
 
         /* Poll & drain ALL queued input events per frame (exact MeUI behavior) */
-        struct y1_input_event ev;
+        struct inni_input_event ev;
         int poll_ms = (busy || (t - g_last_load_ms) < 500ULL) ? 2 : 16;
-        if (y1_input_poll(&ev, poll_ms) > 0) {
+        if (inni_input_poll(&ev, poll_ms) > 0) {
             do {
-                if (ev.button == Y1_BTN_NONE)
+                if (ev.button == INNI_BTN_NONE)
                     continue;
                 had_input = true;
                 bool supports_hold = (g_modal == MODAL_NONE) &&
                                      (g_mode == MODE_PAGE || g_mode == MODE_MENU ||
                                       g_mode == MODE_WIFI || g_mode == MODE_HISTORY);
-                if (supports_hold && ev.button == Y1_BTN_SELECT) {
+                if (supports_hold && ev.button == INNI_BTN_SELECT) {
                     if (ev.value == 1) {
                         g_select_held = true;
                         g_select_long_fired = false;
@@ -2964,11 +2964,11 @@ int main(int argc, char **argv)
                         }
                         g_select_held = false;
                     }
-                } else if (ev.value >= 1 && y1_wheel_button_allowed(ev.button)) {
+                } else if (ev.value >= 1 && inni_wheel_button_allowed(ev.button)) {
                     handle_button_press(ev.button);
                     need_redraw = true;
                 }
-            } while (y1_input_poll(&ev, 0) > 0);
+            } while (inni_input_poll(&ev, 0) > 0);
         }
 
         update_browser_cpu_governor(t, busy || had_input);
@@ -2978,10 +2978,10 @@ int main(int argc, char **argv)
     }
 
     browser_conf_save();
-    y1_mod_shutdown();
+    inni_mod_shutdown();
     y1_wpe_host_shutdown();
     gfx_shutdown();
-    y1_shutdown();
+    inni_shutdown();
 
     /* Exit cleanly back to parent ConfigApp when launched as an Applet;
      * only execv ConfigApp when launched standalone on the Y1 device. */

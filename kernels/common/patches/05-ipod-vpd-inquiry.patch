@@ -1,0 +1,38 @@
+--- a/drivers/usb/gadget/function/f_mass_storage.c
++++ b/drivers/usb/gadget/function/f_mass_storage.c
+@@ -1051,10 +1051,23 @@
+ 	return 0;
+ }
+ 
++extern bool y1_ipod_vpd_active(void);
++extern int y1_ipod_vpd_inquiry(const u8 *cmnd, u8 *buf, u32 max_len);
++
+ static int do_inquiry(struct fsg_common *common, struct fsg_buffhd *bh)
+ {
+ 	struct fsg_lun *curlun = common->curlun;
+ 	u8	*buf = (u8 *) bh->buf;
++
++	if (y1_ipod_vpd_active() && curlun) {
++		int vpd_len = y1_ipod_vpd_inquiry(common->cmnd, buf, common->data_size_from_cmnd);
++		if (vpd_len >= 0)
++			return vpd_len;
++		if (common->cmnd[1] & 1) {
++			curlun->sense_data = SS_INVALID_FIELD_IN_CDB;
++			return -EINVAL;
++		}
++	}
+ 
+ 	if (!curlun) {		/* Unsupported LUNs are okay */
+ 		common->bad_lun_okay = 1;
+@@ -1893,7 +1906,7 @@
+ 	case INQUIRY:
+-		common->data_size_from_cmnd = common->cmnd[4];
++		common->data_size_from_cmnd = y1_ipod_vpd_active()
++			? ((common->cmnd[3] << 8) | common->cmnd[4])
++			: common->cmnd[4];
+ 		reply = check_command(common, 6, DATA_DIR_TO_HOST,
+-				      (1<<4), 0,
++				      y1_ipod_vpd_active() ? ((1<<1) | (1<<2) | (1<<3) | (1<<4)) : (1<<4), 0,
+ 				      "INQUIRY");
+ 		if (reply == 0)
+ 			reply = do_inquiry(common, bh);

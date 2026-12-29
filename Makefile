@@ -1,35 +1,45 @@
-# Top-level Makefile for Nugget Y1 Userspace & SDK
+# Top-level Makefile for Nugget OS Userspace & InniLib SDK (Y1, Y2 & Future)
+DEVICE        ?= y1
 CROSS_COMPILE ?= arm-linux-gnueabihf-
 STAGE_DIR     ?= $(CURDIR)/dist/rockbox_sdcard
 JOBS          ?= $(shell nproc 2>/dev/null || echo 4)
 
-.PHONY: all stage clean check liby1 configapp meui browser modules applets
+.PHONY: all stage clean check innilib liby1 kernel-y1 kernel-y2 configapp meui browser modules applets
 
-all: liby1 configapp meui browser modules applets
+all: innilib configapp meui browser modules applets
 
-liby1:
-	$(MAKE) -C liby1 -j$(JOBS) CROSS_COMPILE=$(CROSS_COMPILE)
+innilib:
+	$(MAKE) -C innilib -j$(JOBS) DEVICE=$(DEVICE) CROSS_COMPILE=$(CROSS_COMPILE)
 
-configapp: liby1
+liby1: innilib
+	$(MAKE) -C liby1 -j$(JOBS) DEVICE=$(DEVICE) CROSS_COMPILE=$(CROSS_COMPILE)
+
+kernel-y1:
+	bash kernels/build_kernel.sh --device y1 -j $(JOBS)
+
+kernel-y2:
+	bash kernels/build_kernel.sh --device y2 -j $(JOBS)
+
+configapp: innilib
 	$(MAKE) -C configapp -j$(JOBS) CROSS_COMPILE=$(CROSS_COMPILE) STAGE_DIR=$(STAGE_DIR)
 
-meui: liby1
+meui: innilib
 	$(MAKE) -C meui -j$(JOBS) CROSS_COMPILE=$(CROSS_COMPILE) STAGE_DIR=$(STAGE_DIR)
 
-browser: liby1
+browser: innilib
 	$(MAKE) -C browser -j$(JOBS) CROSS_COMPILE=$(CROSS_COMPILE) STAGE_DIR=$(STAGE_DIR)
 
 modules:
 	$(MAKE) -C modules -j$(JOBS) CROSS_COMPILE=$(CROSS_COMPILE) STAGE_DIR=$(STAGE_DIR)
 
-applets: liby1
+applets: innilib
 	@for d in applets/*; do \
 		if [ -f "$$d/Makefile" ]; then \
 			$(MAKE) -C "$$d" -j$(JOBS) CROSS_COMPILE=$(CROSS_COMPILE) STAGE_DIR=$(STAGE_DIR) || exit 1; \
 		fi; \
 	done
 
-stage: liby1
+stage: innilib
 	$(MAKE) -C configapp -j$(JOBS) CROSS_COMPILE=$(CROSS_COMPILE) STAGE_DIR=$(STAGE_DIR) stage
 	$(MAKE) -C meui      -j$(JOBS) CROSS_COMPILE=$(CROSS_COMPILE) STAGE_DIR=$(STAGE_DIR) stage
 	$(MAKE) -C browser   -j$(JOBS) CROSS_COMPILE=$(CROSS_COMPILE) STAGE_DIR=$(STAGE_DIR) stage
@@ -41,6 +51,7 @@ stage: liby1
 	done
 
 clean:
+	$(MAKE) -C innilib clean
 	$(MAKE) -C liby1 clean
 	$(MAKE) -C configapp clean
 	$(MAKE) -C meui clean
@@ -53,6 +64,7 @@ clean:
 check:
 	@echo "[*] Checking shell script syntax..."
 	@bash -n build.sh
+	@bash -n kernels/build_kernel.sh
 	@bash -n tools/qemu_emu/run_emu.sh
 	@echo "[*] Checking built-in Module manifests..."
 	@for d in modules/builtins/*; do \

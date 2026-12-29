@@ -24,11 +24,13 @@ BUILD_CONFIGAPP=1
 BUILD_BROWSER=1
 BUILD_MODULES=1
 CLEAN_BUILD=0
+DEVICE="${DEVICE:-y1}"
+USE_NUGGET_KERNEL="${USE_NUGGET_KERNEL:-1}"
 DEFAULT_PLAYER="${DEFAULT_PLAYER:-}"
 PACKAGE_SDCARD=1
 BUILD_DIST=0
 BUILD_DIST_IUCE=0
-DIST_DEVICES="y1"
+DIST_DEVICES="${DIST_DEVICES:-$DEVICE}"
 DIST_VERSION="${DIST_VERSION:-}"
 DIST_INCLUDE_SDK=1
 DIST_INCLUDE_LOGO=1
@@ -89,7 +91,10 @@ Options:
   --dist-config                      Interactively configure & save dist.conf without building
   --dist-conf <path>                 Use a custom dist configuration file instead of dist.conf
   --version <ver>                    Set distribution version string (overrides dist.conf)
-  --devices "y1 y2"                  Target devices to package in dist/<dev>/ (default: "y1")
+  --device <dev>                     Target device from devices/<dev>/device.conf (default: y1)
+  --devices "y1 y2"                  Target devices to package in dist/<dev>/ (default: active device)
+  --nugget-kernel                    Build & pack the Nugget 6.18.56 kernel for --device (default)
+  --legacy-kernel                    Pack legacy stock 3.4 kernel (Y1 transition fallback)
   -y, --yes                          Skip interactive dist config confirmation prompt
   --only-liby1                       Build only liby1 (liby1.a, liby1.so, hello_y1)
   --only-rootfs                      Build only liby1 and initramfs rootfs utilities
@@ -156,15 +161,27 @@ while [[ $# -gt 0 ]]; do
             DIST_AUTO_YES=1
             shift
             ;;
-        --devices)
-            DIST_DEVICES="${2:-y1}"
+        --device)
+            DEVICE="${2:-y1}"
             shift 2
+            ;;
+        --devices)
+            DIST_DEVICES="${2:-$DEVICE}"
+            shift 2
+            ;;
+        --nugget-kernel)
+            USE_NUGGET_KERNEL=1
+            shift
+            ;;
+        --legacy-kernel)
+            USE_NUGGET_KERNEL=0
+            shift
             ;;
         --version)
             DIST_VERSION="${2:-}"
             shift 2
             ;;
-        --only-liby1)
+        --only-liby1|--only-innilib)
             BUILD_LIBY1=1
             BUILD_ROOTFS=0
             BUILD_BOOTIMG=0
@@ -310,7 +327,7 @@ while [[ $# -gt 0 ]]; do
             CLEAN_BUILD=1
             shift
             ;;
-        --no-liby1)
+        --no-liby1|--no-innilib)
             BUILD_LIBY1=0
             shift
             ;;
@@ -739,12 +756,24 @@ if [[ "$BUILD_ROCKBOX" -eq 1 && ! -f "$ROCKBOX_SRC/tools/configure" ]]; then
     exit 1
 fi
 
+# Load device configuration dynamically from devices/<DEVICE>/device.conf
+DEVICE_CONF_FILE="$SCRIPT_DIR/devices/${DEVICE}/device.conf"
+if [[ -f "$DEVICE_CONF_FILE" ]]; then
+    # shellcheck disable=SC1090
+    source "$DEVICE_CONF_FILE"
+else
+    echo "[!] Unknown device '$DEVICE' (missing $DEVICE_CONF_FILE)" >&2
+    exit 1
+fi
+BOOT_IMG="${BOOT_IMG:-boot_nugget_${DEVICE}.img}"
+MAX_BOOT_SIZE="${MAX_BOOT_SIZE:-6291456}"
+
 # ---------------------------------------------------------------------------
-# Step 1: Build liby1 Hardware Abstraction Library
+# Step 1: Build InniLib Hardware Abstraction Library (+ liby1 compat mirror)
 # ---------------------------------------------------------------------------
 
 if [[ "$BUILD_LIBY1" -eq 1 ]]; then
-    FDK_AAC_DIR="$SCRIPT_DIR/liby1/third_party/fdk-aac"
+    FDK_AAC_DIR="$SCRIPT_DIR/innilib/third_party/fdk-aac"
     if [[ ! -f "$FDK_AAC_DIR/lib/.neon_built" || "${REBUILD_FDK_AAC:-0}" -eq 1 ]]; then
         if command -v "${CROSS_COMPILE}g++" >/dev/null 2>&1; then
             echo "[1/6] Building NEON-tuned libfdk-aac.a for Cortex-A7..."
@@ -753,12 +782,16 @@ if [[ "$BUILD_LIBY1" -eq 1 ]]; then
             echo "[1/6] Skipping NEON libfdk-aac rebuild (${CROSS_COMPILE}g++ not found; install g++-arm-linux-gnueabihf to enable). Using prebuilt libfdk-aac.a."
         fi
     fi
-    echo "[1/6] Building liby1 Hardware Layer (liby1.a, liby1.so, hello_y1)..."
-    make -C "$SCRIPT_DIR/liby1" \
+    echo "[1/6] Building InniLib Hardware Layer for ${DEVICE_NAME:-$DEVICE} (libinni.a, libinni.so + liby1 compat)..."
+    make -C "$SCRIPT_DIR/innilib" \
+        DEVICE="$DEVICE" \
         CROSS_COMPILE="$CROSS_COMPILE" \
         -j"$JOBS"
+    make -C "$SCRIPT_DIR/liby1" \
+        DEVICE="$DEVICE" \
+        CROSS_COMPILE="$CROSS_COMPILE"
 else
-    echo "[1/6] Skipping liby1 build (BUILD_LIBY1=0)."
+    echo "[1/6] Skipping InniLib build (BUILD_LIBY1=0)."
 fi
 
 # ---------------------------------------------------------------------------
@@ -831,17 +864,22 @@ EOF_VER
     AUDIO_PID=$!
 
     "${CC[@]}" -O2 -Wall -ffunction-sections -fdata-sections -Wl,--gc-sections \
-        -DY1_IPOD_SYNC_MAIN \
-        -I"$SCRIPT_DIR/liby1/include" -I"$SCRIPT_DIR/liby1/src" \
-        "$SCRIPT_DIR/liby1/src/y1_core.c" \
-        "$SCRIPT_DIR/liby1/src/y1_display.c" \
-        "$SCRIPT_DIR/liby1/src/y1_cpu.c" \
-        "$SCRIPT_DIR/liby1/src/y1_input.c" \
-        "$SCRIPT_DIR/liby1/src/y1_audio.c" \
-        "$SCRIPT_DIR/liby1/src/y1_tuner.c" \
-        "$SCRIPT_DIR/liby1/src/y1_usb.c" \
-        "$SCRIPT_DIR/liby1/src/y1_ipod_sync.c" \
-        -lm \
+        -DINNI_IPOD_SYNC_MAIN -DY1_IPOD_SYNC_MAIN \
+        -I"$SCRIPT_DIR/innilib/include" -I"$SCRIPT_DIR/innilib/src" \
+        "$SCRIPT_DIR/innilib/src/backends/inni_backend.c" \
+        "$SCRIPT_DIR/innilib/src/backends/backend_y1.c" \
+        "$SCRIPT_DIR/innilib/src/backends/backend_y2.c" \
+        "$SCRIPT_DIR/innilib/src/backends/backend_generic.c" \
+        "$SCRIPT_DIR/innilib/src/inni_core.c" \
+        "$SCRIPT_DIR/innilib/src/inni_display.c" \
+        "$SCRIPT_DIR/innilib/src/inni_cpu.c" \
+        "$SCRIPT_DIR/innilib/src/inni_input.c" \
+        "$SCRIPT_DIR/innilib/src/inni_audio.c" \
+        "$SCRIPT_DIR/innilib/src/inni_tuner.c" \
+        "$SCRIPT_DIR/innilib/src/inni_usb.c" \
+        "$SCRIPT_DIR/innilib/src/inni_a11y.c" \
+        "$SCRIPT_DIR/innilib/src/inni_ipod_sync.c" \
+        -lpthread -lm \
         -o "$ROOTFS_DIR/bin/ipod_sync" &
     IPOD_PID=$!
 
@@ -1033,20 +1071,20 @@ if [[ "$BUILD_ROCKBOX" -eq 1 ]]; then
         fi
     fi
 
-    if [[ -d "$SCRIPT_DIR/liby1/src" ]]; then
-        mkdir -p "$ROCKBOX_WORK_SRC/vendor/liby1/include" "$ROCKBOX_WORK_SRC/vendor/liby1/src"
-        cp -ru "$SCRIPT_DIR/liby1/include/"* "$ROCKBOX_WORK_SRC/vendor/liby1/include/" 2>/dev/null || cp -rf "$SCRIPT_DIR/liby1/include/"* "$ROCKBOX_WORK_SRC/vendor/liby1/include/"
-        cp -ru "$SCRIPT_DIR/liby1/src/"* "$ROCKBOX_WORK_SRC/vendor/liby1/src/" 2>/dev/null || cp -rf "$SCRIPT_DIR/liby1/src/"* "$ROCKBOX_WORK_SRC/vendor/liby1/src/"
-        if [[ -d "$SCRIPT_DIR/liby1/third_party" ]]; then
-            mkdir -p "$ROCKBOX_WORK_SRC/vendor/liby1/third_party"
-            cp -ru "$SCRIPT_DIR/liby1/third_party/"* "$ROCKBOX_WORK_SRC/vendor/liby1/third_party/" 2>/dev/null || cp -rf "$SCRIPT_DIR/liby1/third_party/"* "$ROCKBOX_WORK_SRC/vendor/liby1/third_party/"
+    if [[ -d "$SCRIPT_DIR/innilib/src" ]]; then
+        mkdir -p "$ROCKBOX_WORK_SRC/vendor/innilib/include" "$ROCKBOX_WORK_SRC/vendor/innilib/src"
+        cp -ru "$SCRIPT_DIR/innilib/include/"* "$ROCKBOX_WORK_SRC/vendor/innilib/include/" 2>/dev/null || cp -rf "$SCRIPT_DIR/innilib/include/"* "$ROCKBOX_WORK_SRC/vendor/innilib/include/"
+        cp -ru "$SCRIPT_DIR/innilib/src/"* "$ROCKBOX_WORK_SRC/vendor/innilib/src/" 2>/dev/null || cp -rf "$SCRIPT_DIR/innilib/src/"* "$ROCKBOX_WORK_SRC/vendor/innilib/src/"
+        if [[ -d "$SCRIPT_DIR/innilib/third_party" ]]; then
+            mkdir -p "$ROCKBOX_WORK_SRC/vendor/innilib/third_party"
+            cp -ru "$SCRIPT_DIR/innilib/third_party/"* "$ROCKBOX_WORK_SRC/vendor/innilib/third_party/" 2>/dev/null || cp -rf "$SCRIPT_DIR/innilib/third_party/"* "$ROCKBOX_WORK_SRC/vendor/innilib/third_party/"
         fi
-        if [[ "$ROCKBOX_WORK_SRC" != "$ROCKBOX_SRC" && -d "$ROCKBOX_SRC/vendor/liby1" ]]; then
-            cp -ru "$SCRIPT_DIR/liby1/include/"* "$ROCKBOX_SRC/vendor/liby1/include/" 2>/dev/null || true
-            cp -ru "$SCRIPT_DIR/liby1/src/"* "$ROCKBOX_SRC/vendor/liby1/src/" 2>/dev/null || true
-            if [[ -d "$SCRIPT_DIR/liby1/third_party" ]]; then
-                mkdir -p "$ROCKBOX_SRC/vendor/liby1/third_party"
-                cp -ru "$SCRIPT_DIR/liby1/third_party/"* "$ROCKBOX_SRC/vendor/liby1/third_party/" 2>/dev/null || true
+        if [[ "$ROCKBOX_WORK_SRC" != "$ROCKBOX_SRC" && -d "$ROCKBOX_SRC/vendor/innilib" ]]; then
+            cp -ru "$SCRIPT_DIR/innilib/include/"* "$ROCKBOX_SRC/vendor/innilib/include/" 2>/dev/null || true
+            cp -ru "$SCRIPT_DIR/innilib/src/"* "$ROCKBOX_SRC/vendor/innilib/src/" 2>/dev/null || true
+            if [[ -d "$SCRIPT_DIR/innilib/third_party" ]]; then
+                mkdir -p "$ROCKBOX_SRC/vendor/innilib/third_party"
+                cp -ru "$SCRIPT_DIR/innilib/third_party/"* "$ROCKBOX_SRC/vendor/innilib/third_party/" 2>/dev/null || true
             fi
         fi
     fi
@@ -1188,15 +1226,20 @@ if [[ "$PACKAGE_SDCARD" -eq 1 ]]; then
     fi
     echo "$DEFAULT_PLAYER" > "$SD_STAGE/.system/default_player"
 
-    # Stage liby1 SDK artifacts into /.system/lib and /.system/include
-    if [[ -f "$SCRIPT_DIR/liby1/build/liby1.so" ]]; then
-        cp "$SCRIPT_DIR/liby1/build/liby1.so" "$SD_STAGE/.system/lib/liby1.so"
+    # Stage InniLib (+ liby1 compat) SDK artifacts into /.system/lib and /.system/include
+    if [[ -f "$SCRIPT_DIR/innilib/build/libinni.so" ]]; then
+        cp "$SCRIPT_DIR/innilib/build/libinni.so" "$SD_STAGE/.system/lib/libinni.so"
+        cp "$SCRIPT_DIR/innilib/build/libinni.so" "$SD_STAGE/.system/lib/liby1.so"
     fi
-    if [[ -f "$SCRIPT_DIR/liby1/build/liby1.a" ]]; then
-        cp "$SCRIPT_DIR/liby1/build/liby1.a" "$SD_STAGE/.system/lib/liby1.a"
+    if [[ -f "$SCRIPT_DIR/innilib/build/libinni.a" ]]; then
+        cp "$SCRIPT_DIR/innilib/build/libinni.a" "$SD_STAGE/.system/lib/libinni.a"
+        cp "$SCRIPT_DIR/innilib/build/libinni.a" "$SD_STAGE/.system/lib/liby1.a"
     fi
-    if [[ -f "$SCRIPT_DIR/liby1/include/liby1.h" ]]; then
-        cp "$SCRIPT_DIR/liby1/include/liby1.h" "$SD_STAGE/.system/include/liby1.h"
+    if [[ -f "$SCRIPT_DIR/innilib/include/innilib.h" ]]; then
+        cp "$SCRIPT_DIR/innilib/include/innilib.h" "$SD_STAGE/.system/include/innilib.h"
+    fi
+    if [[ -f "$SCRIPT_DIR/innilib/include/liby1.h" ]]; then
+        cp "$SCRIPT_DIR/innilib/include/liby1.h" "$SD_STAGE/.system/include/liby1.h"
     fi
     if [[ -f "$SCRIPT_DIR/video/y1_video_lib.h" ]]; then
         cp "$SCRIPT_DIR/video/y1_video_lib.h" "$SD_STAGE/.system/include/y1_video_lib.h"
@@ -1472,52 +1515,65 @@ if [[ "$BUILD_BOOTIMG" -eq 1 ]]; then
         "$ROOTFS_DIR" \
         -o "$SCRIPT_DIR/ramdisk_nugget.img"
 
-    if [[ ! -s "$SCRIPT_DIR/stock_unpacked/kernel_mtk.bin" ]]; then
-        if [[ -z "${STOCK_BOOT:-}" || ! -s "${STOCK_BOOT:-}" ]]; then
-            echo "[!] Stock boot.img not found."
-            echo "    Download Y1 Type A stock ROM (rom.zip) from:"
-            echo "    https://github.com/y1-community/y1-stock-rom/releases/download/3.1.2/rom.zip"
-            echo "    Extract boot.img to $SCRIPT_DIR/stock_rom/boot.img (or set STOCK_BOOT=/path/to/boot.img)."
+    if [[ "${USE_NUGGET_KERNEL:-1}" -eq 1 && -f "$SCRIPT_DIR/kernels/build_kernel.sh" ]]; then
+        echo "[*] Building Nugget Kernel (${KERNEL_NAME:-nugget-$DEVICE}) with embedded initramfs..."
+        CROSS_COMPILE="$CROSS_COMPILE" JOBS="$JOBS" \
+            bash "$SCRIPT_DIR/kernels/build_kernel.sh" \
+            --device "$DEVICE" \
+            --initramfs "$SCRIPT_DIR/ramdisk_nugget.img"
+
+        NUGGET_BOOT_OUT="$SCRIPT_DIR/kernels/out/${DEVICE}/${BOOT_IMG}"
+        if [[ ! -s "$NUGGET_BOOT_OUT" ]]; then
+            echo "[!] Expected Nugget boot image not found: $NUGGET_BOOT_OUT"
+            exit 1
+        fi
+        cp -f "$NUGGET_BOOT_OUT" "$SCRIPT_DIR/boot_nugget.img"
+        cp -f "$NUGGET_BOOT_OUT" "$SCRIPT_DIR/boot.img"
+    else
+        if [[ ! -s "$SCRIPT_DIR/stock_unpacked/kernel_mtk.bin" ]]; then
+            if [[ -z "${STOCK_BOOT:-}" || ! -s "${STOCK_BOOT:-}" ]]; then
+                echo "[!] Legacy stock boot.img not found (set STOCK_BOOT=/path/to/boot.img or use --nugget-kernel)."
+                exit 1
+            fi
+
+            python3 "$SCRIPT_DIR/tools/mkbootimg_mtk.py" unpack \
+                "$STOCK_BOOT" \
+                -o "$SCRIPT_DIR/stock_unpacked"
+        fi
+
+        if [[ ! -s "$SCRIPT_DIR/stock_unpacked/kernel_mtk.bin" ]]; then
+            echo "[!] Stock kernel extraction failed."
             exit 1
         fi
 
-        python3 "$SCRIPT_DIR/tools/mkbootimg_mtk.py" unpack \
-            "$STOCK_BOOT" \
-            -o "$SCRIPT_DIR/stock_unpacked"
-    fi
+        KERNEL_BIN="$SCRIPT_DIR/stock_unpacked/kernel_mtk.bin"
+        if [[ -f "$SCRIPT_DIR/tools/patch_kernel_ipod.py" ]]; then
+            KERNEL_IPOD="$SCRIPT_DIR/stock_unpacked/kernel_ipod_mtk.bin"
+            python3 "$SCRIPT_DIR/tools/patch_kernel_ipod.py" \
+                "$KERNEL_BIN" \
+                "$KERNEL_IPOD"
+            KERNEL_BIN="$KERNEL_IPOD"
+        fi
 
-    if [[ ! -s "$SCRIPT_DIR/stock_unpacked/kernel_mtk.bin" ]]; then
-        echo "[!] Stock kernel extraction failed."
-        exit 1
-    fi
+        python3 "$SCRIPT_DIR/tools/mkbootimg_mtk.py" pack \
+            -k "$KERNEL_BIN" \
+            -r "$SCRIPT_DIR/ramdisk_nugget.img" \
+            --cmdline "user_debug=0" \
+            -o "$SCRIPT_DIR/boot_nugget.img"
 
-    KERNEL_BIN="$SCRIPT_DIR/stock_unpacked/kernel_mtk.bin"
-    if [[ -f "$SCRIPT_DIR/tools/patch_kernel_ipod.py" ]]; then
-        KERNEL_IPOD="$SCRIPT_DIR/stock_unpacked/kernel_ipod_mtk.bin"
-        python3 "$SCRIPT_DIR/tools/patch_kernel_ipod.py" \
-            "$KERNEL_BIN" \
-            "$KERNEL_IPOD"
-        KERNEL_BIN="$KERNEL_IPOD"
+        cp -f "$SCRIPT_DIR/boot_nugget.img" "$SCRIPT_DIR/boot.img"
     fi
-
-    python3 "$SCRIPT_DIR/tools/mkbootimg_mtk.py" pack \
-        -k "$KERNEL_BIN" \
-        -r "$SCRIPT_DIR/ramdisk_nugget.img" \
-        --cmdline "user_debug=0" \
-        -o "$SCRIPT_DIR/boot_nugget.img"
 
     if [[ ! -s "$SCRIPT_DIR/boot_nugget.img" ]]; then
         echo "[!] Boot image packaging failed."
         exit 1
     fi
 
-    cp -f "$SCRIPT_DIR/boot_nugget.img" "$SCRIPT_DIR/boot.img"
-
     BOOT_SIZE="$(stat -c%s "$SCRIPT_DIR/boot_nugget.img")"
 
     if ((BOOT_SIZE > MAX_BOOT_SIZE)); then
         OVER=$((BOOT_SIZE - MAX_BOOT_SIZE))
-        echo "[!] ERROR: Boot image exceeds the 6 MiB partition limit by $OVER bytes."
+        echo "[!] ERROR: Boot image exceeds the ${MAX_BOOT_SIZE}-byte partition limit for ${DEVICE} by $OVER bytes."
         echo "    Refusing to report this image as flashable."
         exit 1
     fi
@@ -1570,7 +1626,7 @@ echo "=========================================================="
 echo " BUILD COMPLETE!"
 echo "=========================================================="
 if [[ "$BUILD_LIBY1" -eq 1 ]]; then
-    echo "liby1 Static/Shared:  $SCRIPT_DIR/liby1/build/liby1.a, liby1.so"
+    echo "InniLib Static/Shared: $SCRIPT_DIR/innilib/build/libinni.a, libinni.so (+ liby1 compat)"
 fi
 if [[ "$BUILD_BOOTIMG" -eq 1 && -f "$SCRIPT_DIR/boot_nugget.img" ]]; then
     BOOT_SIZE="$(stat -c%s "$SCRIPT_DIR/boot_nugget.img")"

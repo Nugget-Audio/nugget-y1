@@ -101,34 +101,48 @@ if [[ "${BUILD_VPOD:-1}" -eq 1 && -f "$VPOD_DIR/tools/package-nugget-y1.sh" ]]; 
     sh "$VPOD_DIR/tools/package-nugget-y1.sh" --nugget-dir "$SCRIPT_DIR" --copy-to-nugget
 fi
 
-# 4. Package standalone liby1 SDK archive
+# 4. Package standalone InniLib (+ liby1 compat) SDK archive
 if [[ "${DIST_INCLUDE_SDK:-1}" -eq 1 ]]; then
-    echo "[*] Assembling liby1-sdk.zip for developers..."
+    echo "[*] Assembling innilib-sdk.zip (and liby1-sdk.zip compat) for developers..."
     SDK_STAGE="$(mktemp -d "$DIST_DIR/.sdk-stage.XXXXXX")"
-    mkdir -p "$SDK_STAGE/liby1/include" "$SDK_STAGE/liby1/lib" "$SDK_STAGE/liby1/examples"
+    mkdir -p "$SDK_STAGE/innilib/include" "$SDK_STAGE/innilib/lib" "$SDK_STAGE/innilib/examples"
 
-    cp "$SCRIPT_DIR/liby1/include/liby1.h" "$SDK_STAGE/liby1/include/"
-    cp "$SCRIPT_DIR/liby1/README.md" "$SDK_STAGE/liby1/"
-    cp "$SCRIPT_DIR/liby1/krREADME.md" "$SDK_STAGE/liby1/" 2>/dev/null || true
-    cp "$SCRIPT_DIR/liby1/Makefile" "$SDK_STAGE/liby1/"
-    cp "$SCRIPT_DIR/liby1/examples/hello_y1.c" "$SDK_STAGE/liby1/examples/"
+    cp "$SCRIPT_DIR/innilib/include/innilib.h" "$SDK_STAGE/innilib/include/"
+    cp "$SCRIPT_DIR/innilib/include/liby1.h" "$SDK_STAGE/innilib/include/"
+    cp "$SCRIPT_DIR/docs/INNILIB_GUIDE.md" "$SDK_STAGE/innilib/README.md" 2>/dev/null || true
+    cp "$SCRIPT_DIR/docs/kr/INNILIB_GUIDE.md" "$SDK_STAGE/innilib/krREADME.md" 2>/dev/null || true
+    cp "$SCRIPT_DIR/innilib/Makefile" "$SDK_STAGE/innilib/"
+    cp "$SCRIPT_DIR/innilib/examples/hello_inni.c" "$SDK_STAGE/innilib/examples/" 2>/dev/null || true
 
-    if [[ -f "$SCRIPT_DIR/liby1/build/liby1.a" ]]; then
-        cp "$SCRIPT_DIR/liby1/build/liby1.a" "$SDK_STAGE/liby1/lib/"
+    if [[ -f "$SCRIPT_DIR/innilib/build/libinni.a" ]]; then
+        cp "$SCRIPT_DIR/innilib/build/libinni.a" "$SDK_STAGE/innilib/lib/libinni.a"
+        cp "$SCRIPT_DIR/innilib/build/libinni.a" "$SDK_STAGE/innilib/lib/liby1.a"
     fi
-    if [[ -f "$SCRIPT_DIR/liby1/build/liby1.so" ]]; then
-        cp "$SCRIPT_DIR/liby1/build/liby1.so" "$SDK_STAGE/liby1/lib/"
+    if [[ -f "$SCRIPT_DIR/innilib/build/libinni.so" ]]; then
+        cp "$SCRIPT_DIR/innilib/build/libinni.so" "$SDK_STAGE/innilib/lib/libinni.so"
+        cp "$SCRIPT_DIR/innilib/build/libinni.so" "$SDK_STAGE/innilib/lib/liby1.so"
     fi
 
     (
         cd "$SDK_STAGE"
-        zip -q -r "$DIST_DIR/liby1-sdk.zip" liby1
+        zip -q -r "$DIST_DIR/innilib-sdk.zip" innilib
+        cp -f "$DIST_DIR/innilib-sdk.zip" "$DIST_DIR/liby1-sdk.zip"
     )
     rm -rf "$SDK_STAGE"
 fi
 
 if [[ "${BUILD_DIST_IUCE:-0}" -eq 1 ]]; then
-    SCATTER_FILE="$SCRIPT_DIR/stock_rom/MT6572_Android_scatter.txt"
+    _DEV="${DEVICE:-y1}"
+    _SCATTER_NAME="MT6572_Android_scatter.txt"
+    if [[ -f "$SCRIPT_DIR/devices/${_DEV}/device.conf" ]]; then
+        # shellcheck disable=SC1090
+        source "$SCRIPT_DIR/devices/${_DEV}/device.conf"
+        _SCATTER_NAME="${SCATTER_FILE:-$_SCATTER_NAME}"
+    fi
+    SCATTER_FILE="$SCRIPT_DIR/stock_rom/${_SCATTER_NAME}"
+    if [[ ! -s "$SCATTER_FILE" && -s "$SCRIPT_DIR/devices/${_DEV}/${_SCATTER_NAME}" ]]; then
+        SCATTER_FILE="$SCRIPT_DIR/devices/${_DEV}/${_SCATTER_NAME}"
+    fi
     if [[ ! -s "$SCATTER_FILE" ]]; then
         echo "[!] Error: Missing scatter file for Innioasis Updater CE: $SCATTER_FILE"
         exit 1

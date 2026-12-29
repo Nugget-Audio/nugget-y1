@@ -610,16 +610,31 @@ static int l_set_brightness(lua_State *L)
     if (pct < 1) pct = 1;
     if (pct > 100) pct = 100;
     int raw = (pct * 255) / 100;
-    const char *paths[] = {
-        "/sys/class/leds/lcd-backlight/brightness",
-        "/sys/class/backlight/lcd-backlight/brightness",
+    const char *dirs[] = {
+        "/sys/class/backlight/y1-backlight",
+        "/sys/class/backlight/y2-backlight",
+        "/sys/class/backlight/backlight",
+        "/sys/class/leds/lcd-backlight",
+        "/sys/class/backlight/lcd-backlight",
         NULL
     };
     bool ok = false;
-    for (int i = 0; paths[i]; i++) {
-        FILE *f = fopen(paths[i], "w");
+    for (int i = 0; dirs[i]; i++) {
+        char bpath[128], mpath[128];
+        snprintf(bpath, sizeof(bpath), "%s/brightness", dirs[i]);
+        snprintf(mpath, sizeof(mpath), "%s/max_brightness", dirs[i]);
+        int max_hw = 255;
+        FILE *mf = fopen(mpath, "r");
+        if (mf) {
+            if (fscanf(mf, "%d", &max_hw) != 1 || max_hw <= 0)
+                max_hw = 255;
+            fclose(mf);
+        }
+        int hw_val = (raw * max_hw + 127) / 255;
+        if (raw > 0 && hw_val == 0) hw_val = 1;
+        FILE *f = fopen(bpath, "w");
         if (f) {
-            fprintf(f, "%d\n", raw);
+            fprintf(f, "%d\n", hw_val);
             fclose(f);
             ok = true;
             break;
@@ -642,6 +657,13 @@ static int l_vibrate(lua_State *L)
     if (f) {
         fprintf(f, "%d\n", ms);
         fclose(f);
+        lua_pushboolean(L, 1);
+    } else if ((f = fopen("/sys/class/leds/vibrator/brightness", "w")) != NULL) {
+        fprintf(f, "1\n");
+        fclose(f);
+        usleep((useconds_t)ms * 1000U);
+        f = fopen("/sys/class/leds/vibrator/brightness", "w");
+        if (f) { fprintf(f, "0\n"); fclose(f); }
         lua_pushboolean(L, 1);
     } else {
         lua_pushboolean(L, 0);

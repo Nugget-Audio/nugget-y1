@@ -1,0 +1,14 @@
+config Y1_PLATFORM
+	bool "Innioasis Y1 (MT6572) complete platform support"
+	depends on ARCH_MEDIATEK
+	select COMMON_CLK
+	select PINCTRL
+	select PINMUX
+	select GENERIC_PINCONF
+	select GPIOLIB
+	select REGMAP
+	select SND_PCM
+	help
+	  Complete Linux 6.18 platform drivers for Innioasis Y1 (MT6572 + MT6323):
+	  CCF clocks, pinctrl/GPIO, PWRAP/MT6323 MFD, ISINK backlight, MUSB USB
+	  gadget + raw-gadget, ALSA AFE audio, APT32F clickwheel, and framebuffer.

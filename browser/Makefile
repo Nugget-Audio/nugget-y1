@@ -10,13 +10,13 @@ endif
 CC            := $(CROSS_COMPILE)gcc
 STRIP         := $(CROSS_COMPILE)strip
 
-LIBY1_DIR     := ../liby1
+INNILIB_DIR   := ../innilib
 STAGE_DIR     ?= ../dist/rockbox_sdcard
 WPE_SYSROOT   ?= third_party/wpe_arm
 
 CFLAGS        := -O2 -Wall -Wextra -D_FILE_OFFSET_BITS=64 -D_TIME_BITS=64 \
-                 -I$(LIBY1_DIR)/include -Ithird_party -Isrc
-LDFLAGS       := $(LIBY1_DIR)/build/liby1.a $(LIBY1_DIR)/third_party/fdk-aac/lib/libfdk-aac.a \
+                 -I$(INNILIB_DIR)/include -Ithird_party -Isrc
+LDFLAGS       := $(INNILIB_DIR)/build/libinni.a $(INNILIB_DIR)/third_party/fdk-aac/lib/libfdk-aac.a \
                  -lpthread -lm -ldl
 
 ifeq ($(USE_WPE),1)
@@ -48,13 +48,13 @@ all: $(TARGET) $(LAUNCH_TARGET) $(COMPAT_TARGET)
 build:
 	mkdir -p build
 
-$(LIBY1_DIR)/build/liby1.a:
-	$(MAKE) -C $(LIBY1_DIR) CROSS_COMPILE=$(CROSS_COMPILE)
+$(INNILIB_DIR)/build/libinni.a:
+	$(MAKE) -C $(INNILIB_DIR) CROSS_COMPILE=$(CROSS_COMPILE)
 
-build/%.o: src/%.c src/ui_gfx.h src/hangul_ime.h src/wpe_host.h src/wpe_backend_y1.h $(LIBY1_DIR)/include/liby1.h Makefile | build
+build/%.o: src/%.c src/ui_gfx.h src/hangul_ime.h src/wpe_host.h src/wpe_backend_y1.h $(INNILIB_DIR)/include/innilib.h Makefile | build
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(TARGET): $(OBJS) $(LIBY1_DIR)/build/liby1.a Makefile
+$(TARGET): $(OBJS) $(INNILIB_DIR)/build/libinni.a Makefile
 	$(CC) $(OBJS) -o $@ $(LDFLAGS)
 	$(STRIP) --strip-unneeded $@
 

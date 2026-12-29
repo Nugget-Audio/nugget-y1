@@ -4,7 +4,7 @@
 #include "hangul_ime.h"
 #include "lang.h"
 #include "zmodem.h"
-#include "liby1.h"
+#include "innilib.h"
 #include "simple_applet.h"
 
 #include <dlfcn.h>
@@ -76,6 +76,8 @@ static struct {
     int  charge_limit;     /* 0 = Off, 80, 85, 90, 95 (%) */
     int  dynamic_max_mhz;  /* 299, 598, 806, 1001, 1209, 1300 */
     int  audio_dma_kb;     /* 32, 64, 128, 256 (32 forced in Transparency Mode) */
+    int  speaker_enabled;  /* 0 = Off (default, support removed), 1 = On */
+    int  speaker_volume_pct; /* 0..100 (%) separate external speaker volume */
     int  screen_timeout;   /* 0 = Off, 1 = 1 min (Center to wake) */
     int  keyclick_enabled; /* 0 = Off, 1 = On */
     int  keyclick_volume;  /* 10..100 (%) */
@@ -98,13 +100,13 @@ static struct {
     .dynamic_refresh_rate = 0,
     .touch_scan       = 1,
     .vibrate_ms       = 20,
-    .cpu_mode         = Y1_CPU_MODE_DYNAMIC,
+    .cpu_mode         = INNI_CPU_MODE_DYNAMIC,
     .dual_core        = 1,
     .screen_off_clamp = 1,
     .usb_ipod_mode    = 0,
     .usb_perf_tune    = 1,
     .debug_log        = 0,
-    .bt_codec         = Y1_BT_CODEC_AAC,
+    .bt_codec         = INNI_BT_CODEC_AAC,
     .screenshot       = 0,
     .smooth_wheel     = 0,
     .wheel_touch_btn  = 0,
@@ -115,6 +117,8 @@ static struct {
     .charge_limit     = 0,
     .dynamic_max_mhz  = 1001,
     .audio_dma_kb     = 64,
+    .speaker_enabled  = 0,
+    .speaker_volume_pct = 40,
     .screen_timeout   = 1,
     .keyclick_enabled = 0,
     .keyclick_volume  = 70
@@ -224,42 +228,46 @@ static void save_settings_conf(void)
     fprintf(f, "charge_limit=%d\n", g_cfg.charge_limit);
     fprintf(f, "dynamic_max_mhz=%d\n", g_cfg.dynamic_max_mhz);
     fprintf(f, "audio_dma_kb=%d\n", g_cfg.audio_dma_kb);
+    fprintf(f, "speaker_enabled=%d\n", g_cfg.speaker_enabled);
+    fprintf(f, "speaker_volume_pct=%d\n", g_cfg.speaker_volume_pct);
     fprintf(f, "screen_timeout=%d\n", g_cfg.screen_timeout);
     fprintf(f, "keyclick_enabled=%d\n", g_cfg.keyclick_enabled);
     fprintf(f, "keyclick_volume=%d\n", g_cfg.keyclick_volume);
     fclose(f);
-    y1_wheel_reload_config();
+    inni_wheel_reload_config();
 }
 
 static void apply_all_settings(void)
 {
     gfx_set_dark_mode(g_cfg.dark_mode != 0);
-    y1_backlight_set_percent(g_cfg.brightness_pct);
-    y1_display_set_extra_dim(g_cfg.extra_dim_pct);
-    y1_display_set_night_shift(g_cfg.night_shift_mode, g_cfg.night_shift_intensity,
+    inni_backlight_set_percent(g_cfg.brightness_pct);
+    inni_display_set_extra_dim(g_cfg.extra_dim_pct);
+    inni_display_set_night_shift(g_cfg.night_shift_mode, g_cfg.night_shift_intensity,
                                g_cfg.night_shift_start, g_cfg.night_shift_end);
-    y1_display_set_color_fx(g_cfg.invert_colors, g_cfg.color_filter,
+    inni_display_set_color_fx(g_cfg.invert_colors, g_cfg.color_filter,
                             g_cfg.color_overlay_mode, g_cfg.color_overlay_opacity,
                             g_cfg.sw_contrast, g_cfg.sw_brightness);
     if (g_cfg.eco_mode != 1)
-        y1_fb_set_eco_mode(g_cfg.eco_mode == 2);
-    y1_display_set_dynamic_refresh(g_cfg.dynamic_refresh_rate != 0);
+        inni_fb_set_eco_mode(g_cfg.eco_mode == 2);
+    inni_display_set_dynamic_refresh(g_cfg.dynamic_refresh_rate != 0);
     if (g_cfg.touch_scan != 1)
-        y1_input_set_touch_scanning(g_cfg.touch_scan == 2);
+        inni_input_set_touch_scanning(g_cfg.touch_scan == 2);
     if (g_cfg.dual_core != 1)
-        y1_cpu_set_dual_core(g_cfg.dual_core == 2);
+        inni_cpu_set_dual_core(g_cfg.dual_core == 2);
     if (g_cfg.cpu_mode >= 0)
-        y1_cpu_set_mode(g_cfg.cpu_mode);
-    y1_cpu_set_dynamic_max_mhz(g_cfg.dynamic_max_mhz);
-    y1_audio_set_dma_buffer_kb(g_cfg.audio_dma_kb);
-    y1_sfx_set_config(g_cfg.keyclick_enabled != 0, g_cfg.keyclick_volume);
-    y1_power_set_fast_charge(g_cfg.fast_charge != 0);
-    y1_power_set_charge_limit(g_cfg.charge_limit);
+        inni_cpu_set_mode(g_cfg.cpu_mode);
+    inni_cpu_set_dynamic_max_mhz(g_cfg.dynamic_max_mhz);
+    inni_audio_set_dma_buffer_kb(g_cfg.audio_dma_kb);
+    inni_audio_set_speaker_support_enabled(g_cfg.speaker_enabled != 0);
+    inni_audio_set_speaker_volume_pct(g_cfg.speaker_volume_pct);
+    inni_sfx_set_config(g_cfg.keyclick_enabled != 0, g_cfg.keyclick_volume);
+    inni_power_set_fast_charge(g_cfg.fast_charge != 0);
+    inni_power_set_charge_limit(g_cfg.charge_limit);
     if (g_cfg.usb_ipod_mode != 1)
-        y1_usb_set_ipod_mode(g_cfg.usb_ipod_mode == 2);
-    if (y1_usb_is_storage_attached())
-        y1_usb_tune_performance(g_cfg.usb_perf_tune != 0);
-    y1_log_set_enabled(g_cfg.debug_log != 0);
+        inni_usb_set_ipod_mode(g_cfg.usb_ipod_mode == 2);
+    if (inni_usb_is_storage_attached())
+        inni_usb_tune_performance(g_cfg.usb_perf_tune != 0);
+    inni_log_set_enabled(g_cfg.debug_log != 0);
 }
 
 static void load_settings_conf(void)
@@ -312,13 +320,15 @@ static void load_settings_conf(void)
             else if (strcmp(key, "charge_limit") == 0) g_cfg.charge_limit = (val == 80 || val == 85 || val == 90 || val == 95) ? val : 0;
             else if (strcmp(key, "dynamic_max_mhz") == 0) g_cfg.dynamic_max_mhz = (val >= 299 && val <= 1300) ? val : 1001;
             else if (strcmp(key, "audio_dma_kb") == 0) g_cfg.audio_dma_kb = (val == 32 || val == 64 || val == 128 || val == 256) ? val : 64;
+            else if (strcmp(key, "speaker_enabled") == 0) g_cfg.speaker_enabled = val ? 1 : 0;
+            else if (strcmp(key, "speaker_volume_pct") == 0) g_cfg.speaker_volume_pct = (val < 0) ? 0 : (val > 100 ? 100 : val);
             else if (strcmp(key, "screen_timeout") == 0) g_cfg.screen_timeout = val ? 1 : 0;
         }
     }
     fclose(f);
     if (access("/mnt/sdcard/.system/enable_smooth_wheel", F_OK) == 0)
         g_cfg.smooth_wheel = 1;
-    y1_wheel_reload_config();
+    inni_wheel_reload_config();
 }
 
 /* =========================================================================
@@ -326,7 +336,7 @@ static void load_settings_conf(void)
  * ========================================================================= */
 static void load_datetime_from_sys(void)
 {
-    time_t now = (time_t)y1_rtc_get_time();
+    time_t now = (time_t)inni_rtc_get_time();
     struct tm *tm = localtime(&now);
     if (tm) {
         dt_year = tm->tm_year + 1900;
@@ -371,7 +381,7 @@ static void apply_datetime_to_rtc(void)
 
     time_t epoch = mktime(&t);
     if (epoch != (time_t)-1)
-        y1_rtc_set_time((int64_t)epoch);
+        inni_rtc_set_time((int64_t)epoch);
     show_toast(TR_ID(STR_DATE_TIME_SAVED_TO_RTC), 1400);
 }
 
@@ -381,22 +391,22 @@ static void apply_datetime_to_rtc(void)
 static void info_battery(char *buf, size_t len)
 {
     snprintf(buf, len, "%d%% (%d mV, %s)",
-             y1_battery_percent(), y1_battery_voltage_mv(),
-             y1_battery_is_charging() ? TR_ID(STR_CHARGING) : TR_ID(STR_DISCHARGING));
+             inni_battery_percent(), inni_battery_voltage_mv(),
+             inni_battery_is_charging() ? TR_ID(STR_CHARGING) : TR_ID(STR_DISCHARGING));
 }
 
 static void info_current(char *buf, size_t len)
 {
     snprintf(buf, len, "%d mA (USB: %s)",
-             y1_battery_current_ma(),
-             y1_power_usb_online() ? TR_ID(STR_ONLINE) : TR_ID(STR_OFFLINE));
+             inni_battery_current_ma(),
+             inni_power_usb_online() ? TR_ID(STR_ONLINE) : TR_ID(STR_OFFLINE));
 }
 
 static void info_cpu(char *buf, size_t len)
 {
     snprintf(buf, len, "%d MHz (%s)",
-             y1_cpu_get_freq_mhz(),
-             y1_cpu_is_dual_core() ? TR_ID(STR_DUAL_CORE) : TR_ID(STR_SINGLE_CORE));
+             inni_cpu_get_freq_mhz(),
+             inni_cpu_is_dual_core() ? TR_ID(STR_DUAL_CORE) : TR_ID(STR_SINGLE_CORE));
 }
 
 static void info_memory(char *buf, size_t len)
@@ -465,7 +475,7 @@ static int get_brightness(void) { return g_cfg.brightness_pct; }
 static void set_brightness(int v)
 {
     g_cfg.brightness_pct = v;
-    y1_backlight_set_percent(v);
+    inni_backlight_set_percent(v);
     save_settings_conf();
 }
 
@@ -473,7 +483,7 @@ static int get_extra_dim(void) { return g_cfg.extra_dim_pct; }
 static void set_extra_dim(int v)
 {
     g_cfg.extra_dim_pct = (v < 0) ? 0 : (v > 80 ? 80 : v);
-    y1_display_set_extra_dim(g_cfg.extra_dim_pct);
+    inni_display_set_extra_dim(g_cfg.extra_dim_pct);
     save_settings_conf();
 }
 
@@ -481,7 +491,7 @@ static int get_dyn_refresh(void) { return g_cfg.dynamic_refresh_rate; }
 static void set_dyn_refresh(int v)
 {
     g_cfg.dynamic_refresh_rate = (v != 0) ? 1 : 0;
-    y1_display_set_dynamic_refresh(g_cfg.dynamic_refresh_rate != 0);
+    inni_display_set_dynamic_refresh(g_cfg.dynamic_refresh_rate != 0);
     save_settings_conf();
 }
 
@@ -489,7 +499,7 @@ static int get_ns_mode(void) { return g_cfg.night_shift_mode; }
 static void set_ns_mode(int v)
 {
     g_cfg.night_shift_mode = (v < 0) ? 0 : (v > 2 ? 2 : v);
-    y1_display_set_night_shift(g_cfg.night_shift_mode, g_cfg.night_shift_intensity,
+    inni_display_set_night_shift(g_cfg.night_shift_mode, g_cfg.night_shift_intensity,
                                g_cfg.night_shift_start, g_cfg.night_shift_end);
     save_settings_conf();
 }
@@ -498,7 +508,7 @@ static int get_ns_intensity(void) { return g_cfg.night_shift_intensity; }
 static void set_ns_intensity(int v)
 {
     g_cfg.night_shift_intensity = (v < 0) ? 0 : (v > 100 ? 100 : v);
-    y1_display_set_night_shift(g_cfg.night_shift_mode, g_cfg.night_shift_intensity,
+    inni_display_set_night_shift(g_cfg.night_shift_mode, g_cfg.night_shift_intensity,
                                g_cfg.night_shift_start, g_cfg.night_shift_end);
     save_settings_conf();
 }
@@ -507,7 +517,7 @@ static int get_ns_start(void) { return g_cfg.night_shift_start; }
 static void set_ns_start(int v)
 {
     g_cfg.night_shift_start = (v < 0) ? 0 : (v > 23 ? 23 : v);
-    y1_display_set_night_shift(g_cfg.night_shift_mode, g_cfg.night_shift_intensity,
+    inni_display_set_night_shift(g_cfg.night_shift_mode, g_cfg.night_shift_intensity,
                                g_cfg.night_shift_start, g_cfg.night_shift_end);
     save_settings_conf();
 }
@@ -516,14 +526,14 @@ static int get_ns_end(void) { return g_cfg.night_shift_end; }
 static void set_ns_end(int v)
 {
     g_cfg.night_shift_end = (v < 0) ? 0 : (v > 23 ? 23 : v);
-    y1_display_set_night_shift(g_cfg.night_shift_mode, g_cfg.night_shift_intensity,
+    inni_display_set_night_shift(g_cfg.night_shift_mode, g_cfg.night_shift_intensity,
                                g_cfg.night_shift_start, g_cfg.night_shift_end);
     save_settings_conf();
 }
 
 static void apply_color_fx(void)
 {
-    y1_display_set_color_fx(g_cfg.invert_colors, g_cfg.color_filter,
+    inni_display_set_color_fx(g_cfg.invert_colors, g_cfg.color_filter,
                             g_cfg.color_overlay_mode, g_cfg.color_overlay_opacity,
                             g_cfg.sw_contrast, g_cfg.sw_brightness);
     save_settings_conf();
@@ -548,8 +558,8 @@ static void set_eco_mode(int v)
     g_cfg.eco_mode = (v < 0) ? 0 : (v > 2 ? 2 : v);
     save_settings_conf();
     if (g_cfg.eco_mode != 1)
-        y1_fb_set_eco_mode(g_cfg.eco_mode == 2);
-    y1_display_set_dynamic_refresh(g_cfg.dynamic_refresh_rate != 0);
+        inni_fb_set_eco_mode(g_cfg.eco_mode == 2);
+    inni_display_set_dynamic_refresh(g_cfg.dynamic_refresh_rate != 0);
 }
 
 static int get_touch_scan(void) { return g_cfg.touch_scan; }
@@ -558,20 +568,20 @@ static void set_touch_scan(int v)
     g_cfg.touch_scan = (v < 0) ? 0 : (v > 2 ? 2 : v);
     save_settings_conf();
     if (g_cfg.touch_scan != 1)
-        y1_input_set_touch_scanning(g_cfg.touch_scan == 2);
+        inni_input_set_touch_scanning(g_cfg.touch_scan == 2);
 }
 
 static int get_vibrate_ms(void) { return g_cfg.vibrate_ms; }
 static void set_vibrate_ms(int v)
 {
     g_cfg.vibrate_ms = v;
-    y1_vibrate(v);
+    inni_vibrate(v);
     save_settings_conf();
 }
 
 static void act_vibrate_test(void)
 {
-    y1_vibrate(g_cfg.vibrate_ms);
+    inni_vibrate(g_cfg.vibrate_ms);
     show_toast(TR_ID(STR_HAPTIC_PULSE_SENT), 1000);
 }
 
@@ -597,15 +607,15 @@ static void set_smooth_wheel(int v)
                 (void)!system("insmod /lib/modules/nugget_wheel_pads.ko");
         }
         save_settings_conf();
-        if (y1_wheel_pads_available()) {
-            y1_wheel_pads_set_enabled(true);
+        if (inni_wheel_pads_available()) {
+            inni_wheel_pads_set_enabled(true);
             show_toast(TR("Smooth Clickwheel enabled", "부드러운 클릭휠 활성화됨"), 1400);
         } else {
             show_toast(TR("Saved (reboot to apply)", "저장됨 (재부팅 시 적용)"), 1400);
         }
     } else {
         unlink("/mnt/sdcard/.system/enable_smooth_wheel");
-        y1_wheel_pads_set_enabled(false);
+        inni_wheel_pads_set_enabled(false);
         save_settings_conf();
         show_toast(TR("Smooth Clickwheel disabled", "부드러운 클릭휠 비활성화됨"), 1200);
     }
@@ -964,12 +974,14 @@ static void set_cpu_mode(int v)
     g_cfg.cpu_mode = (v <= 0) ? -1 : ((v > 5) ? 4 : (v - 1));
     save_settings_conf();
     if (g_cfg.cpu_mode >= 0)
-        y1_cpu_set_mode(g_cfg.cpu_mode);
-    y1_cpu_set_dynamic_max_mhz(g_cfg.dynamic_max_mhz);
-    y1_audio_set_dma_buffer_kb(g_cfg.audio_dma_kb);
-    y1_sfx_set_config(g_cfg.keyclick_enabled != 0, g_cfg.keyclick_volume);
-    y1_power_set_fast_charge(g_cfg.fast_charge != 0);
-    y1_power_set_charge_limit(g_cfg.charge_limit);
+        inni_cpu_set_mode(g_cfg.cpu_mode);
+    inni_cpu_set_dynamic_max_mhz(g_cfg.dynamic_max_mhz);
+    inni_audio_set_dma_buffer_kb(g_cfg.audio_dma_kb);
+    inni_audio_set_speaker_support_enabled(g_cfg.speaker_enabled != 0);
+    inni_audio_set_speaker_volume_pct(g_cfg.speaker_volume_pct);
+    inni_sfx_set_config(g_cfg.keyclick_enabled != 0, g_cfg.keyclick_volume);
+    inni_power_set_fast_charge(g_cfg.fast_charge != 0);
+    inni_power_set_charge_limit(g_cfg.charge_limit);
 }
 
 static int get_dual_core(void) { return g_cfg.dual_core; }
@@ -978,7 +990,7 @@ static void set_dual_core(int v)
     g_cfg.dual_core = (v < 0) ? 0 : (v > 2 ? 2 : v);
     save_settings_conf();
     if (g_cfg.dual_core != 1)
-        y1_cpu_set_dual_core(g_cfg.dual_core == 2);
+        inni_cpu_set_dual_core(g_cfg.dual_core == 2);
 }
 
 static int get_screen_clamp(void) { return g_cfg.screen_off_clamp; }
@@ -987,7 +999,7 @@ static void set_screen_clamp(int v)
     g_cfg.screen_off_clamp = (v < 0) ? 0 : (v > 2 ? 2 : v);
     save_settings_conf();
     if (g_cfg.screen_off_clamp != 1)
-        y1_cpu_set_screen_off_clamp(g_cfg.screen_off_clamp == 2);
+        inni_cpu_set_screen_off_clamp(g_cfg.screen_off_clamp == 2);
 }
 
 static int get_dt_year(void) { if (!dt_loaded) load_datetime_from_sys(); return dt_year; }
@@ -1028,28 +1040,28 @@ static void set_usb_ipod(int v)
     g_cfg.usb_ipod_mode = (v < 0) ? 0 : (v > 2 ? 2 : v);
     save_settings_conf();
     if (g_cfg.usb_ipod_mode != 1)
-        y1_usb_set_ipod_mode(g_cfg.usb_ipod_mode == 2);
+        inni_usb_set_ipod_mode(g_cfg.usb_ipod_mode == 2);
 }
 
 static int get_usb_perf(void) { return g_cfg.usb_perf_tune; }
 static void set_usb_perf(int v)
 {
     g_cfg.usb_perf_tune = v ? 1 : 0;
-    if (y1_usb_is_storage_attached())
-        y1_usb_tune_performance(g_cfg.usb_perf_tune != 0);
+    if (inni_usb_is_storage_attached())
+        inni_usb_tune_performance(g_cfg.usb_perf_tune != 0);
     save_settings_conf();
 }
 
-static int get_usb_ums(void) { return y1_usb_is_storage_attached() ? 1 : 0; }
+static int get_usb_ums(void) { return inni_usb_is_storage_attached() ? 1 : 0; }
 static void set_usb_ums(int v)
 {
     if (v) {
-        if (y1_usb_attach_mass_storage())
+        if (inni_usb_attach_mass_storage())
             show_toast(TR_ID(STR_USB_STORAGE_ATTACHED), 1400);
         else
             show_toast(TR_ID(STR_USB_ATTACH_FAILED), 1400);
     } else {
-        y1_usb_detach_mass_storage();
+        inni_usb_detach_mass_storage();
         show_toast(TR_ID(STR_USB_STORAGE_DETACHED), 1400);
     }
 }
@@ -1063,7 +1075,7 @@ static void act_sync_disks(void)
 static void act_drop_caches(void)
 {
     sync();
-    y1_sysfs_write("/proc/sys/vm/drop_caches", "3\n");
+    inni_sysfs_write("/proc/sys/vm/drop_caches", "3\n");
     show_toast(TR_ID(STR_PAGE_CACHE_CLEARED), 1200);
 }
 
@@ -1079,7 +1091,7 @@ static int get_debug_log(void) { return g_cfg.debug_log; }
 static void set_debug_log(int v)
 {
     g_cfg.debug_log = v ? 1 : 0;
-    y1_log_set_enabled(g_cfg.debug_log != 0);
+    inni_log_set_enabled(g_cfg.debug_log != 0);
     save_settings_conf();
 }
 
@@ -1094,24 +1106,24 @@ static void set_screenshot(int v)
 
 static void act_clear_log(void)
 {
-    unlink(Y1_DEBUG_LOG_PATH);
+    unlink(INNI_DEBUG_LOG_PATH);
     show_toast(TR_ID(STR_DEBUG_LOG_CLEARED), 1200);
 }
 
 static char g_bt_ext_owner[64] = "";
 static char g_wifi_ext_owner[64] = "";
 
-static int get_bt_enabled(void) { return y1_bt_is_enabled() ? 1 : 0; }
+static int get_bt_enabled(void) { return inni_bt_is_enabled() ? 1 : 0; }
 static void set_bt_enabled(int v)
 {
-    y1_bt_set_enabled(v != 0);
+    inni_bt_set_enabled(v != 0);
     show_toast(v ? TR_ID(STR_BLUETOOTH_ENABLED) : TR_ID(STR_BLUETOOTH_DISABLED), 1200);
 }
 
-static int get_bt_receiver(void) { return y1_bt_is_receiver_mode() ? 1 : 0; }
+static int get_bt_receiver(void) { return inni_bt_is_receiver_mode() ? 1 : 0; }
 static void set_bt_receiver(int v)
 {
-    y1_bt_set_receiver_mode(v != 0);
+    inni_bt_set_receiver_mode(v != 0);
     show_toast(v ? TR_ID(STR_BT_RECEIVER_MODE_ON)
                  : TR_ID(STR_BT_RECEIVER_MODE_OFF), 1200);
 }
@@ -1120,20 +1132,20 @@ static int get_bt_codec(void) { return g_cfg.bt_codec; }
 static void set_bt_codec(int v)
 {
     g_cfg.bt_codec = v;
-    y1_bt_set_active_device_codec(v);
+    inni_bt_set_active_device_codec(v);
     save_settings_conf();
 }
 
 static void act_bt_scan(void)
 {
-    y1_bt_start_scan();
-    y1_bt_ble_start_scan();
+    inni_bt_start_scan();
+    inni_bt_ble_start_scan();
     show_toast(TR_ID(STR_SCANNING_FOR_BLUETOOTH_DEVICES), 1500);
 }
 
 static void act_bt_disconnect(void)
 {
-    y1_bt_disconnect();
+    inni_bt_disconnect();
     show_toast(TR_ID(STR_DISCONNECTED), 1200);
 }
 
@@ -1142,17 +1154,17 @@ static void info_bt_status(char *buf, size_t len)
     if (g_bt_ext_owner[0])
         snprintf(buf, len, TR("Controlled by %s", "%s에서 제어 중"), g_bt_ext_owner);
     else {
-        int cnt = y1_bt_get_connected_count();
+        int cnt = inni_bt_get_connected_count();
         if (cnt > 1)
-            snprintf(buf, len, "%s (+%d)", y1_bt_get_status_str(), cnt - 1);
+            snprintf(buf, len, "%s (+%d)", inni_bt_get_status_str(), cnt - 1);
         else
-            snprintf(buf, len, "%s", y1_bt_get_status_str());
+            snprintf(buf, len, "%s", inni_bt_get_status_str());
     }
 }
 
 static void act_return_bootmenu(void) { g_should_exit = true; }
-static void act_reboot(void) { save_settings_conf(); y1_sys_reboot(); }
-static void act_poweroff(void) { save_settings_conf(); y1_sys_poweroff(); }
+static void act_reboot(void) { save_settings_conf(); inni_sys_reboot(); }
+static void act_poweroff(void) { save_settings_conf(); inni_sys_poweroff(); }
 
 static int get_default_player(void)
 {
@@ -1202,7 +1214,7 @@ static void act_reset_settings(void)
     g_cfg.usb_ipod_mode = 1;
     g_cfg.usb_perf_tune = 1;
     g_cfg.debug_log = 0;
-    g_cfg.bt_codec = Y1_BT_CODEC_AAC;
+    g_cfg.bt_codec = INNI_BT_CODEC_AAC;
     g_cfg.screenshot = 0;
     apply_all_settings();
     save_settings_conf();
@@ -1499,7 +1511,7 @@ static void launch_applet(const struct launch_entry *ae)
     save_settings_conf();
     /* Release input devices so the out-of-process Applet owns the clickwheel/buttons cleanly,
      * while ConfigApp (and any running Software behind it) stays alive in background. */
-    y1_input_close();
+    inni_input_close();
 
     pid_t pid = fork();
     if (pid == 0) {
@@ -1514,10 +1526,10 @@ static void launch_applet(const struct launch_entry *ae)
         }
     }
 
-    y1_input_init();
-    struct y1_input_event ev;
-    while (y1_input_poll(&ev, 0) > 0) {}
-    y1_wheel_pads_flush_pending();
+    inni_input_init();
+    struct inni_input_event ev;
+    while (inni_input_poll(&ev, 0) > 0) {}
+    inni_wheel_pads_flush_pending();
 }
 
 /* =========================================================================
@@ -1533,7 +1545,7 @@ static void serial_shell_worker(const char *tty_name, int tab_num)
     snprintf(sys_path, sizeof(sys_path), "/sys/class/tty/%s/dev", tty_name);
     char dev_str[32] = {0};
     for (int r = 0; r < 50; r++) {
-        if (y1_sysfs_read(sys_path, dev_str, sizeof(dev_str)) && dev_str[0])
+        if (inni_sysfs_read(sys_path, dev_str, sizeof(dev_str)) && dev_str[0])
             break;
         usleep(100000);
     }
@@ -1600,8 +1612,13 @@ static void stop_serial_terminal(void)
     if (g_serial_pid1 > 0) { kill(g_serial_pid1, SIGTERM); waitpid(g_serial_pid1, NULL, WNOHANG); g_serial_pid1 = -1; }
     if (g_serial_pid2 > 0) { kill(g_serial_pid2, SIGTERM); waitpid(g_serial_pid2, NULL, WNOHANG); g_serial_pid2 = -1; }
     unlink("/tmp/exit_terminal");
-    y1_sysfs_write("/sys/class/android_usb/android0/enable", "0\n");
-    y1_sysfs_write("/sys/class/android_usb/android0/bDeviceClass", "0\n");
+    if (access("/sys/class/android_usb/android0/enable", F_OK) == 0) {
+        inni_sysfs_write("/sys/class/android_usb/android0/enable", "0\n");
+        inni_sysfs_write("/sys/class/android_usb/android0/bDeviceClass", "0\n");
+    } else {
+        inni_sysfs_write("/sys/kernel/config/usb_gadget/nugget/UDC", "\n");
+        unlink("/sys/kernel/config/usb_gadget/nugget/configs/c.1/acm.usb0");
+    }
     g_serial_active = false;
 }
 
@@ -1610,15 +1627,48 @@ static void set_serial_active(int v)
 {
     if (v && !g_serial_active) {
         unlink("/tmp/exit_terminal");
-        y1_sysfs_write("/sys/class/android_usb/android0/enable", "0\n");
-        y1_sysfs_write("/sys/class/android_usb/android0/idVendor", "0e8d\n");
-        y1_sysfs_write("/sys/class/android_usb/android0/idProduct", "2007\n");
-        y1_sysfs_write("/sys/class/android_usb/android0/f_acm/instances", "2\n");
-        y1_sysfs_write("/sys/class/android_usb/android0/functions", "acm\n");
-        y1_sysfs_write("/sys/class/android_usb/android0/bDeviceClass", "0\n");
-        y1_sysfs_write("/sys/class/android_usb/android0/bDeviceSubClass", "0\n");
-        y1_sysfs_write("/sys/class/android_usb/android0/bDeviceProtocol", "0\n");
-        y1_sysfs_write("/sys/class/android_usb/android0/enable", "1\n");
+        if (access("/sys/class/android_usb/android0/enable", F_OK) == 0) {
+            inni_sysfs_write("/sys/class/android_usb/android0/enable", "0\n");
+            inni_sysfs_write("/sys/class/android_usb/android0/idVendor", "0e8d\n");
+            inni_sysfs_write("/sys/class/android_usb/android0/idProduct", "2007\n");
+            inni_sysfs_write("/sys/class/android_usb/android0/f_acm/instances", "2\n");
+            inni_sysfs_write("/sys/class/android_usb/android0/functions", "acm\n");
+            inni_sysfs_write("/sys/class/android_usb/android0/bDeviceClass", "0\n");
+            inni_sysfs_write("/sys/class/android_usb/android0/bDeviceSubClass", "0\n");
+            inni_sysfs_write("/sys/class/android_usb/android0/bDeviceProtocol", "0\n");
+            inni_sysfs_write("/sys/class/android_usb/android0/enable", "1\n");
+        } else {
+            const char *g = "/sys/kernel/config/usb_gadget/nugget";
+            mkdir("/sys/kernel/config", 0755);
+            (void)mount("configfs", "/sys/kernel/config", "configfs", 0, NULL);
+            mkdir(g, 0755);
+            inni_sysfs_write("/sys/kernel/config/usb_gadget/nugget/UDC", "\n");
+            unlink("/sys/kernel/config/usb_gadget/nugget/configs/c.1/mass_storage.usb0");
+            unlink("/sys/kernel/config/usb_gadget/nugget/configs/c.1/acm.usb0");
+            mkdir("/sys/kernel/config/usb_gadget/nugget/strings", 0755);
+            mkdir("/sys/kernel/config/usb_gadget/nugget/strings/0x409", 0755);
+            mkdir("/sys/kernel/config/usb_gadget/nugget/configs", 0755);
+            mkdir("/sys/kernel/config/usb_gadget/nugget/configs/c.1", 0755);
+            mkdir("/sys/kernel/config/usb_gadget/nugget/functions", 0755);
+            mkdir("/sys/kernel/config/usb_gadget/nugget/functions/acm.usb0", 0755);
+            inni_sysfs_write("/sys/kernel/config/usb_gadget/nugget/idVendor", "0x0e8d\n");
+            inni_sysfs_write("/sys/kernel/config/usb_gadget/nugget/idProduct", "0x2007\n");
+            (void)symlink("/sys/kernel/config/usb_gadget/nugget/functions/acm.usb0",
+                          "/sys/kernel/config/usb_gadget/nugget/configs/c.1/acm.usb0");
+            DIR *ud = opendir("/sys/class/udc");
+            if (ud) {
+                struct dirent *de;
+                while ((de = readdir(ud)) != NULL) {
+                    if (de->d_name[0] != '.') {
+                        char ubuf[140];
+                        snprintf(ubuf, sizeof(ubuf), "%s\n", de->d_name);
+                        inni_sysfs_write("/sys/kernel/config/usb_gadget/nugget/UDC", ubuf);
+                        break;
+                    }
+                }
+                closedir(ud);
+            }
+        }
 
         g_serial_pid2 = fork();
         if (g_serial_pid2 == 0) { setpgid(0, 0); serial_shell_worker("ttyGS1", 2); _exit(0); }
@@ -1644,13 +1694,22 @@ static bool  g_adb_active = false;
 
 static const char *find_or_extract_adbd(void)
 {
-    static const char *cands[] = {
+    bool is_configfs = (access("/sys/class/android_usb/android0/enable", F_OK) != 0);
+    static const char *cands_nugget[] = {
+        "/mnt/sdcard/.system/bin/adbd",
+        "/mnt/sdcard/.system/adbd",
+        "/sbin/adbd",
+        "/tmp/adbd",
+        NULL
+    };
+    static const char *cands_legacy[] = {
         "/sbin/adbd",
         "/mnt/sdcard/.system/bin/adbd",
         "/mnt/sdcard/.system/adbd",
         "/tmp/adbd",
         NULL
     };
+    const char **cands = is_configfs ? cands_nugget : cands_legacy;
     for (int i = 0; cands[i]; i++) {
         if (access(cands[i], F_OK) == 0) {
             chmod(cands[i], 0755);
@@ -1685,40 +1744,117 @@ static void set_adb_active(int v)
         if (access("/system/bin/sh", F_OK) != 0)
             (void)!symlink("/bin/sh", "/system/bin/sh");
 
-        char dev_str[32] = {0};
-        if (y1_sysfs_read("/sys/class/misc/android_adb/dev", dev_str, sizeof(dev_str))) {
-            int maj = 0, min = 0;
-            if (sscanf(dev_str, "%d:%d", &maj, &min) == 2) {
-                unlink("/dev/android_adb");
-                mknod("/dev/android_adb", S_IFCHR | 0666, makedev(maj, min));
+        if (access("/sys/class/android_usb/android0/enable", F_OK) == 0) {
+            char dev_str[32] = {0};
+            if (inni_sysfs_read("/sys/class/misc/android_adb/dev", dev_str, sizeof(dev_str))) {
+                int maj = 0, min = 0;
+                if (sscanf(dev_str, "%d:%d", &maj, &min) == 2) {
+                    unlink("/dev/android_adb");
+                    mknod("/dev/android_adb", S_IFCHR | 0666, makedev(maj, min));
+                }
+            }
+
+            inni_sysfs_write("/sys/class/android_usb/android0/enable", "0\n");
+            if (g_serial_active) {
+                inni_sysfs_write("/sys/class/android_usb/android0/idVendor", "0e8d\n");
+                inni_sysfs_write("/sys/class/android_usb/android0/idProduct", "201c\n");
+                inni_sysfs_write("/sys/class/android_usb/android0/f_acm/instances", "2\n");
+                inni_sysfs_write("/sys/class/android_usb/android0/functions", "acm,adb\n");
+            } else {
+                inni_sysfs_write("/sys/class/android_usb/android0/idVendor", "18d1\n");
+                inni_sysfs_write("/sys/class/android_usb/android0/idProduct", "4e11\n");
+                inni_sysfs_write("/sys/class/android_usb/android0/functions", "adb\n");
+            }
+            inni_sysfs_write("/sys/class/android_usb/android0/bDeviceClass", "0\n");
+            inni_sysfs_write("/sys/class/android_usb/android0/bDeviceSubClass", "0\n");
+            inni_sysfs_write("/sys/class/android_usb/android0/bDeviceProtocol", "0\n");
+            inni_sysfs_write("/sys/class/android_usb/android0/enable", "1\n");
+
+            pid_t pid = fork();
+            if (pid == 0) {
+                setsid();
+                int dn = open("/dev/null", O_RDWR);
+                if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); if (dn > 2) close(dn); }
+                execl(adbd_bin, "adbd", (char *)NULL);
+                _exit(127);
+            }
+            g_adb_pid = pid;
+        } else {
+            /* Linux 6.18 ConfigFS + FunctionFS (/dev/usb-ffs/adb) */
+            const char *g = "/sys/kernel/config/usb_gadget/nugget";
+            mkdir("/sys/kernel/config", 0755);
+            (void)mount("configfs", "/sys/kernel/config", "configfs", 0, NULL);
+            mkdir(g, 0755);
+            inni_sysfs_write("/sys/kernel/config/usb_gadget/nugget/UDC", "\n");
+            unlink("/sys/kernel/config/usb_gadget/nugget/configs/c.1/mass_storage.usb0");
+            unlink("/sys/kernel/config/usb_gadget/nugget/configs/c.1/ffs.adb");
+            mkdir("/sys/kernel/config/usb_gadget/nugget/strings", 0755);
+            mkdir("/sys/kernel/config/usb_gadget/nugget/strings/0x409", 0755);
+            inni_sysfs_write("/sys/kernel/config/usb_gadget/nugget/strings/0x409/manufacturer", "Innioasis\n");
+            inni_sysfs_write("/sys/kernel/config/usb_gadget/nugget/strings/0x409/product", "Nugget\n");
+            inni_sysfs_write("/sys/kernel/config/usb_gadget/nugget/strings/0x409/serialnumber", "NUGGET0001\n");
+            mkdir("/sys/kernel/config/usb_gadget/nugget/configs", 0755);
+            mkdir("/sys/kernel/config/usb_gadget/nugget/configs/c.1", 0755);
+            mkdir("/sys/kernel/config/usb_gadget/nugget/configs/c.1/strings", 0755);
+            mkdir("/sys/kernel/config/usb_gadget/nugget/configs/c.1/strings/0x409", 0755);
+            inni_sysfs_write("/sys/kernel/config/usb_gadget/nugget/configs/c.1/strings/0x409/configuration", "adb\n");
+            mkdir("/sys/kernel/config/usb_gadget/nugget/functions", 0755);
+            mkdir("/sys/kernel/config/usb_gadget/nugget/functions/ffs.adb", 0755);
+            inni_sysfs_write("/sys/kernel/config/usb_gadget/nugget/bcdUSB", "0x0200\n");
+            inni_sysfs_write("/sys/kernel/config/usb_gadget/nugget/bDeviceClass", "0x00\n");
+            inni_sysfs_write("/sys/kernel/config/usb_gadget/nugget/bDeviceSubClass", "0x00\n");
+            inni_sysfs_write("/sys/kernel/config/usb_gadget/nugget/bDeviceProtocol", "0x00\n");
+            inni_sysfs_write("/sys/kernel/config/usb_gadget/nugget/configs/c.1/MaxPower", "500\n");
+            if (g_serial_active) {
+                inni_sysfs_write("/sys/kernel/config/usb_gadget/nugget/idVendor", "0x0e8d\n");
+                inni_sysfs_write("/sys/kernel/config/usb_gadget/nugget/idProduct", "0x201c\n");
+                mkdir("/sys/kernel/config/usb_gadget/nugget/functions/acm.usb0", 0755);
+                (void)symlink("/sys/kernel/config/usb_gadget/nugget/functions/acm.usb0",
+                              "/sys/kernel/config/usb_gadget/nugget/configs/c.1/acm.usb0");
+            } else {
+                unlink("/sys/kernel/config/usb_gadget/nugget/configs/c.1/acm.usb0");
+                inni_sysfs_write("/sys/kernel/config/usb_gadget/nugget/idVendor", "0x18d1\n");
+                inni_sysfs_write("/sys/kernel/config/usb_gadget/nugget/idProduct", "0x4e11\n");
+            }
+            (void)symlink("/sys/kernel/config/usb_gadget/nugget/functions/ffs.adb",
+                          "/sys/kernel/config/usb_gadget/nugget/configs/c.1/ffs.adb");
+
+            /* Ensure loopback interface is up and no stale adbd/functionfs mount remains */
+            (void)!system("killall adbd 2>/dev/null; ip link set lo up 2>/dev/null || ifconfig lo 127.0.0.1 up 2>/dev/null");
+            (void)umount2("/dev/usb-ffs/adb", MNT_DETACH);
+            mkdir("/dev/usb-ffs", 0755);
+            mkdir("/dev/usb-ffs/adb", 0755);
+            (void)mount("adb", "/dev/usb-ffs/adb", "functionfs", 0, NULL);
+
+            /* Start adbd BEFORE binding UDC so it writes FunctionFS descriptors to ep0 */
+            pid_t pid = fork();
+            if (pid == 0) {
+                setsid();
+                int dn = open("/dev/null", O_RDWR);
+                if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); if (dn > 2) close(dn); }
+                execl(adbd_bin, "adbd", (char *)NULL);
+                _exit(127);
+            }
+            g_adb_pid = pid;
+            for (int w = 0; w < 40; w++) {
+                if (access("/dev/usb-ffs/adb/ep1", F_OK) == 0)
+                    break;
+                usleep(25000);
+            }
+            DIR *ud = opendir("/sys/class/udc");
+            if (ud) {
+                struct dirent *de;
+                while ((de = readdir(ud)) != NULL) {
+                    if (de->d_name[0] != '.') {
+                        char ubuf[140];
+                        snprintf(ubuf, sizeof(ubuf), "%s\n", de->d_name);
+                        inni_sysfs_write("/sys/kernel/config/usb_gadget/nugget/UDC", ubuf);
+                        break;
+                    }
+                }
+                closedir(ud);
             }
         }
-
-        y1_sysfs_write("/sys/class/android_usb/android0/enable", "0\n");
-        if (g_serial_active) {
-            y1_sysfs_write("/sys/class/android_usb/android0/idVendor", "0e8d\n");
-            y1_sysfs_write("/sys/class/android_usb/android0/idProduct", "201c\n");
-            y1_sysfs_write("/sys/class/android_usb/android0/f_acm/instances", "2\n");
-            y1_sysfs_write("/sys/class/android_usb/android0/functions", "acm,adb\n");
-        } else {
-            y1_sysfs_write("/sys/class/android_usb/android0/idVendor", "18d1\n");
-            y1_sysfs_write("/sys/class/android_usb/android0/idProduct", "4e11\n");
-            y1_sysfs_write("/sys/class/android_usb/android0/functions", "adb\n");
-        }
-        y1_sysfs_write("/sys/class/android_usb/android0/bDeviceClass", "0\n");
-        y1_sysfs_write("/sys/class/android_usb/android0/bDeviceSubClass", "0\n");
-        y1_sysfs_write("/sys/class/android_usb/android0/bDeviceProtocol", "0\n");
-        y1_sysfs_write("/sys/class/android_usb/android0/enable", "1\n");
-
-        pid_t pid = fork();
-        if (pid == 0) {
-            setsid();
-            int dn = open("/dev/null", O_RDWR);
-            if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); if (dn > 2) close(dn); }
-            execl(adbd_bin, "adbd", (char *)NULL);
-            _exit(127);
-        }
-        g_adb_pid = pid;
         g_adb_active = true;
         show_toast(TR_ID(STR_ADB_STARTED), 1400);
     } else if (!v && g_adb_active) {
@@ -1730,13 +1866,36 @@ static void set_adb_active(int v)
             g_adb_pid = -1;
         }
         (void)!system("killall adbd 2>/dev/null");
-        y1_sysfs_write("/sys/class/android_usb/android0/enable", "0\n");
-        if (g_serial_active) {
-            y1_sysfs_write("/sys/class/android_usb/android0/idVendor", "0e8d\n");
-            y1_sysfs_write("/sys/class/android_usb/android0/idProduct", "2007\n");
-            y1_sysfs_write("/sys/class/android_usb/android0/f_acm/instances", "2\n");
-            y1_sysfs_write("/sys/class/android_usb/android0/functions", "acm\n");
-            y1_sysfs_write("/sys/class/android_usb/android0/enable", "1\n");
+        if (access("/sys/class/android_usb/android0/enable", F_OK) == 0) {
+            inni_sysfs_write("/sys/class/android_usb/android0/enable", "0\n");
+            if (g_serial_active) {
+                inni_sysfs_write("/sys/class/android_usb/android0/idVendor", "0e8d\n");
+                inni_sysfs_write("/sys/class/android_usb/android0/idProduct", "2007\n");
+                inni_sysfs_write("/sys/class/android_usb/android0/f_acm/instances", "2\n");
+                inni_sysfs_write("/sys/class/android_usb/android0/functions", "acm\n");
+                inni_sysfs_write("/sys/class/android_usb/android0/enable", "1\n");
+            }
+        } else {
+            inni_sysfs_write("/sys/kernel/config/usb_gadget/nugget/UDC", "\n");
+            unlink("/sys/kernel/config/usb_gadget/nugget/configs/c.1/ffs.adb");
+            (void)umount2("/dev/usb-ffs/adb", MNT_DETACH);
+            if (g_serial_active) {
+                inni_sysfs_write("/sys/kernel/config/usb_gadget/nugget/idVendor", "0x0e8d\n");
+                inni_sysfs_write("/sys/kernel/config/usb_gadget/nugget/idProduct", "0x2007\n");
+                DIR *ud = opendir("/sys/class/udc");
+                if (ud) {
+                    struct dirent *de;
+                    while ((de = readdir(ud)) != NULL) {
+                        if (de->d_name[0] != '.') {
+                            char ubuf[140];
+                            snprintf(ubuf, sizeof(ubuf), "%s\n", de->d_name);
+                            inni_sysfs_write("/sys/kernel/config/usb_gadget/nugget/UDC", ubuf);
+                            break;
+                        }
+                    }
+                    closedir(ud);
+                }
+            }
         }
         g_adb_active = false;
         show_toast(TR_ID(STR_ADB_STOPPED), 1200);
@@ -1790,19 +1949,19 @@ static void dbg_dump_mmc_host(const char *host)
             char name[32] = "?", manf[16] = "?", oem[16] = "?", prv[16] = "?",
                  hw[16] = "?", fw[16] = "?", type[16] = "?";
             snprintf(p, sizeof(p), "%s/%s/name", host_dir, de->d_name);
-            y1_sysfs_read(p, name, sizeof(name));
+            inni_sysfs_read(p, name, sizeof(name));
             snprintf(p, sizeof(p), "%s/%s/manfid", host_dir, de->d_name);
-            y1_sysfs_read(p, manf, sizeof(manf));
+            inni_sysfs_read(p, manf, sizeof(manf));
             snprintf(p, sizeof(p), "%s/%s/oemid", host_dir, de->d_name);
-            y1_sysfs_read(p, oem, sizeof(oem));
+            inni_sysfs_read(p, oem, sizeof(oem));
             snprintf(p, sizeof(p), "%s/%s/prv", host_dir, de->d_name);
-            y1_sysfs_read(p, prv, sizeof(prv));
+            inni_sysfs_read(p, prv, sizeof(prv));
             snprintf(p, sizeof(p), "%s/%s/hwrev", host_dir, de->d_name);
-            y1_sysfs_read(p, hw, sizeof(hw));
+            inni_sysfs_read(p, hw, sizeof(hw));
             snprintf(p, sizeof(p), "%s/%s/fwrev", host_dir, de->d_name);
-            y1_sysfs_read(p, fw, sizeof(fw));
+            inni_sysfs_read(p, fw, sizeof(fw));
             snprintf(p, sizeof(p), "%s/%s/type", host_dir, de->d_name);
-            y1_sysfs_read(p, type, sizeof(type));
+            inni_sysfs_read(p, type, sizeof(type));
             dbg_add_linef("%s(%s): type=%s name=%s manf=%s oem=%s prv=%s hw=%s fw=%s",
                           host, de->d_name, type, name, manf, oem, prv, hw, fw);
         }
@@ -1882,7 +2041,7 @@ static void dbg_append_file_tail(const char *label, const char *path, size_t max
 static void refresh_debug_info(void)
 {
     g_dbg_count = 0;
-    time_t now = (time_t)y1_rtc_get_time();
+    time_t now = (time_t)inni_rtc_get_time();
     struct tm tm_now;
     char date_iso[32] = "unknown";
     if (localtime_r(&now, &tm_now))
@@ -1898,7 +2057,7 @@ static void refresh_debug_info(void)
     dbg_add_linef("kernel=%s %s %s %s", uts.sysname, uts.release, uts.version, uts.machine);
 
     char buf[512];
-    if (y1_sysfs_read("/proc/cmdline", buf, sizeof(buf)))
+    if (inni_sysfs_read("/proc/cmdline", buf, sizeof(buf)))
         dbg_add_linef("cmdline=%s", buf);
 
     /* Hardware */
@@ -1930,7 +2089,7 @@ static void refresh_debug_info(void)
         }
         close(fbfd);
     }
-    if (y1_sysfs_read("/proc/lcm", buf, sizeof(buf)))
+    if (inni_sysfs_read("/proc/lcm", buf, sizeof(buf)))
         dbg_add_linef("lcm=%s", buf);
 
     dbg_dump_mmc_host("mmc0");
@@ -1953,10 +2112,10 @@ static void refresh_debug_info(void)
     /* System State */
     dbg_add_line("[system_state]");
     char uptime[64] = "?", cpu0_freq[32] = "?", gov[32] = "?", cpu1_on[16] = "?";
-    y1_sysfs_read("/proc/uptime", uptime, sizeof(uptime));
-    y1_sysfs_read("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq", cpu0_freq, sizeof(cpu0_freq));
-    y1_sysfs_read("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", gov, sizeof(gov));
-    y1_sysfs_read("/sys/devices/system/cpu/cpu1/online", cpu1_on, sizeof(cpu1_on));
+    inni_sysfs_read("/proc/uptime", uptime, sizeof(uptime));
+    inni_sysfs_read("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq", cpu0_freq, sizeof(cpu0_freq));
+    inni_sysfs_read("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", gov, sizeof(gov));
+    inni_sysfs_read("/sys/devices/system/cpu/cpu1/online", cpu1_on, sizeof(cpu1_on));
     dbg_add_linef("uptime=%s cpu0_khz=%s gov=%s cpu1_online=%s", uptime, cpu0_freq, gov, cpu1_on);
 
     FILE *mfp = fopen("/proc/meminfo", "r");
@@ -1973,31 +2132,39 @@ static void refresh_debug_info(void)
     }
 
     char bstat[32] = "?", usb_on[16] = "?";
-    y1_sysfs_read("/sys/class/power_supply/battery/status", bstat, sizeof(bstat));
-    y1_sysfs_read("/sys/class/power_supply/usb/online", usb_on, sizeof(usb_on));
+    inni_sysfs_read("/sys/class/power_supply/battery/status", bstat, sizeof(bstat));
+    inni_sysfs_read("/sys/class/power_supply/usb/online", usb_on, sizeof(usb_on));
     dbg_add_linef("battery=%d%% status=%s volt=%dmV curr=%dmA usb_online=%s",
-                  y1_battery_percent(), bstat, y1_battery_voltage_mv(),
-                  y1_battery_current_ma(), usb_on);
+                  inni_battery_percent(), bstat, inni_battery_voltage_mv(),
+                  inni_battery_current_ma(), usb_on);
 
     char wlock[128] = "?", h2w[16] = "?", tpd[16] = "?";
-    y1_sysfs_read("/sys/power/wake_lock", wlock, sizeof(wlock));
-    y1_sysfs_read("/sys/class/switch/h2w/state", h2w, sizeof(h2w));
-    y1_sysfs_read("/proc/tpd_keys_enable", tpd, sizeof(tpd));
+    inni_sysfs_read("/sys/power/wake_lock", wlock, sizeof(wlock));
+    inni_sysfs_read("/sys/class/switch/h2w/state", h2w, sizeof(h2w));
+    inni_sysfs_read("/proc/tpd_keys_enable", tpd, sizeof(tpd));
     dbg_add_linef("wake_lock=[%s] h2w=%s tpd_keys=%s", wlock, h2w, tpd);
 
     char usb_en[16] = "?", usb_fn[64] = "?", usb_vid[16] = "?", usb_pid[16] = "?";
-    y1_sysfs_read("/sys/class/android_usb/android0/enable", usb_en, sizeof(usb_en));
-    y1_sysfs_read("/sys/class/android_usb/android0/functions", usb_fn, sizeof(usb_fn));
-    y1_sysfs_read("/sys/class/android_usb/android0/idVendor", usb_vid, sizeof(usb_vid));
-    y1_sysfs_read("/sys/class/android_usb/android0/idProduct", usb_pid, sizeof(usb_pid));
+    if (access("/sys/class/android_usb/android0/enable", F_OK) == 0) {
+        inni_sysfs_read("/sys/class/android_usb/android0/enable", usb_en, sizeof(usb_en));
+        inni_sysfs_read("/sys/class/android_usb/android0/functions", usb_fn, sizeof(usb_fn));
+        inni_sysfs_read("/sys/class/android_usb/android0/idVendor", usb_vid, sizeof(usb_vid));
+        inni_sysfs_read("/sys/class/android_usb/android0/idProduct", usb_pid, sizeof(usb_pid));
+    } else {
+        inni_sysfs_read("/sys/kernel/config/usb_gadget/nugget/UDC", usb_en, sizeof(usb_en));
+        snprintf(usb_fn, sizeof(usb_fn), "%s", "configfs");
+        inni_sysfs_read("/sys/kernel/config/usb_gadget/nugget/idVendor", usb_vid, sizeof(usb_vid));
+        inni_sysfs_read("/sys/kernel/config/usb_gadget/nugget/idProduct", usb_pid, sizeof(usb_pid));
+    }
     dbg_add_linef("usb_en=%s usb_fn=%s vid=%s pid=%s ipod_cfg=%d dbg_cfg=%d",
                   usb_en, usb_fn, usb_vid, usb_pid, g_cfg.usb_ipod_mode, g_cfg.debug_log);
 
     /* Available Components */
     dbg_add_line("[available_components]");
-    dbg_add_linef("dev: fb0=%d eac=%d fm=%d stpwmt=%d stpbt=%d ttyGS0=%d",
-                  access("/dev/graphics/fb0", F_OK) == 0,
+    dbg_add_linef("dev: fb0=%d eac=%d alsa=%d fm=%d stpwmt=%d stpbt=%d ttyGS0=%d",
+                  (access("/dev/fb0", F_OK) == 0 || access("/dev/graphics/fb0", F_OK) == 0),
                   access("/dev/eac", F_OK) == 0,
+                  access("/dev/snd/pcmC0D0p", F_OK) == 0,
                   access("/dev/fm", F_OK) == 0,
                   access("/dev/stpwmt", F_OK) == 0,
                   access("/dev/stpbt", F_OK) == 0,
@@ -2111,7 +2278,7 @@ static void refresh_debug_info(void)
 static void act_save_debug_info(void)
 {
     refresh_debug_info();
-    time_t now = (time_t)y1_rtc_get_time();
+    time_t now = (time_t)inni_rtc_get_time();
     struct tm tm_now;
     char tag[32] = "00000000_000000";
     if (localtime_r(&now, &tm_now))
@@ -2195,14 +2362,14 @@ static void set_dynamic_max(int idx) {
     if (idx > 5) idx = 5;
     g_cfg.dynamic_max_mhz = dyn_max_vals[idx];
     save_settings_conf();
-    y1_cpu_set_dynamic_max_mhz(g_cfg.dynamic_max_mhz);
+    inni_cpu_set_dynamic_max_mhz(g_cfg.dynamic_max_mhz);
 }
 
 static int get_fast_charge(void) { return g_cfg.fast_charge; }
 static void set_fast_charge(int v) {
     g_cfg.fast_charge = v ? 1 : 0;
     save_settings_conf();
-    y1_power_set_fast_charge(g_cfg.fast_charge != 0);
+    inni_power_set_fast_charge(g_cfg.fast_charge != 0);
 }
 
 static const char *chg_limit_choices[] = { "Off (100%)", "80%", "85%", "90%", "95%" };
@@ -2217,7 +2384,7 @@ static void set_charge_limit(int idx) {
     if (idx > 4) idx = 4;
     g_cfg.charge_limit = chg_limit_vals[idx];
     save_settings_conf();
-    y1_power_set_charge_limit(g_cfg.charge_limit);
+    inni_power_set_charge_limit(g_cfg.charge_limit);
 }
 
 static const char *dma_buf_choices[] = { "32 KB", "64 KB", "128 KB", "256 KB" };
@@ -2231,12 +2398,26 @@ static void set_audio_dma_kb(int idx) {
     if (idx > 3) idx = 3;
     g_cfg.audio_dma_kb = dma_buf_vals[idx];
     save_settings_conf();
-    y1_audio_set_dma_buffer_kb(g_cfg.audio_dma_kb);
+    inni_audio_set_dma_buffer_kb(g_cfg.audio_dma_kb);
 }
 
 static int get_screen_timeout(void) { return g_cfg.screen_timeout; }
 static void set_screen_timeout(int v) {
     g_cfg.screen_timeout = v ? 1 : 0;
+    save_settings_conf();
+}
+
+static int get_speaker_enabled(void) { return g_cfg.speaker_enabled; }
+static void set_speaker_enabled(int v) {
+    g_cfg.speaker_enabled = v ? 1 : 0;
+    inni_audio_set_speaker_support_enabled(g_cfg.speaker_enabled != 0);
+    save_settings_conf();
+}
+
+static int get_speaker_volume_pct(void) { return g_cfg.speaker_volume_pct; }
+static void set_speaker_volume_pct(int v) {
+    g_cfg.speaker_volume_pct = (v < 0) ? 0 : (v > 100 ? 100 : v);
+    inni_audio_set_speaker_volume_pct(g_cfg.speaker_volume_pct);
     save_settings_conf();
 }
 
@@ -2248,6 +2429,8 @@ static struct cfg_item cpu_items[] = {
     { "fast_charge",      "Fast Charging (800mA)", "고속 충전 (800mA)",      "Boost MT6323 charger from 450mA to 800mA", "충전 전류를 450mA에서 800mA로 증가", "battery", CFG_TYPE_TOGGLE, 0, 1, 1, NULL, NULL, NULL, 0, get_fast_charge, set_fast_charge, NULL, NULL },
     { "charge_limit",     "Charge Limit",          "충전 제한",              "Stop charging at target battery %", "목표 배터리 잔량에서 충전 중지", "battery", CFG_TYPE_CHOICE, 0, 4, 1, NULL, chg_limit_choices, chg_limit_choices_ko, 5, get_charge_limit, set_charge_limit, NULL, NULL },
     { "audio_dma_kb",     "Audio DMA Buffer",      "오디오 DMA 버퍼",        "Larger saves battery (32KB in Transparency)", "클수록 배터리 절약 (주변소리 모드 32KB 고정)", "sliders", CFG_TYPE_CHOICE, 0, 3, 1, NULL, dma_buf_choices, dma_buf_choices, 4, get_audio_dma_kb, set_audio_dma_kb, NULL, NULL },
+    { "speaker_enabled",  "External Speaker",      "외장 스피커",            "Off by default (disables speaker support)", "기본 꺼짐 (끄면 스피커 지원 비활성화)", "volume-2", CFG_TYPE_TOGGLE, 0, 1, 1, NULL, NULL, NULL, 0, get_speaker_enabled, set_speaker_enabled, NULL, NULL },
+    { "speaker_volume_pct", "Speaker Volume",      "스피커 음량",            "Separate volume for external speaker", "외장 스피커 전용 음량", "volume-2", CFG_TYPE_INT, 0, 100, 5, "%", NULL, NULL, 0, get_speaker_volume_pct, set_speaker_volume_pct, NULL, NULL },
     { "screen_timeout",   "Screen Timeout (1m)",   "화면 자동 꺼짐 (1분)",    "Sleep after 1 min; click Center to wake", "1분 후 화면 꺼짐, 센터 버튼으로 켜기", "clock", CFG_TYPE_TOGGLE, 0, 1, 1, NULL, NULL, NULL, 0, get_screen_timeout, set_screen_timeout, NULL, NULL },
     { NULL,               STR_LIVE_CLOCK_EN,       STR_LIVE_CLOCK_KO,       NULL, NULL, "activity",CFG_TYPE_INFO,     0, 0, 0, NULL, NULL,             NULL,                0, NULL,             NULL,             info_cpu, NULL },
 };
@@ -2272,11 +2455,11 @@ static struct cfg_item bt_items[] = {
     { NULL,       STR_DISCONNECT_EN,      STR_DISCONNECT_KO,      NULL, NULL, "power",      CFG_TYPE_ACTION, 0, 0, 0, NULL, NULL,             NULL,             0, NULL,            NULL,            NULL, act_bt_disconnect },
 };
 
-static int get_wifi_enable(void) { return y1_wifi_is_enabled() ? 1 : 0; }
+static int get_wifi_enable(void) { return inni_wifi_is_enabled() ? 1 : 0; }
 static void set_wifi_enable(int v)
 {
-    y1_wifi_init();
-    y1_wifi_set_enabled(v != 0);
+    inni_wifi_init();
+    inni_wifi_set_enabled(v != 0);
     show_toast(v ? TR_ID(STR_WI_FI_ENABLED) : TR_ID(STR_WI_FI_DISABLED), 1200);
 }
 static void info_wifi_status(char *buf, size_t len)
@@ -2284,25 +2467,25 @@ static void info_wifi_status(char *buf, size_t len)
     if (g_wifi_ext_owner[0])
         snprintf(buf, len, TR("Controlled by %s", "%s에서 제어 중"), g_wifi_ext_owner);
     else
-        snprintf(buf, len, "%s", y1_wifi_get_status_str());
+        snprintf(buf, len, "%s", inni_wifi_get_status_str());
 }
 static void info_wifi_ip(char *buf, size_t len)
 {
     char ip[32] = "";
-    y1_wifi_get_ip(ip, sizeof(ip));
+    inni_wifi_get_ip(ip, sizeof(ip));
     snprintf(buf, len, "%s", ip[0] ? ip : TR_ID(STR_NONE));
 }
 static void act_wifi_scan(void)
 {
-    y1_wifi_init();
-    if (!y1_wifi_is_enabled())
-        y1_wifi_set_enabled(true);
-    y1_wifi_start_scan();
+    inni_wifi_init();
+    if (!inni_wifi_is_enabled())
+        inni_wifi_set_enabled(true);
+    inni_wifi_start_scan();
     show_toast(TR_ID(STR_SCANNING_WI_FI), 1500);
 }
 static void act_wifi_disconnect(void)
 {
-    y1_wifi_disconnect();
+    inni_wifi_disconnect();
     show_toast(TR_ID(STR_WI_FI_DISCONNECTED), 1200);
 }
 
@@ -2362,14 +2545,14 @@ static struct cfg_item applet_items[] = {
 static void act_rescan_modules(void)
 {
     mod_ui_scan();
-    y1_mod_send_control("mod.reload", NULL, NULL);
+    inni_mod_send_control("mod.reload", NULL, NULL);
     show_toast(g_cfg.lang ? "모듈 다시 검색됨" : "Modules rescanned", 1200);
 }
 
 static void act_restart_modd(void)
 {
-    y1_mod_ensure_daemon();
-    y1_mod_send_control("mod.reload", NULL, NULL);
+    inni_mod_ensure_daemon();
+    inni_mod_send_control("mod.reload", NULL, NULL);
     mod_ui_scan();
     show_toast(g_cfg.lang ? "모듈 데몬 다시 로드됨" : "Module daemon reloaded", 1200);
 }
@@ -2377,41 +2560,41 @@ static void act_restart_modd(void)
 static const char *hc_choices[]    = { "Off", "Light HC", "Dark HC", "Amber", "Mono" };
 static const char *hc_choices_ko[] = { "끔",  "라이트 고대비", "다크 고대비", "앰버", "흑백" };
 
-static int  get_a11y_hc(void)     { struct y1_a11y_config c; y1_a11y_get(&c); return c.high_contrast_mode; }
-static void set_a11y_hc(int v)    { struct y1_a11y_config c; y1_a11y_get(&c); c.high_contrast_mode = v; y1_a11y_set(&c); gfx_refresh_a11y_palette(); }
-static int  get_a11y_rm(void)     { struct y1_a11y_config c; y1_a11y_get(&c); return c.reduce_motion ? 1 : 0; }
-static void set_a11y_rm(int v)    { struct y1_a11y_config c; y1_a11y_get(&c); c.reduce_motion = (v != 0); y1_a11y_set(&c); }
-static int  get_a11y_bs(void)     { struct y1_a11y_config c; y1_a11y_get(&c); return c.button_shapes ? 1 : 0; }
-static void set_a11y_bs(int v)    { struct y1_a11y_config c; y1_a11y_get(&c); c.button_shapes = (v != 0); y1_a11y_set(&c); }
-static int  get_a11y_fsize(void)  { struct y1_a11y_config c; y1_a11y_get(&c); return c.font_scale_pct; }
-static void set_a11y_fsize(int v) { struct y1_a11y_config c; y1_a11y_get(&c); c.font_scale_pct = v; y1_a11y_set(&c); }
-static int  get_a11y_lim(void)    { struct y1_a11y_config c; y1_a11y_get(&c); return c.audio_limit_pct; }
-static void set_a11y_lim(int v)   { struct y1_a11y_config c; y1_a11y_get(&c); c.audio_limit_pct = v; y1_a11y_set(&c); }
-static int  get_a11y_mono(void)   { struct y1_a11y_config c; y1_a11y_get(&c); return c.mono_audio ? 1 : 0; }
-static void set_a11y_mono(int v)  { struct y1_a11y_config c; y1_a11y_get(&c); c.mono_audio = (v != 0); y1_a11y_set(&c); }
-static int  get_a11y_bal(void)    { struct y1_a11y_config c; y1_a11y_get(&c); return c.audio_balance; }
-static void set_a11y_bal(int v)   { struct y1_a11y_config c; y1_a11y_get(&c); c.audio_balance = v; y1_a11y_set(&c); }
-static int  get_a11y_lp(void)     { struct y1_a11y_config c; y1_a11y_get(&c); return c.long_press_ms; }
-static void set_a11y_lp(int v)    { struct y1_a11y_config c; y1_a11y_get(&c); c.long_press_ms = v; y1_a11y_set(&c); }
-static int  get_a11y_mspd(void)   { return y1_a11y_marquee_speed_px(); }
-static void set_a11y_mspd(int v)  { struct y1_a11y_config c; y1_a11y_get(&c); c.marquee_speed_px = v; y1_a11y_set(&c); }
+static int  get_a11y_hc(void)     { struct inni_a11y_config c; inni_a11y_get(&c); return c.high_contrast_mode; }
+static void set_a11y_hc(int v)    { struct inni_a11y_config c; inni_a11y_get(&c); c.high_contrast_mode = v; inni_a11y_set(&c); gfx_refresh_a11y_palette(); }
+static int  get_a11y_rm(void)     { struct inni_a11y_config c; inni_a11y_get(&c); return c.reduce_motion ? 1 : 0; }
+static void set_a11y_rm(int v)    { struct inni_a11y_config c; inni_a11y_get(&c); c.reduce_motion = (v != 0); inni_a11y_set(&c); }
+static int  get_a11y_bs(void)     { struct inni_a11y_config c; inni_a11y_get(&c); return c.button_shapes ? 1 : 0; }
+static void set_a11y_bs(int v)    { struct inni_a11y_config c; inni_a11y_get(&c); c.button_shapes = (v != 0); inni_a11y_set(&c); }
+static int  get_a11y_fsize(void)  { struct inni_a11y_config c; inni_a11y_get(&c); return c.font_scale_pct; }
+static void set_a11y_fsize(int v) { struct inni_a11y_config c; inni_a11y_get(&c); c.font_scale_pct = v; inni_a11y_set(&c); }
+static int  get_a11y_lim(void)    { struct inni_a11y_config c; inni_a11y_get(&c); return c.audio_limit_pct; }
+static void set_a11y_lim(int v)   { struct inni_a11y_config c; inni_a11y_get(&c); c.audio_limit_pct = v; inni_a11y_set(&c); }
+static int  get_a11y_mono(void)   { struct inni_a11y_config c; inni_a11y_get(&c); return c.mono_audio ? 1 : 0; }
+static void set_a11y_mono(int v)  { struct inni_a11y_config c; inni_a11y_get(&c); c.mono_audio = (v != 0); inni_a11y_set(&c); }
+static int  get_a11y_bal(void)    { struct inni_a11y_config c; inni_a11y_get(&c); return c.audio_balance; }
+static void set_a11y_bal(int v)   { struct inni_a11y_config c; inni_a11y_get(&c); c.audio_balance = v; inni_a11y_set(&c); }
+static int  get_a11y_lp(void)     { struct inni_a11y_config c; inni_a11y_get(&c); return c.long_press_ms; }
+static void set_a11y_lp(int v)    { struct inni_a11y_config c; inni_a11y_get(&c); c.long_press_ms = v; inni_a11y_set(&c); }
+static int  get_a11y_mspd(void)   { return inni_a11y_marquee_speed_px(); }
+static void set_a11y_mspd(int v)  { struct inni_a11y_config c; inni_a11y_get(&c); c.marquee_speed_px = v; inni_a11y_set(&c); }
 static int  get_keyclick_en(void) { return g_cfg.keyclick_enabled; }
 static void set_keyclick_en(int v)
 {
     g_cfg.keyclick_enabled = v ? 1 : 0;
-    y1_sfx_set_config(g_cfg.keyclick_enabled != 0, g_cfg.keyclick_volume);
+    inni_sfx_set_config(g_cfg.keyclick_enabled != 0, g_cfg.keyclick_volume);
     save_settings_conf();
     if (g_cfg.keyclick_enabled)
-        y1_sfx_play(Y1_SFX_CLICK);
+        inni_sfx_play(INNI_SFX_CLICK);
 }
 static int  get_keyclick_vol(void) { return g_cfg.keyclick_volume; }
 static void set_keyclick_vol(int v)
 {
     g_cfg.keyclick_volume = (v < 10) ? 10 : (v > 100 ? 100 : v);
-    y1_sfx_set_config(g_cfg.keyclick_enabled != 0, g_cfg.keyclick_volume);
+    inni_sfx_set_config(g_cfg.keyclick_enabled != 0, g_cfg.keyclick_volume);
     save_settings_conf();
     if (g_cfg.keyclick_enabled)
-        y1_sfx_play(Y1_SFX_CLICK);
+        inni_sfx_play(INNI_SFX_CLICK);
 }
 
 static struct cfg_item a11y_items[] = {
@@ -2436,13 +2619,13 @@ static struct cfg_item a11y_items[] = {
 };
 
 static const char *const kbd_layout_choices[] = { "QWERTY", "AZERTY", "QWERTZ", "DVORAK" };
-static int  get_kbd_layout(void)  { struct y1_kbd_config c; y1_kbd_get(&c); return c.layout; }
-static void set_kbd_layout(int v) { struct y1_kbd_config c; y1_kbd_get(&c); c.layout = v; y1_kbd_set(&c); }
-static int  get_kbd_lang_bit(int id) { struct y1_kbd_config c; y1_kbd_get(&c); return (c.enabled_langs_mask & (1u << id)) ? 1 : 0; }
+static int  get_kbd_layout(void)  { struct inni_kbd_config c; inni_kbd_get(&c); return c.layout; }
+static void set_kbd_layout(int v) { struct inni_kbd_config c; inni_kbd_get(&c); c.layout = v; inni_kbd_set(&c); }
+static int  get_kbd_lang_bit(int id) { struct inni_kbd_config c; inni_kbd_get(&c); return (c.enabled_langs_mask & (1u << id)) ? 1 : 0; }
 static void set_kbd_lang_bit(int id, int v)
 {
-    struct y1_kbd_config c;
-    y1_kbd_get(&c);
+    struct inni_kbd_config c;
+    inni_kbd_get(&c);
     if (v) {
         c.enabled_langs_mask |= (1u << id);
     } else {
@@ -2453,14 +2636,14 @@ static void set_kbd_lang_bit(int id, int v)
         }
         c.enabled_langs_mask = next;
     }
-    y1_kbd_set(&c);
+    inni_kbd_set(&c);
 }
-static int  get_kbd_lang_en(void)  { return get_kbd_lang_bit(Y1_KBD_LANG_ID_EN); }
-static void set_kbd_lang_en(int v) { set_kbd_lang_bit(Y1_KBD_LANG_ID_EN, v); }
-static int  get_kbd_lang_ko(void)  { return get_kbd_lang_bit(Y1_KBD_LANG_ID_KO); }
-static void set_kbd_lang_ko(int v) { set_kbd_lang_bit(Y1_KBD_LANG_ID_KO, v); }
-static int  get_kbd_lang_zh(void)  { return get_kbd_lang_bit(Y1_KBD_LANG_ID_ZH); }
-static void set_kbd_lang_zh(int v) { set_kbd_lang_bit(Y1_KBD_LANG_ID_ZH, v); }
+static int  get_kbd_lang_en(void)  { return get_kbd_lang_bit(INNI_KBD_LANG_ID_EN); }
+static void set_kbd_lang_en(int v) { set_kbd_lang_bit(INNI_KBD_LANG_ID_EN, v); }
+static int  get_kbd_lang_ko(void)  { return get_kbd_lang_bit(INNI_KBD_LANG_ID_KO); }
+static void set_kbd_lang_ko(int v) { set_kbd_lang_bit(INNI_KBD_LANG_ID_KO, v); }
+static int  get_kbd_lang_zh(void)  { return get_kbd_lang_bit(INNI_KBD_LANG_ID_ZH); }
+static void set_kbd_lang_zh(int v) { set_kbd_lang_bit(INNI_KBD_LANG_ID_ZH, v); }
 static struct cfg_item keyboard_items[] = {
     { NULL, "Layout",   "키보드 배열", NULL, NULL, "keyboard", CFG_TYPE_CHOICE, 0, 3, 1, NULL, kbd_layout_choices, kbd_layout_choices, 4, get_kbd_layout,  set_kbd_layout,  NULL, NULL },
     { NULL, "English",  "영어",       NULL, NULL, "globe",    CFG_TYPE_TOGGLE, 0, 1, 1, NULL, NULL,               NULL,               0, get_kbd_lang_en, set_kbd_lang_en, NULL, NULL },
@@ -2590,7 +2773,7 @@ static char     g_abc_label[8] = "";
 
 static bool cfg_wheel_allow_wrap(int cur, int total, int dir, int tag)
 {
-    if (total <= 1 || !y1_wheel_pads_is_enabled())
+    if (total <= 1 || !inni_wheel_pads_is_enabled())
         return true;
 
     static uint32_t s_wrap_gen = 0;
@@ -2598,7 +2781,7 @@ static bool cfg_wheel_allow_wrap(int cur, int total, int dir, int tag)
     static bool     s_can_wrap_start = false;
     static bool     s_can_wrap_end = false;
 
-    uint32_t tgen = y1_wheel_pads_get_touch_gen();
+    uint32_t tgen = inni_wheel_pads_get_touch_gen();
     if (tgen != s_wrap_gen || tag != s_wrap_tag) {
         s_wrap_gen = tgen;
         s_wrap_tag = tag;
@@ -2674,23 +2857,23 @@ static void draw_abc_badge(void)
     gfx_draw_text(bx + (sz - tw) / 2, by + 20, g_abc_label, 42.0f, UI_FONT_SEMIBOLD, COL_ACCENT_TEXT);
 }
 
-static struct y1_bt_device g_bt_devs[Y1_BT_MAX_DEVICES];
+static struct inni_bt_device g_bt_devs[INNI_BT_MAX_DEVICES];
 static int g_bt_dev_count = 0;
-static struct y1_bt_ble_device g_ble_devs[Y1_BT_BLE_MAX_DEVICES];
+static struct inni_bt_ble_device g_ble_devs[INNI_BT_BLE_MAX_DEVICES];
 static int g_ble_dev_count = 0;
 
 static void refresh_bt_list(void)
 {
-    g_bt_dev_count = y1_bt_get_devices(g_bt_devs, Y1_BT_MAX_DEVICES);
-    g_ble_dev_count = y1_bt_ble_get_devices(g_ble_devs, Y1_BT_BLE_MAX_DEVICES);
+    g_bt_dev_count = inni_bt_get_devices(g_bt_devs, INNI_BT_MAX_DEVICES);
+    g_ble_dev_count = inni_bt_ble_get_devices(g_ble_devs, INNI_BT_BLE_MAX_DEVICES);
 }
 
-static struct y1_wifi_network g_wifi_nets[Y1_WIFI_MAX_NETWORKS];
+static struct inni_wifi_network g_wifi_nets[INNI_WIFI_MAX_NETWORKS];
 static int g_wifi_net_count = 0;
 
 static void refresh_wifi_list(void)
 {
-    g_wifi_net_count = y1_wifi_get_networks(g_wifi_nets, Y1_WIFI_MAX_NETWORKS);
+    g_wifi_net_count = inni_wifi_get_networks(g_wifi_nets, INNI_WIFI_MAX_NETWORKS);
 }
 
 static int cfg_item_index_for_row(const struct cfg_page *pg, int row)
@@ -2732,8 +2915,14 @@ static const char *cfg_row_label(const struct cfg_page *pg, int idx)
 
 static void format_12h_clock(char *buf, size_t len)
 {
-    time_t now = (time_t)y1_rtc_get_time();
+    time_t now = (time_t)inni_rtc_get_time();
     struct tm *tm = localtime(&now);
+    if (!tm) {
+        now = time(NULL);
+        tm = localtime(&now);
+    }
+    if (!tm)
+        tm = gmtime(&now);
     if (!tm) {
         snprintf(buf, len, "--:--");
         return;
@@ -2804,7 +2993,7 @@ static void draw_toast_overlay(void)
     int pw = tw + 40;
     if (pw > UI_W - 24) pw = UI_W - 24;
     int px = (UI_W - pw) / 2;
-    int slide = y1_a11y_reduce_motion() ? 0 : (int)roundf((1.0f - ease) * 32.0f);
+    int slide = inni_a11y_reduce_motion() ? 0 : (int)roundf((1.0f - ease) * 32.0f);
     int py = UI_H - 58 + slide;
     uint32_t bg = (COL_MODAL_BG & 0x00FFFFFFU) | ((uint32_t)roundf(ease * 245.0f) << 24);
     uint32_t fg = (COL_TEXT & 0x00FFFFFFU) | ((uint32_t)roundf(ease * 255.0f) << 24);
@@ -2860,8 +3049,8 @@ static void render_home(int ox)
 
         gfx_fill_round_rect(x, y, card_w, card_h, r, bg);
         if (sel)
-            gfx_stroke_round_rect(x, y, card_w, card_h, r, (y1_a11y_high_contrast() || y1_a11y_button_shapes()) ? 3 : 2, COL_BORDER_HI);
-        else if (y1_a11y_high_contrast())
+            gfx_stroke_round_rect(x, y, card_w, card_h, r, (inni_a11y_high_contrast() || inni_a11y_button_shapes()) ? 3 : 2, COL_BORDER_HI);
+        else if (inni_a11y_high_contrast())
             gfx_stroke_round_rect(x, y, card_w, card_h, r, 1, COL_BORDER);
 
         uint32_t badge_bg = (sel && !gfx_has_wallpaper()) ? COL_ACCENT : COL_SURFACE_HI;
@@ -2893,7 +3082,7 @@ static void render_slider_modal(const struct cfg_item *it, float anim)
 {
     gfx_set_text_shadow(false);
     float ease = 1.0f - (1.0f - anim) * (1.0f - anim) * (1.0f - anim);
-    int y_off = y1_a11y_reduce_motion() ? 0 : (int)roundf((1.0f - ease) * 28.0f);
+    int y_off = inni_a11y_reduce_motion() ? 0 : (int)roundf((1.0f - ease) * 28.0f);
     int mw = 420, mh = 156;
     int mx = (UI_W - mw) / 2;
     int my = (UI_H - mh) / 2 + y_off;
@@ -2924,7 +3113,7 @@ static void render_choice_modal(const struct cfg_item *it, float anim)
     if (!it || it->num_choices <= 0) return;
     gfx_set_text_shadow(false);
     float ease = 1.0f - (1.0f - anim) * (1.0f - anim) * (1.0f - anim);
-    int y_off = y1_a11y_reduce_motion() ? 0 : (int)roundf((1.0f - ease) * 28.0f);
+    int y_off = inni_a11y_reduce_motion() ? 0 : (int)roundf((1.0f - ease) * 28.0f);
     int n = it->num_choices;
     int vis = (n > 4) ? 4 : n;
     int row_h = 46, gap = 6;
@@ -2966,7 +3155,7 @@ static void render_switch_modal(float anim)
         return;
     gfx_set_text_shadow(false);
     float ease = 1.0f - (1.0f - anim) * (1.0f - anim) * (1.0f - anim);
-    int y_off = y1_a11y_reduce_motion() ? 0 : (int)roundf((1.0f - ease) * 28.0f);
+    int y_off = inni_a11y_reduce_motion() ? 0 : (int)roundf((1.0f - ease) * 28.0f);
     int mw = 410, mh = 196;
     int mx = (UI_W - mw) / 2;
     int my = (UI_H - mh) / 2 + y_off;
@@ -3175,7 +3364,7 @@ static bool wifi_external_owner(char *out_name, size_t out_sz)
 {
     if (read_live_owner_file("/tmp/y1_wifi_owner", out_name, out_sz))
         return true;
-    if (!y1_wifi_is_enabled() && access("/sys/class/net/wlan0", F_OK) == 0 &&
+    if (!inni_wifi_is_enabled() && access("/sys/class/net/wlan0", F_OK) == 0 &&
         find_running_app_pid(out_name, out_sz) > 0)
         return true;
     return false;
@@ -3211,7 +3400,7 @@ static void execute_app_switch(const char *exec_path, pid_t kill_pid)
             usleep(200000);
         }
         save_settings_conf();
-        y1_sys_reboot();
+        inni_sys_reboot();
         return;
     }
 
@@ -3229,7 +3418,7 @@ static void execute_app_switch(const char *exec_path, pid_t kill_pid)
     sync();
 
     save_settings_conf();
-    y1_input_close();
+    inni_input_close();
     gfx_shutdown();
 
     if (kill_pid > 0) {
@@ -3304,8 +3493,8 @@ static void render_page(int ox)
         uint32_t bg = cfg_lerp_argb(COL_SURFACE, COL_SEL_BG, t);
         gfx_fill_round_rect(x, y, w, row_h, r, bg);
         if (sel)
-            gfx_stroke_round_rect(x, y, w, row_h, r, (y1_a11y_high_contrast() || y1_a11y_button_shapes()) ? 3 : 2, COL_BORDER_HI);
-        else if (y1_a11y_high_contrast())
+            gfx_stroke_round_rect(x, y, w, row_h, r, (inni_a11y_high_contrast() || inni_a11y_button_shapes()) ? 3 : 2, COL_BORDER_HI);
+        else if (inni_a11y_high_contrast())
             gfx_stroke_round_rect(x, y, w, row_h, r, 1, COL_BORDER);
         gfx_set_marquee_active(sel);
 
@@ -3493,7 +3682,7 @@ static void render_page(int ox)
             }
         } else if (pg->is_wifi_page) {
             int w_idx = idx - pg->num_items;
-            const struct y1_wifi_network *net = &g_wifi_nets[w_idx];
+            const struct inni_wifi_network *net = &g_wifi_nets[w_idx];
             gfx_draw_icon(net->secured ? "lock" : "wifi", x + 14, y + 20, 28, COL_TEXT);
             gfx_draw_text_ellipsize(x + 52, y + 7, 220, net->ssid, 24.0f,
                                     UI_FONT_SEMIBOLD, COL_TEXT);
@@ -3516,7 +3705,7 @@ static void render_page(int ox)
         } else {
             int d_idx = idx - pg->num_items;
             if (d_idx < g_bt_dev_count) {
-                const struct y1_bt_device *dev = &g_bt_devs[d_idx];
+                const struct inni_bt_device *dev = &g_bt_devs[d_idx];
                 const char *name = dev->name[0] ? dev->name : TR_ID(STR_UNKNOWN_DEVICE);
                 gfx_draw_icon("bluetooth", x + 14, y + 20, 28, COL_TEXT);
                 gfx_draw_text_ellipsize(x + 52, y + 7, 220, name, 24.0f,
@@ -3539,7 +3728,7 @@ static void render_page(int ox)
                               dev->connected ? COL_TEXT : COL_ACCENT_TEXT);
             } else {
                 int b_idx = d_idx - g_bt_dev_count;
-                const struct y1_bt_ble_device *ble = &g_ble_devs[b_idx];
+                const struct inni_bt_ble_device *ble = &g_ble_devs[b_idx];
                 const char *name = ble->name[0] ? ble->name : TR_ID(STR_UNKNOWN_DEVICE);
                 gfx_draw_icon("bluetooth", x + 14, y + 20, 28, COL_ACCENT);
                 gfx_draw_text_ellipsize(x + 52, y + 7, 220, name, 24.0f,
@@ -3599,7 +3788,7 @@ static char g_osk_ssid[64] = "";
 static char g_osk_buf[256] = "";
 static int  g_osk_len = 0;
 static int  g_osk_cursor = 0;
-static int  g_osk_lang = Y1_KBD_LANG_ID_EN;
+static int  g_osk_lang = INNI_KBD_LANG_ID_EN;
 static int  g_osk_page = 0;      /* 0 = typing, 1 = symbols/numbers */
 static int  g_osk_shift = 0;     /* page 0: 0=off, 1=one-shot, 2=lock; page 1: 0=nums, 1=more syms */
 static int  g_osk_row = 0;       /* 0..3 */
@@ -3609,9 +3798,9 @@ static struct hangul_ime g_osk_ime = { -1, -1, -1, 0 };
 
 static void osk_init_mode_from_cfg(void)
 {
-    struct y1_kbd_config kcfg;
-    y1_kbd_get(&kcfg);
-    g_osk_lang = y1_kbd_first_enabled_lang(kcfg.enabled_langs_mask);
+    struct inni_kbd_config kcfg;
+    inni_kbd_get(&kcfg);
+    g_osk_lang = inni_kbd_first_enabled_lang(kcfg.enabled_langs_mask);
     g_osk_page = 0;
     g_osk_shift = 0;
     g_osk_row = 0;
@@ -3627,7 +3816,7 @@ static void open_wifi_osk(const char *ssid)
     g_osk_cursor = 0;
     osk_init_mode_from_cfg();
     hime_reset(&g_osk_ime);
-    g_osk_anim = y1_a11y_reduce_motion() ? 1.0f : 0.0f;
+    g_osk_anim = inni_a11y_reduce_motion() ? 1.0f : 0.0f;
     g_osk_active = true;
 }
 
@@ -3640,7 +3829,7 @@ static void open_mod_osk(const char *title, const char *initial)
     g_osk_cursor = g_osk_len;
     osk_init_mode_from_cfg();
     hime_reset(&g_osk_ime);
-    g_osk_anim = y1_a11y_reduce_motion() ? 1.0f : 0.0f;
+    g_osk_anim = inni_a11y_reduce_motion() ? 1.0f : 0.0f;
     g_osk_active = true;
 }
 
@@ -3759,31 +3948,31 @@ static void render_osk_modal(void)
     gfx_draw_text(px + 82, 17, clk, 22.0f, UI_FONT_SEMIBOLD, COL_TEXT);
 
     float ease = 1.0f - (1.0f - g_osk_anim) * (1.0f - g_osk_anim) * (1.0f - g_osk_anim);
-    int y_slide = y1_a11y_reduce_motion() ? 0 : (int)roundf((1.0f - ease) * 232.0f);
+    int y_slide = inni_a11y_reduce_motion() ? 0 : (int)roundf((1.0f - ease) * 232.0f);
     int sy = 128 + y_slide;
     gfx_fill_round_rect_corners(0, sy, UI_W, 232, 30, 30, 0, 0, COL_SURFACE);
 
-    struct y1_kbd_config kcfg;
-    y1_kbd_get(&kcfg);
-    bool has_globe = (y1_kbd_enabled_count(kcfg.enabled_langs_mask) > 1);
+    struct inni_kbd_config kcfg;
+    inni_kbd_get(&kcfg);
+    bool has_globe = (inni_kbd_enabled_count(kcfg.enabled_langs_mask) > 1);
 
     int kw = 39, gap = 6, kh = 42;
     int n0 = 0;
-    const char *const *r0 = y1_kbd_row_keys_lang(kcfg.layout, g_osk_lang, g_osk_page, g_osk_shift, 0, &n0);
+    const char *const *r0 = inni_kbd_row_keys_lang(kcfg.layout, g_osk_lang, g_osk_page, g_osk_shift, 0, &n0);
     int x0 = (UI_W - (n0 * kw + (n0 - 1) * gap)) / 2;
     int y0 = sy + 16;
     for (int c = 0; c < n0; c++)
         osk_draw_key(x0 + c * (kw + gap), y0, kw, kh, (g_osk_row == 0 && g_osk_col == c), r0[c], NULL, COL_TEXT);
 
     int n1 = 0;
-    const char *const *r1 = y1_kbd_row_keys_lang(kcfg.layout, g_osk_lang, g_osk_page, g_osk_shift, 1, &n1);
+    const char *const *r1 = inni_kbd_row_keys_lang(kcfg.layout, g_osk_lang, g_osk_page, g_osk_shift, 1, &n1);
     int x1 = (UI_W - (n1 * kw + (n1 - 1) * gap)) / 2;
     int y1 = y0 + kh + 10;
     for (int c = 0; c < n1; c++)
         osk_draw_key(x1 + c * (kw + gap), y1, kw, kh, (g_osk_row == 1 && g_osk_col == c), r1[c], NULL, COL_TEXT);
 
     int n2 = 0;
-    const char *const *r2 = y1_kbd_row_keys_lang(kcfg.layout, g_osk_lang, g_osk_page, g_osk_shift, 2, &n2);
+    const char *const *r2 = inni_kbd_row_keys_lang(kcfg.layout, g_osk_lang, g_osk_page, g_osk_shift, 2, &n2);
     int x2 = x0;
     int y2 = y1 + kh + 10;
     /* Shift key ALWAYS keeps the Shift icon */
@@ -3808,7 +3997,7 @@ static void render_osk_modal(void)
 
     int y3 = y2 + kh + 10;
     int x3 = 20;
-    const char *mode_lbl = (g_osk_page == 1) ? y1_kbd_lang_short(g_osk_lang) : "123";
+    const char *mode_lbl = (g_osk_page == 1) ? inni_kbd_lang_short(g_osk_lang) : "123";
     if (has_globe) {
         int r3_w[6]          = { 42, 50, 30, 30, 177, 81 };
         const char *r3_ic[6] = { "globe", NULL, "chevron-left", "chevron-right", NULL, "corner-down-left" };
@@ -3830,18 +4019,18 @@ static void render_osk_modal(void)
 
 static int osk_row_len(int row)
 {
-    struct y1_kbd_config kcfg;
-    y1_kbd_get(&kcfg);
+    struct inni_kbd_config kcfg;
+    inni_kbd_get(&kcfg);
     int n = 0;
     if (row == 0 || row == 1) {
-        y1_kbd_row_keys_lang(kcfg.layout, g_osk_lang, g_osk_page, g_osk_shift, row, &n);
+        inni_kbd_row_keys_lang(kcfg.layout, g_osk_lang, g_osk_page, g_osk_shift, row, &n);
         return n;
     }
     if (row == 2) {
-        y1_kbd_row_keys_lang(kcfg.layout, g_osk_lang, g_osk_page, g_osk_shift, 2, &n);
+        inni_kbd_row_keys_lang(kcfg.layout, g_osk_lang, g_osk_page, g_osk_shift, 2, &n);
         return n + 2;
     }
-    return (y1_kbd_enabled_count(kcfg.enabled_langs_mask) > 1) ? 6 : 5;
+    return (inni_kbd_enabled_count(kcfg.enabled_langs_mask) > 1) ? 6 : 5;
 }
 
 static void osk_commit_and_close(void)
@@ -3852,7 +4041,7 @@ static void osk_commit_and_close(void)
     if (g_osk_for_mod) {
         mod_ui_on_osk_commit(g_osk_buf);
     } else {
-        y1_wifi_connect(g_osk_ssid, g_osk_buf);
+        inni_wifi_connect(g_osk_ssid, g_osk_buf);
         show_toast(TR_ID(STR_CONNECTING), 1500);
     }
 }
@@ -3896,41 +4085,41 @@ static void osk_backspace_at_cursor(void)
 
 static void handle_osk_button(uint32_t btn)
 {
-    if (btn == Y1_BTN_MENU) {
+    if (btn == INNI_BTN_MENU) {
         g_osk_active = false;
         return;
     }
-    if (btn == Y1_BTN_PLAY) {
+    if (btn == INNI_BTN_PLAY) {
         osk_commit_and_close();
         return;
     }
     int rlen = osk_row_len(g_osk_row);
-    if (btn == Y1_BTN_SCROLL_FWD) {
+    if (btn == INNI_BTN_SCROLL_FWD) {
         g_osk_row = (g_osk_row + 1) % 4;
         int nl = osk_row_len(g_osk_row);
         if (g_osk_col >= nl) g_osk_col = nl - 1;
-    } else if (btn == Y1_BTN_SCROLL_BACK) {
+    } else if (btn == INNI_BTN_SCROLL_BACK) {
         g_osk_row = (g_osk_row + 3) % 4;
         int nl = osk_row_len(g_osk_row);
         if (g_osk_col >= nl) g_osk_col = nl - 1;
-    } else if (btn == Y1_BTN_RIGHT) {
+    } else if (btn == INNI_BTN_RIGHT) {
         g_osk_col = (g_osk_col + 1) % rlen;
-    } else if (btn == Y1_BTN_LEFT) {
+    } else if (btn == INNI_BTN_LEFT) {
         g_osk_col = (g_osk_col + rlen - 1) % rlen;
-    } else if (btn == Y1_BTN_SELECT) {
-        struct y1_kbd_config kcfg;
-        y1_kbd_get(&kcfg);
-        bool has_globe = (y1_kbd_enabled_count(kcfg.enabled_langs_mask) > 1);
+    } else if (btn == INNI_BTN_SELECT) {
+        struct inni_kbd_config kcfg;
+        inni_kbd_get(&kcfg);
+        bool has_globe = (inni_kbd_enabled_count(kcfg.enabled_langs_mask) > 1);
         if (g_osk_row == 0 || g_osk_row == 1) {
             int n = 0;
-            const char *const *rk = y1_kbd_row_keys_lang(kcfg.layout, g_osk_lang, g_osk_page, g_osk_shift, g_osk_row, &n);
+            const char *const *rk = inni_kbd_row_keys_lang(kcfg.layout, g_osk_lang, g_osk_page, g_osk_shift, g_osk_row, &n);
             if (g_osk_col >= 0 && g_osk_col < n) {
                 osk_insert_text(rk[g_osk_col]);
                 if (g_osk_page == 0 && g_osk_shift == 1) g_osk_shift = 0;
             }
         } else if (g_osk_row == 2) {
             int n = 0;
-            const char *const *rk = y1_kbd_row_keys_lang(kcfg.layout, g_osk_lang, g_osk_page, g_osk_shift, 2, &n);
+            const char *const *rk = inni_kbd_row_keys_lang(kcfg.layout, g_osk_lang, g_osk_page, g_osk_shift, 2, &n);
             if (g_osk_col == 0) {
                 hime_commit(&g_osk_ime, g_osk_buf);
                 g_osk_len = (int)strlen(g_osk_buf);
@@ -3951,7 +4140,7 @@ static void handle_osk_button(uint32_t btn)
                 hime_commit(&g_osk_ime, g_osk_buf);
                 g_osk_len = (int)strlen(g_osk_buf);
                 g_osk_cursor = g_osk_len;
-                g_osk_lang = y1_kbd_next_enabled_lang(kcfg.enabled_langs_mask, g_osk_lang);
+                g_osk_lang = inni_kbd_next_enabled_lang(kcfg.enabled_langs_mask, g_osk_lang);
                 g_osk_page = 0;
                 g_osk_shift = 0;
             } else if (adj_col == 1) { /* 123 / ABC: ONLY toggle typing <-> symbols */
@@ -4012,8 +4201,8 @@ static void render_wp_picker(void)
         uint32_t bg = cfg_lerp_argb(COL_SURFACE, COL_SEL_BG, t);
         gfx_fill_round_rect(x, y, w, row_h, r, bg);
         if (sel)
-            gfx_stroke_round_rect(x, y, w, row_h, r, (y1_a11y_high_contrast() || y1_a11y_button_shapes()) ? 3 : 2, COL_BORDER_HI);
-        else if (y1_a11y_high_contrast())
+            gfx_stroke_round_rect(x, y, w, row_h, r, (inni_a11y_high_contrast() || inni_a11y_button_shapes()) ? 3 : 2, COL_BORDER_HI);
+        else if (inni_a11y_high_contrast())
             gfx_stroke_round_rect(x, y, w, row_h, r, 1, COL_BORDER);
         gfx_set_marquee_active(sel);
 
@@ -4132,8 +4321,8 @@ static void sa_host_list_draw(struct sa_list *list, const struct sa_row *rows, i
         uint32_t bg = cfg_lerp_argb(COL_SURFACE, COL_SEL_BG, t);
         gfx_fill_round_rect(x, y, w, row_h, r, bg);
         if (sel)
-            gfx_stroke_round_rect(x, y, w, row_h, r, (y1_a11y_high_contrast() || y1_a11y_button_shapes()) ? 3 : 2, COL_BORDER_HI);
-        else if (y1_a11y_high_contrast())
+            gfx_stroke_round_rect(x, y, w, row_h, r, (inni_a11y_high_contrast() || inni_a11y_button_shapes()) ? 3 : 2, COL_BORDER_HI);
+        else if (inni_a11y_high_contrast())
             gfx_stroke_round_rect(x, y, w, row_h, r, 1, COL_BORDER);
         gfx_set_marquee_active(sel);
 
@@ -4181,12 +4370,12 @@ static void sa_host_list_draw(struct sa_list *list, const struct sa_row *rows, i
 
 static uint32_t sa_host_poll_blocking(int timeout_ms)
 {
-    struct y1_input_event ev;
-    if (y1_input_poll(&ev, timeout_ms) > 0) {
-        if (ev.value >= 1 && ev.button != Y1_BTN_NONE && y1_wheel_button_allowed(ev.button))
+    struct inni_input_event ev;
+    if (inni_input_poll(&ev, timeout_ms) > 0) {
+        if (ev.value >= 1 && ev.button != INNI_BTN_NONE && inni_wheel_button_allowed(ev.button))
             return ev.button;
     }
-    return Y1_BTN_NONE;
+    return INNI_BTN_NONE;
 }
 
 static int sa_host_modal_menu(const char *title, const char *const *items, int count)
@@ -4226,10 +4415,10 @@ static int sa_host_modal_menu(const char *title, const char *const *items, int c
         gfx_present();
 
         uint32_t btn = sa_host_poll_blocking(50);
-        if (btn == Y1_BTN_SCROLL_FWD) sel = (sel + 1) % count;
-        else if (btn == Y1_BTN_SCROLL_BACK) sel = (sel + count - 1) % count;
-        else if (btn == Y1_BTN_SELECT) return sel;
-        else if (btn == Y1_BTN_MENU) return -1;
+        if (btn == INNI_BTN_SCROLL_FWD) sel = (sel + 1) % count;
+        else if (btn == INNI_BTN_SCROLL_BACK) sel = (sel + count - 1) % count;
+        else if (btn == INNI_BTN_SELECT) return sel;
+        else if (btn == INNI_BTN_MENU) return -1;
     }
 }
 
@@ -4271,9 +4460,9 @@ static bool sa_host_modal_confirm(const char *title, const char *body,
         gfx_present();
 
         uint32_t btn = sa_host_poll_blocking(50);
-        if (btn == Y1_BTN_SCROLL_FWD || btn == Y1_BTN_SCROLL_BACK) sel = sel ? 0 : 1;
-        else if (btn == Y1_BTN_SELECT) return (sel == 1);
-        else if (btn == Y1_BTN_MENU) return false;
+        if (btn == INNI_BTN_SCROLL_FWD || btn == INNI_BTN_SCROLL_BACK) sel = sel ? 0 : 1;
+        else if (btn == INNI_BTN_SELECT) return (sel == 1);
+        else if (btn == INNI_BTN_MENU) return false;
     }
 }
 
@@ -4336,9 +4525,9 @@ static void sa_host_view_text(const char *title, const char *text)
         gfx_present();
 
         uint32_t btn = sa_host_poll_blocking(50);
-        if (btn == Y1_BTN_SCROLL_FWD) { if (scroll + vis < nlines) scroll++; }
-        else if (btn == Y1_BTN_SCROLL_BACK) { if (scroll > 0) scroll--; }
-        else if (btn == Y1_BTN_MENU) break;
+        if (btn == INNI_BTN_SCROLL_FWD) { if (scroll + vis < nlines) scroll++; }
+        else if (btn == INNI_BTN_SCROLL_BACK) { if (scroll > 0) scroll--; }
+        else if (btn == INNI_BTN_MENU) break;
     }
     free(lines);
     free(lens);
@@ -4356,7 +4545,7 @@ static void sa_host_view_image(const char *title, const char *image_path)
     gfx_present();
     for (;;) {
         uint32_t btn = sa_host_poll_blocking(50);
-        if (btn == Y1_BTN_MENU || btn == Y1_BTN_SELECT) break;
+        if (btn == INNI_BTN_MENU || btn == INNI_BTN_SELECT) break;
     }
 }
 
@@ -4431,13 +4620,13 @@ static bool open_plugin_applet(const struct launch_entry *ae)
 static uint32_t y1_btn_to_sa_btn(uint32_t btn)
 {
     switch (btn) {
-    case Y1_BTN_MENU:        return SA_BTN_MENU;
-    case Y1_BTN_SELECT:      return SA_BTN_SELECT;
-    case Y1_BTN_LEFT:        return SA_BTN_LEFT;
-    case Y1_BTN_RIGHT:       return SA_BTN_RIGHT;
-    case Y1_BTN_PLAY:        return SA_BTN_PLAY;
-    case Y1_BTN_SCROLL_FWD:  return SA_BTN_SCROLL_FWD;
-    case Y1_BTN_SCROLL_BACK: return SA_BTN_SCROLL_BACK;
+    case INNI_BTN_MENU:        return SA_BTN_MENU;
+    case INNI_BTN_SELECT:      return SA_BTN_SELECT;
+    case INNI_BTN_LEFT:        return SA_BTN_LEFT;
+    case INNI_BTN_RIGHT:       return SA_BTN_RIGHT;
+    case INNI_BTN_PLAY:        return SA_BTN_PLAY;
+    case INNI_BTN_SCROLL_FWD:  return SA_BTN_SCROLL_FWD;
+    case INNI_BTN_SCROLL_BACK: return SA_BTN_SCROLL_BACK;
     default:                 return SA_BTN_NONE;
     }
 }
@@ -4479,11 +4668,11 @@ static void handle_button(uint32_t btn)
         return;
     }
     if (g_wp_open) {
-        if (btn == Y1_BTN_MENU) { g_wp_open = false; return; }
+        if (btn == INNI_BTN_MENU) { g_wp_open = false; return; }
         if (g_wp_count <= 0) return;
-        if (btn == Y1_BTN_SCROLL_FWD) g_wp_sel = (g_wp_sel + 1) % g_wp_count;
-        else if (btn == Y1_BTN_SCROLL_BACK) g_wp_sel = (g_wp_sel + g_wp_count - 1) % g_wp_count;
-        else if (btn == Y1_BTN_SELECT) {
+        if (btn == INNI_BTN_SCROLL_FWD) g_wp_sel = (g_wp_sel + 1) % g_wp_count;
+        else if (btn == INNI_BTN_SCROLL_BACK) g_wp_sel = (g_wp_sel + g_wp_count - 1) % g_wp_count;
+        else if (btn == INNI_BTN_SELECT) {
             const struct cfg_wp_entry *we = &g_wp_items[g_wp_sel];
             if (we->is_clear) {
                 if (g_picker_mode == 1) {
@@ -4538,20 +4727,20 @@ static void handle_button(uint32_t btn)
     }
     if (g_active_page < 0) {
         int vis_n = visible_page_count();
-        if (btn == Y1_BTN_SCROLL_FWD) {
+        if (btn == INNI_BTN_SCROLL_FWD) {
             bool allow_wrap = cfg_wheel_allow_wrap(g_home_sel, vis_n, 1, -1);
             int next = g_home_sel + 1;
             if (next >= vis_n) next = allow_wrap ? 0 : (vis_n - 1);
             g_home_sel = next;
-        } else if (btn == Y1_BTN_SCROLL_BACK) {
+        } else if (btn == INNI_BTN_SCROLL_BACK) {
             bool allow_wrap = cfg_wheel_allow_wrap(g_home_sel, vis_n, -1, -1);
             int next = g_home_sel - 1;
             if (next < 0) next = allow_wrap ? (vis_n - 1) : 0;
             g_home_sel = next;
-        } else if (btn == Y1_BTN_SELECT) {
+        } else if (btn == INNI_BTN_SELECT) {
             g_return_page = -1;
             g_active_page = visible_page_at(g_home_sel);
-            if (y1_a11y_reduce_motion()) { g_trans_x = 0.0f; gfx_crossfade_start(); }
+            if (inni_a11y_reduce_motion()) { g_trans_x = 0.0f; gfx_crossfade_start(); }
             else g_trans_x = 90.0f;
             g_item_sel = 0;
             g_item_scroll = 0;
@@ -4566,12 +4755,12 @@ static void handle_button(uint32_t btn)
             if (g_pages[g_active_page].is_bt_page) {
                 refresh_ext_radio_owners();
                 if (!g_bt_ext_owner[0])
-                    y1_bt_init();
+                    inni_bt_init();
             }
             if (g_pages[g_active_page].is_wifi_page) {
                 refresh_ext_radio_owners();
                 if (!g_wifi_ext_owner[0])
-                    y1_wifi_init();
+                    inni_wifi_init();
             }
             if (g_pages[g_active_page].is_launch_page)
                 scan_launch_apps();
@@ -4581,7 +4770,7 @@ static void handle_button(uint32_t btn)
                 mod_ui_scan();
             if (g_pages[g_active_page].is_debug_page)
                 refresh_debug_info();
-        } else if (btn == Y1_BTN_MENU) {
+        } else if (btn == INNI_BTN_MENU) {
             g_should_exit = true;
         }
         return;
@@ -4590,12 +4779,12 @@ static void handle_button(uint32_t btn)
     const struct cfg_page *pg = &g_pages[g_active_page];
 
     if (g_switch_open) {
-        if (btn == Y1_BTN_MENU) {
+        if (btn == INNI_BTN_MENU) {
             g_switch_open = false;
             g_switch_is_quit = false;
-        } else if (btn == Y1_BTN_SCROLL_FWD || btn == Y1_BTN_SCROLL_BACK) {
+        } else if (btn == INNI_BTN_SCROLL_FWD || btn == INNI_BTN_SCROLL_BACK) {
             g_switch_sel = g_switch_sel ? 0 : 1;
-        } else if (btn == Y1_BTN_SELECT) {
+        } else if (btn == INNI_BTN_SELECT) {
             if (g_switch_sel == 1 && g_switch_is_quit) {
                 if (g_switch_pid == getppid()) {
                     const char *cfg_self = (access("/mnt/sdcard/.system/configapp/configapp", X_OK) == 0)
@@ -4632,14 +4821,14 @@ static void handle_button(uint32_t btn)
         const struct cfg_item *it = &pg->items[sel_it_idx];
         int n = it->num_choices;
         if (n > 0) {
-            if (btn == Y1_BTN_SCROLL_FWD) {
+            if (btn == INNI_BTN_SCROLL_FWD) {
                 g_choice_sel = (g_choice_sel + 1) % n;
-            } else if (btn == Y1_BTN_SCROLL_BACK) {
+            } else if (btn == INNI_BTN_SCROLL_BACK) {
                 g_choice_sel = (g_choice_sel + n - 1) % n;
-            } else if (btn == Y1_BTN_SELECT) {
+            } else if (btn == INNI_BTN_SELECT) {
                 if (it->set_int) it->set_int(g_choice_sel);
                 g_editing_choice = false;
-            } else if (btn == Y1_BTN_MENU) {
+            } else if (btn == INNI_BTN_MENU) {
                 g_editing_choice = false;
             }
         } else {
@@ -4651,19 +4840,19 @@ static void handle_button(uint32_t btn)
     if (g_editing_slider && sel_it_idx >= 0) {
         const struct cfg_item *it = &pg->items[sel_it_idx];
         int val = it->get_int ? it->get_int() : it->min_val;
-        if (btn == Y1_BTN_SCROLL_FWD) {
+        if (btn == INNI_BTN_SCROLL_FWD) {
             val += it->step;
             if (val > it->max_val) val = it->max_val;
             if (it->set_int) it->set_int(val);
-        } else if (btn == Y1_BTN_SCROLL_BACK) {
+        } else if (btn == INNI_BTN_SCROLL_BACK) {
             val -= it->step;
             if (val < it->min_val) val = it->min_val;
             if (it->set_int) it->set_int(val);
-        } else if (btn == Y1_BTN_SELECT) {
+        } else if (btn == INNI_BTN_SELECT) {
             g_editing_slider = false;
             g_editing_choice = false;
             g_switch_open = false;
-        } else if (btn == Y1_BTN_MENU) {
+        } else if (btn == INNI_BTN_MENU) {
             if (it->set_int) it->set_int(g_slider_orig_val);
             g_editing_slider = false;
             g_editing_choice = false;
@@ -4686,15 +4875,15 @@ static void handle_button(uint32_t btn)
     else if (pg->is_settings_hub) extra_rows = settings_list_count();
     else if (pg->is_debug_page) extra_rows = g_dbg_count;
     int total_rows = pg->num_items + extra_rows;
-    if (btn == Y1_BTN_SCROLL_FWD || btn == Y1_BTN_SCROLL_BACK) {
+    if (btn == INNI_BTN_SCROLL_FWD || btn == INNI_BTN_SCROLL_BACK) {
         if (total_rows > 0) {
-            int dir = (btn == Y1_BTN_SCROLL_FWD) ? 1 : -1;
+            int dir = (btn == INNI_BTN_SCROLL_FWD) ? 1 : -1;
             uint64_t tnow = cfg_now_ms();
-            bool smooth = y1_wheel_pads_is_enabled();
+            bool smooth = inni_wheel_pads_is_enabled();
             uint64_t fast_win_ms = 95;
             uint64_t elapsed_ms = tnow - g_scroll_last_ms;
             bool same_dir = dir == g_scroll_last_dir && g_scroll_last_ms != 0;
-            bool fast_by_velocity = smooth && y1_wheel_pads_is_fast_scroll();
+            bool fast_by_velocity = smooth && inni_wheel_pads_is_fast_scroll();
             if (!smooth && same_dir && elapsed_ms <= fast_win_ms)
                 g_scroll_fast_streak++;
             else if (!smooth)
@@ -4719,13 +4908,13 @@ static void handle_button(uint32_t btn)
                     cfg_abc_bucket(cfg_row_label(pg, g_item_sel), g_abc_label, sizeof(g_abc_label));
                     s_abc_div = 0;
                     s_abc_ignore_until_ms = tnow + 180;
-                    y1_wheel_pads_flush_pending();
+                    inni_wheel_pads_flush_pending();
                     return;
                 }
                 if (tnow < s_abc_ignore_until_ms)
                     return;
                 if (smooth) {
-                    int div = y1_wheel_pads_abc_step_divider();
+                    int div = inni_wheel_pads_abc_step_divider();
                     if (++s_abc_div < div) return;
                     s_abc_div = 0;
                 }
@@ -4758,17 +4947,17 @@ static void handle_button(uint32_t btn)
                 int next = g_item_sel + dir;
                 if (next < 0) {
                     next = allow_wrap ? (total_rows - 1) : 0;
-                    y1_sfx_play(allow_wrap ? Y1_SFX_WRAP : Y1_SFX_END);
+                    inni_sfx_play(allow_wrap ? INNI_SFX_WRAP : INNI_SFX_END);
                 } else if (next >= total_rows) {
                     next = allow_wrap ? 0 : (total_rows - 1);
-                    y1_sfx_play(allow_wrap ? Y1_SFX_WRAP : Y1_SFX_END);
+                    inni_sfx_play(allow_wrap ? INNI_SFX_WRAP : INNI_SFX_END);
                 } else {
-                    y1_sfx_play(Y1_SFX_CLICK);
+                    inni_sfx_play(INNI_SFX_CLICK);
                 }
                 g_item_sel = next;
             }
         }
-    } else if (btn == Y1_BTN_MENU) {
+    } else if (btn == INNI_BTN_MENU) {
         if (g_return_page >= 0) {
             g_active_page = g_return_page;
             g_return_page = -1;
@@ -4778,9 +4967,9 @@ static void handle_button(uint32_t btn)
         } else {
             g_active_page = -1;
         }
-        if (y1_a11y_reduce_motion()) { g_trans_x = 0.0f; gfx_crossfade_start(); }
+        if (inni_a11y_reduce_motion()) { g_trans_x = 0.0f; gfx_crossfade_start(); }
         else g_trans_x = -90.0f;
-    } else if (btn == Y1_BTN_SELECT) {
+    } else if (btn == INNI_BTN_SELECT) {
         if (page_locked) {
             const char *owner = pg->is_bt_page ? g_bt_ext_owner : g_wifi_ext_owner;
             char msg[128];
@@ -4816,7 +5005,7 @@ static void handle_button(uint32_t btn)
                 g_return_sel = g_item_sel;
                 g_return_scroll = g_item_scroll;
                 g_active_page = target_pg;
-                if (y1_a11y_reduce_motion()) { g_trans_x = 0.0f; gfx_crossfade_start(); }
+                if (inni_a11y_reduce_motion()) { g_trans_x = 0.0f; gfx_crossfade_start(); }
                 else g_trans_x = 90.0f;
                 g_item_sel = 0;
                 g_item_scroll = 0;
@@ -4831,27 +5020,27 @@ static void handle_button(uint32_t btn)
                 if (g_pages[g_active_page].is_bt_page) {
                     refresh_ext_radio_owners();
                     if (!g_bt_ext_owner[0])
-                        y1_bt_init();
+                        inni_bt_init();
                 }
                 if (g_pages[g_active_page].is_wifi_page) {
                     refresh_ext_radio_owners();
                     if (!g_wifi_ext_owner[0])
-                        y1_wifi_init();
+                        inni_wifi_init();
                 }
                 if (g_pages[g_active_page].is_debug_page)
                     refresh_debug_info();
             }
-        } else if (pg->is_applet_page && btn == Y1_BTN_SELECT) {
+        } else if (pg->is_applet_page && btn == INNI_BTN_SELECT) {
             int a_idx = g_item_sel;
             if (a_idx >= 0 && a_idx < g_applet_count) {
                 launch_applet(&g_applets[a_idx]);
             }
-        } else if (pg->is_modules_page && btn == Y1_BTN_SELECT) {
+        } else if (pg->is_modules_page && btn == INNI_BTN_SELECT) {
             int m_idx = g_item_sel;
             if (m_idx >= 0 && m_idx < mod_ui_count()) {
                 mod_ui_open(m_idx);
             }
-        } else if (pg->is_launch_page && btn == Y1_BTN_SELECT) {
+        } else if (pg->is_launch_page && btn == INNI_BTN_SELECT) {
             int l_idx = g_item_sel;
             if (l_idx >= 0 && l_idx < g_launch_count) {
                 pid_t run_pid = !g_boot_mode ? find_running_app_pid(g_switch_cur_name, sizeof(g_switch_cur_name)) : 0;
@@ -4886,17 +5075,17 @@ static void handle_button(uint32_t btn)
         } else if (pg->is_wifi_page) {
             int w_idx = g_item_sel - pg->num_items;
             if (w_idx >= 0 && w_idx < g_wifi_net_count) {
-                if (btn == Y1_BTN_RIGHT && g_wifi_nets[w_idx].saved) {
-                    y1_wifi_forget(g_wifi_nets[w_idx].ssid);
+                if (btn == INNI_BTN_RIGHT && g_wifi_nets[w_idx].saved) {
+                    inni_wifi_forget(g_wifi_nets[w_idx].ssid);
                     show_toast(TR_ID(STR_NETWORK_FORGOTTEN), 1200);
-                } else if (btn == Y1_BTN_LEFT && g_wifi_nets[w_idx].secured) {
+                } else if (btn == INNI_BTN_LEFT && g_wifi_nets[w_idx].secured) {
                     open_wifi_osk(g_wifi_nets[w_idx].ssid);
-                } else if (btn == Y1_BTN_SELECT) {
+                } else if (btn == INNI_BTN_SELECT) {
                     if (g_wifi_nets[w_idx].connected) {
-                        y1_wifi_disconnect();
+                        inni_wifi_disconnect();
                         show_toast(TR_ID(STR_DISCONNECTING), 1200);
                     } else if (!g_wifi_nets[w_idx].secured || g_wifi_nets[w_idx].saved) {
-                        y1_wifi_connect(g_wifi_nets[w_idx].ssid, NULL);
+                        inni_wifi_connect(g_wifi_nets[w_idx].ssid, NULL);
                         show_toast(TR_ID(STR_CONNECTING), 1500);
                     } else {
                         open_wifi_osk(g_wifi_nets[w_idx].ssid);
@@ -4906,26 +5095,26 @@ static void handle_button(uint32_t btn)
         } else if (pg->is_bt_page) {
             int d_idx = g_item_sel - pg->num_items;
             if (d_idx >= 0 && d_idx < g_bt_dev_count) {
-                if (btn == Y1_BTN_RIGHT && g_bt_devs[d_idx].paired) {
-                    y1_bt_forget_device(g_bt_devs[d_idx].bdaddr);
+                if (btn == INNI_BTN_RIGHT && g_bt_devs[d_idx].paired) {
+                    inni_bt_forget_device(g_bt_devs[d_idx].bdaddr);
                     show_toast(TR_ID(STR_DEVICE_FORGOTTEN), 1200);
-                } else if (btn == Y1_BTN_SELECT) {
+                } else if (btn == INNI_BTN_SELECT) {
                     if (g_bt_devs[d_idx].connected) {
-                        y1_bt_disconnect_device(g_bt_devs[d_idx].bdaddr);
+                        inni_bt_disconnect_device(g_bt_devs[d_idx].bdaddr);
                         show_toast(TR_ID(STR_DISCONNECTING), 1200);
                     } else {
-                        y1_bt_connect_device(g_bt_devs[d_idx].bdaddr);
+                        inni_bt_connect_device(g_bt_devs[d_idx].bdaddr);
                         show_toast(TR_ID(STR_CONNECTING), 1500);
                     }
                 }
             } else if (d_idx >= g_bt_dev_count && (d_idx - g_bt_dev_count) < g_ble_dev_count) {
                 int b_idx = d_idx - g_bt_dev_count;
-                if (btn == Y1_BTN_SELECT) {
+                if (btn == INNI_BTN_SELECT) {
                     if (g_ble_devs[b_idx].connected) {
-                        y1_bt_ble_disconnect(g_ble_devs[b_idx].bdaddr);
+                        inni_bt_ble_disconnect(g_ble_devs[b_idx].bdaddr);
                         show_toast(TR_ID(STR_DISCONNECTING), 1200);
                     } else {
-                        y1_bt_ble_connect(g_ble_devs[b_idx].bdaddr, g_ble_devs[b_idx].addr_type);
+                        inni_bt_ble_connect(g_ble_devs[b_idx].bdaddr, g_ble_devs[b_idx].addr_type);
                         show_toast(TR_ID(STR_CONNECTING), 1500);
                     }
                 }
@@ -4940,7 +5129,7 @@ static int cli_launch_bg(const char *exec_path, const char *log_name)
     if (strcmp(exec_path, "__ANDROID__") == 0) {
         printf("Rebooting to Android...\n");
         save_settings_conf();
-        y1_sys_reboot();
+        inni_sys_reboot();
         return 0;
     }
     if (access(exec_path, X_OK) != 0) {
@@ -5132,7 +5321,7 @@ static int cli_take_screenshot(const char *out_path)
         fflush(stdout);
     } else if (strcmp(out_path, "--zmodem") == 0 || strcmp(out_path, "-z") == 0) {
         char zname[64];
-        time_t now = (time_t)y1_rtc_get_time();
+        time_t now = (time_t)inni_rtc_get_time();
         struct tm *tm = localtime(&now);
         if (tm) {
             snprintf(zname, sizeof(zname), "shot_%04d%02d%02d_%02d%02d%02d.bmp",
@@ -5251,17 +5440,17 @@ static int run_configapp_cli(int argc, char **argv)
         }
         if (strcmp(k, "lang") == 0) g_cfg.lang = (v == 1) ? 1 : 0;
         else if (strcmp(k, "dark_mode") == 0) g_cfg.dark_mode = v ? 1 : 0;
-        else if (strcmp(k, "brightness_pct") == 0) { g_cfg.brightness_pct = (v < 1) ? 1 : (v > 100 ? 100 : v); y1_backlight_set_percent(g_cfg.brightness_pct); }
-        else if (strcmp(k, "eco_mode") == 0) { g_cfg.eco_mode = v ? 1 : 0; y1_fb_set_eco_mode(g_cfg.eco_mode != 0); }
-        else if (strcmp(k, "touch_scan") == 0) { g_cfg.touch_scan = v ? 1 : 0; y1_input_set_touch_scanning(g_cfg.touch_scan != 0); }
+        else if (strcmp(k, "brightness_pct") == 0) { g_cfg.brightness_pct = (v < 1) ? 1 : (v > 100 ? 100 : v); inni_backlight_set_percent(g_cfg.brightness_pct); }
+        else if (strcmp(k, "eco_mode") == 0) { g_cfg.eco_mode = v ? 1 : 0; inni_fb_set_eco_mode(g_cfg.eco_mode != 0); }
+        else if (strcmp(k, "touch_scan") == 0) { g_cfg.touch_scan = v ? 1 : 0; inni_input_set_touch_scanning(g_cfg.touch_scan != 0); }
         else if (strcmp(k, "vibrate_ms") == 0) g_cfg.vibrate_ms = (v < 5) ? 5 : (v > 100 ? 100 : v);
-        else if (strcmp(k, "cpu_mode") == 0) { g_cfg.cpu_mode = (v < -1) ? -1 : (v > 4 ? 4 : v); if (g_cfg.cpu_mode >= 0) y1_cpu_set_mode(g_cfg.cpu_mode); }
-        else if (strcmp(k, "dual_core") == 0) { g_cfg.dual_core = (v < 0) ? 0 : (v > 2 ? 2 : v); if (g_cfg.dual_core != 1) y1_cpu_set_dual_core(g_cfg.dual_core == 2); }
-        else if (strcmp(k, "screen_off_clamp") == 0) { g_cfg.screen_off_clamp = (v < 0) ? 0 : (v > 2 ? 2 : v); if (g_cfg.screen_off_clamp != 1) y1_cpu_set_screen_off_clamp(g_cfg.screen_off_clamp == 2); }
-        else if (strcmp(k, "usb_ipod_mode") == 0) { g_cfg.usb_ipod_mode = (v < 0) ? 0 : (v > 2 ? 2 : v); if (g_cfg.usb_ipod_mode != 1) y1_usb_set_ipod_mode(g_cfg.usb_ipod_mode == 2); }
-        else if (strcmp(k, "usb_perf_tune") == 0) { g_cfg.usb_perf_tune = v ? 1 : 0; if (y1_usb_is_storage_attached()) y1_usb_tune_performance(g_cfg.usb_perf_tune != 0); }
-        else if (strcmp(k, "debug_log") == 0) { g_cfg.debug_log = v ? 1 : 0; y1_log_set_enabled(g_cfg.debug_log != 0); }
-        else if (strcmp(k, "bt_codec") == 0) { g_cfg.bt_codec = (v < 0) ? 0 : (v > 2 ? 2 : v); y1_bt_set_active_device_codec(g_cfg.bt_codec); }
+        else if (strcmp(k, "cpu_mode") == 0) { g_cfg.cpu_mode = (v < -1) ? -1 : (v > 4 ? 4 : v); if (g_cfg.cpu_mode >= 0) inni_cpu_set_mode(g_cfg.cpu_mode); }
+        else if (strcmp(k, "dual_core") == 0) { g_cfg.dual_core = (v < 0) ? 0 : (v > 2 ? 2 : v); if (g_cfg.dual_core != 1) inni_cpu_set_dual_core(g_cfg.dual_core == 2); }
+        else if (strcmp(k, "screen_off_clamp") == 0) { g_cfg.screen_off_clamp = (v < 0) ? 0 : (v > 2 ? 2 : v); if (g_cfg.screen_off_clamp != 1) inni_cpu_set_screen_off_clamp(g_cfg.screen_off_clamp == 2); }
+        else if (strcmp(k, "usb_ipod_mode") == 0) { g_cfg.usb_ipod_mode = (v < 0) ? 0 : (v > 2 ? 2 : v); if (g_cfg.usb_ipod_mode != 1) inni_usb_set_ipod_mode(g_cfg.usb_ipod_mode == 2); }
+        else if (strcmp(k, "usb_perf_tune") == 0) { g_cfg.usb_perf_tune = v ? 1 : 0; if (inni_usb_is_storage_attached()) inni_usb_tune_performance(g_cfg.usb_perf_tune != 0); }
+        else if (strcmp(k, "debug_log") == 0) { g_cfg.debug_log = v ? 1 : 0; inni_log_set_enabled(g_cfg.debug_log != 0); }
+        else if (strcmp(k, "bt_codec") == 0) { g_cfg.bt_codec = (v < 0) ? 0 : (v > 2 ? 2 : v); inni_bt_set_active_device_codec(g_cfg.bt_codec); }
         else if (strcmp(k, "screenshot") == 0) g_cfg.screenshot = v ? 1 : 0;
         else { fprintf(stderr, "Unknown key: %s\n", k); return 1; }
         save_settings_conf();
@@ -5317,7 +5506,7 @@ static int run_configapp_cli(int argc, char **argv)
     if (strcmp(cmd, "adb") == 0 && argc >= 3) {
         const char *sub = argv[2];
         char cur_fn[64] = "";
-        if (y1_sysfs_read("/sys/class/android_usb/android0/functions", cur_fn, sizeof(cur_fn))) {
+        if (inni_sysfs_read("/sys/class/android_usb/android0/functions", cur_fn, sizeof(cur_fn))) {
             g_serial_active = (strstr(cur_fn, "acm") != NULL);
             g_adb_active = (strstr(cur_fn, "adb") != NULL);
         }
@@ -5334,18 +5523,18 @@ static int run_configapp_cli(int argc, char **argv)
             fprintf(stderr, "Bluetooth is controlled by %s (quit it first)\n", owner);
             return 1;
         }
-        y1_bt_init();
-        if (strcmp(sub, "on") == 0) y1_bt_set_enabled(true);
-        else if (strcmp(sub, "off") == 0) y1_bt_set_enabled(false);
-        else if (strcmp(sub, "rx") == 0) y1_bt_set_receiver_mode(true);
-        else if (strcmp(sub, "rx_off") == 0) y1_bt_set_receiver_mode(false);
-        else if (strcmp(sub, "scan") == 0) { y1_bt_start_scan(); y1_bt_ble_start_scan(); }
-        else if (strcmp(sub, "ble_scan") == 0) y1_bt_ble_start_scan();
-        else if (strcmp(sub, "ble_stop") == 0) y1_bt_ble_stop_scan();
-        else if (strcmp(sub, "vol") == 0 && argc >= 4) y1_bt_set_absolute_volume((uint8_t)atoi(argv[3]));
-        else if (strcmp(sub, "connected") == 0) printf("%d\n", y1_bt_get_connected_count());
-        else if (strcmp(sub, "disconnect") == 0) y1_bt_disconnect();
-        else if (strcmp(sub, "status") == 0) printf("%s\n", y1_bt_get_status_str());
+        inni_bt_init();
+        if (strcmp(sub, "on") == 0) inni_bt_set_enabled(true);
+        else if (strcmp(sub, "off") == 0) inni_bt_set_enabled(false);
+        else if (strcmp(sub, "rx") == 0) inni_bt_set_receiver_mode(true);
+        else if (strcmp(sub, "rx_off") == 0) inni_bt_set_receiver_mode(false);
+        else if (strcmp(sub, "scan") == 0) { inni_bt_start_scan(); inni_bt_ble_start_scan(); }
+        else if (strcmp(sub, "ble_scan") == 0) inni_bt_ble_start_scan();
+        else if (strcmp(sub, "ble_stop") == 0) inni_bt_ble_stop_scan();
+        else if (strcmp(sub, "vol") == 0 && argc >= 4) inni_bt_set_absolute_volume((uint8_t)atoi(argv[3]));
+        else if (strcmp(sub, "connected") == 0) printf("%d\n", inni_bt_get_connected_count());
+        else if (strcmp(sub, "disconnect") == 0) inni_bt_disconnect();
+        else if (strcmp(sub, "status") == 0) printf("%s\n", inni_bt_get_status_str());
         else { fprintf(stderr, "Unknown bt subcommand: %s\n", sub); return 1; }
         return 0;
     }
@@ -5356,15 +5545,15 @@ static int run_configapp_cli(int argc, char **argv)
             fprintf(stderr, "Wi-Fi is controlled by %s (quit it first)\n", owner);
             return 1;
         }
-        y1_wifi_init();
-        if (strcmp(sub, "on") == 0) y1_wifi_set_enabled(true);
-        else if (strcmp(sub, "off") == 0) y1_wifi_set_enabled(false);
-        else if (strcmp(sub, "scan") == 0) y1_wifi_start_scan();
-        else if (strcmp(sub, "disconnect") == 0) y1_wifi_disconnect();
-        else if (strcmp(sub, "connect") == 0 && argc >= 4) y1_wifi_connect(argv[3], argc >= 5 ? argv[4] : NULL);
+        inni_wifi_init();
+        if (strcmp(sub, "on") == 0) inni_wifi_set_enabled(true);
+        else if (strcmp(sub, "off") == 0) inni_wifi_set_enabled(false);
+        else if (strcmp(sub, "scan") == 0) inni_wifi_start_scan();
+        else if (strcmp(sub, "disconnect") == 0) inni_wifi_disconnect();
+        else if (strcmp(sub, "connect") == 0 && argc >= 4) inni_wifi_connect(argv[3], argc >= 5 ? argv[4] : NULL);
         else if (strcmp(sub, "status") == 0) {
-            char ip[32] = ""; y1_wifi_get_ip(ip, sizeof(ip));
-            printf("%s (IP: %s)\n", y1_wifi_get_status_str(), ip[0] ? ip : "None");
+            char ip[32] = ""; inni_wifi_get_ip(ip, sizeof(ip));
+            printf("%s (IP: %s)\n", inni_wifi_get_status_str(), ip[0] ? ip : "None");
         } else { fprintf(stderr, "Unknown wifi subcommand: %s\n", sub); return 1; }
         return 0;
     }
@@ -5400,19 +5589,19 @@ int main(int argc, char **argv)
     if (argc > 1 && !g_boot_mode)
         return run_configapp_cli(argc, argv);
 
-    y1_fb_init();
-    y1_input_set_touch_scanning(true);
-    y1_input_init();
+    inni_fb_init();
+    inni_input_set_touch_scanning(true);
+    inni_input_init();
     {
         /* Flush any residual key events from parent caller (e.g. MeUI) */
-        struct y1_input_event flush_ev;
-        while (y1_input_poll(&flush_ev, 0) > 0) {}
+        struct inni_input_event flush_ev;
+        while (inni_input_poll(&flush_ev, 0) > 0) {}
     }
 
     load_settings_conf();
     apply_all_settings();
-    if (g_cfg.smooth_wheel && y1_wheel_pads_available())
-        y1_wheel_pads_set_enabled(true);
+    if (g_cfg.smooth_wheel && inni_wheel_pads_available())
+        inni_wheel_pads_set_enabled(true);
 
     gfx_init();
     {
@@ -5423,12 +5612,12 @@ int main(int argc, char **argv)
             .draw_header = mod_host_draw_header,
         };
         mod_ui_init(&mh);
-        y1_mod_ensure_daemon();
-        y1_mod_init("configapp");
+        inni_mod_ensure_daemon();
+        inni_mod_init("configapp");
     }
-    g_cached_cpu_mhz = y1_cpu_get_freq_mhz();
-    g_cached_bat_pct = y1_battery_percent();
-    g_cached_bat_chg = y1_battery_is_charging();
+    g_cached_cpu_mhz = inni_cpu_get_freq_mhz();
+    g_cached_bat_pct = inni_battery_percent();
+    g_cached_bat_chg = inni_battery_is_charging();
     render_frame();
 
     struct timespec last_refresh;
@@ -5440,25 +5629,25 @@ int main(int argc, char **argv)
     bool dirty = true;
 
     while (!g_should_exit) {
-        if (y1_mod_is_screen_taken()) {
-            y1_mod_ack_takeover();
-            while (y1_mod_is_screen_taken() && !g_should_exit)
+        if (inni_mod_is_screen_taken()) {
+            inni_mod_ack_takeover();
+            while (inni_mod_is_screen_taken() && !g_should_exit)
                 usleep(40000);
-            struct y1_input_event fl;
-            while (y1_input_poll(&fl, 0) > 0) {}
+            struct inni_input_event fl;
+            while (inni_input_poll(&fl, 0) > 0) {}
             dirty = true;
             continue;
         }
         uint64_t tnow = cfg_now_ms();
-        if (y1_usb_is_storage_attached() && (tnow - last_usb_keep_ms >= 500)) {
+        if (inni_usb_is_storage_attached() && (tnow - last_usb_keep_ms >= 500)) {
             last_usb_keep_ms = tnow;
-            y1_usb_reattach_if_ejected();
+            inni_usb_reattach_if_ejected();
         }
         if (tnow - last_hw_ms >= 5000) {
             last_hw_ms = tnow;
-            int nc = y1_cpu_get_freq_mhz();
-            int nb = y1_battery_percent();
-            bool nchg = y1_battery_is_charging();
+            int nc = inni_cpu_get_freq_mhz();
+            int nb = inni_battery_percent();
+            bool nchg = inni_battery_is_charging();
             if (nc != g_cached_cpu_mhz || nb != g_cached_bat_pct || nchg != g_cached_bat_chg) {
                 g_cached_cpu_mhz = nc;
                 g_cached_bat_pct = nb;
@@ -5495,7 +5684,7 @@ int main(int argc, char **argv)
             uint64_t since_f = (tnow >= last_frame_start_ms) ? (tnow - last_frame_start_ms) : 16;
             wait_ms = (since_f < 12) ? (int)(12 - since_f) : 0;
         } else {
-            wait_ms = y1_usb_is_storage_attached() ? 500 : 2000;
+            wait_ms = inni_usb_is_storage_attached() ? 500 : 2000;
         }
         if (g_abc_active && g_abc_until_ms > tnow) {
             int rem = (int)(g_abc_until_ms - tnow);
@@ -5508,41 +5697,41 @@ int main(int argc, char **argv)
         if (last_activity_ms == 0)
             last_activity_ms = tnow;
 
-        struct y1_input_event ev;
-        if (y1_input_poll(&ev, wait_ms) > 0) {
+        struct inni_input_event ev;
+        if (inni_input_poll(&ev, wait_ms) > 0) {
             do {
-                if ((ev.value == 1 || ev.value == 2) && ev.button != Y1_BTN_NONE) {
+                if ((ev.value == 1 || ev.value == 2) && ev.button != INNI_BTN_NONE) {
                     if (cfg_screen_sleeping) {
-                        if (ev.button == Y1_BTN_SELECT) {
+                        if (ev.button == INNI_BTN_SELECT) {
                             cfg_screen_sleeping = false;
                             last_activity_ms = cfg_now_ms();
-                            y1_display_exit_early_suspend();
-                            y1_backlight_set_percent(g_cfg.brightness_pct);
+                            inni_display_exit_early_suspend();
+                            inni_backlight_set_percent(g_cfg.brightness_pct);
                             dirty = true;
                         }
                         continue;
                     }
                     last_activity_ms = cfg_now_ms();
-                    if (ev.button == Y1_BTN_SELECT || ev.button == Y1_BTN_MENU)
+                    if (ev.button == INNI_BTN_SELECT || ev.button == INNI_BTN_MENU)
                         g_abc_active = false;
                     handle_button(ev.button);
                     dirty = true;
                 }
-            } while (y1_input_poll(&ev, 0) > 0);
+            } while (inni_input_poll(&ev, 0) > 0);
         }
 
         tnow = cfg_now_ms();
         if (last_chg_poll_ms == 0 || tnow - last_chg_poll_ms >= 15000ULL) {
             last_chg_poll_ms = tnow;
-            y1_power_apply_charge_policy();
+            inni_power_apply_charge_policy();
         }
         if (!cfg_screen_sleeping && g_cfg.screen_timeout &&
-            !y1_usb_is_storage_attached() && (tnow - last_activity_ms) >= 60000ULL) {
+            !inni_usb_is_storage_attached() && (tnow - last_activity_ms) >= 60000ULL) {
             cfg_screen_sleeping = true;
-            y1_display_enter_early_suspend();
+            inni_display_enter_early_suspend();
         }
         if (g_abc_active) {
-            if (y1_wheel_pads_is_enabled() && y1_wheel_pads_read_mask() > 0) {
+            if (inni_wheel_pads_is_enabled() && inni_wheel_pads_read_mask() > 0) {
                 g_abc_until_ms = tnow + 500;
             } else if (tnow >= g_abc_until_ms) {
                 g_abc_active = false;
@@ -5563,7 +5752,7 @@ int main(int argc, char **argv)
         if (cfg_item_pill_update_all(tnow)) animating = true;
         if (cfg_sw_update_all(tnow)) animating = true;
         if (gfx_crossfade_active()) animating = true;
-        if (y1_a11y_reduce_motion()) {
+        if (inni_a11y_reduce_motion()) {
             g_trans_x = 0.0f;
             g_home_row_scroll_anim = (float)g_home_row_scroll;
             g_bg_blur_anim = target_blur;
@@ -5645,7 +5834,7 @@ int main(int argc, char **argv)
     stop_serial_terminal();
     save_settings_conf();
     gfx_shutdown();
-    y1_input_close();
-    y1_fb_close();
+    inni_input_close();
+    inni_fb_close();
     return 0;
 }

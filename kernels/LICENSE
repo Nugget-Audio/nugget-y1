@@ -1,0 +1,14 @@
+GNU GENERAL PUBLIC LICENSE
+Version 2, June 1991 (GPL-2.0-only)
+
+The files under kernels/ in this repository contain Linux kernel configurations,
+Device Tree sources (DTS), kernel patches, and Linux kernel platform/audio/USB
+drivers derived from the Linux kernel, Y1Linux, and Y2Linux.
+
+While the Nugget userspace, InniLib, MeUI, ConfigApp, initramfs, applets, and
+documentation are licensed under the MIT License (see top-level LICENSE), all
+Linux kernel code, drivers, patches, and Device Tree sources under kernels/ are
+licensed under the GNU General Public License version 2 (GPL-2.0-only) to
+maintain full compatibility with the upstream Linux kernel.
+
+Full license text: https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt

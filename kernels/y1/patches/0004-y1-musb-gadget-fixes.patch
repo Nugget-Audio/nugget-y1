@@ -1,0 +1,59 @@
+--- a/drivers/usb/musb/musb_gadget.c
++++ b/drivers/usb/musb/musb_gadget.c
+@@ -41,6 +41,9 @@
+ 	if (!is_dma_capable() || !musb_ep->dma)
+ 		return;
+ 
++	if (!request->request.length)
++		return;
++
+ 	/* Check if DMA engine can handle this request.
+ 	 * DMA code must reject the USB request explicitly.
+ 	 * Default behaviour is to map the request.
+@@ -86,7 +89,8 @@
+ {
+ 	struct musb_ep *musb_ep = request->ep;
+ 
+-	if (!is_buffer_mapped(request) || !musb_ep->dma)
++	(void)musb_ep;
++	if (!is_buffer_mapped(request))
+ 		return;
+ 
+ 	if (request->request.dma == DMA_ADDR_INVALID) {
+@@ -1177,11 +1181,23 @@
+ 	}
+ }
+ 
++/* Start a freshly queued request on an idle endpoint without flushing an
++ * already-ACKed OUT packet waiting in the RX FIFO. */
++static void musb_ep_start(struct musb *musb, struct musb_request *req)
++{
++	trace_musb_req_start(req);
++	musb_ep_select(musb->mregs, req->epnum);
++	if (req->tx)
++		txstate(musb, req);
++	else
++		rxstate(musb, req);
++}
++
+ static int musb_ep_restart_resume_work(struct musb *musb, void *data)
+ {
+ 	struct musb_request *req = data;
+ 
+-	musb_ep_restart(musb, req);
++	musb_ep_start(musb, req);
+ 
+ 	return 0;
+ }
+--- a/drivers/usb/musb/musbhsdma.c
++++ b/drivers/usb/musb/musbhsdma.c
+@@ -227,7 +227,8 @@
+ 	int offset;
+ 	u16 csr;
+ 
+-	if (channel->status == MUSB_DMA_STATUS_BUSY) {
++	if (channel->status == MUSB_DMA_STATUS_BUSY ||
++	    channel->status == MUSB_DMA_STATUS_BUS_ABORT) {
+ 		if (musb_channel->transmit) {
+ 			offset = musb->io.ep_offset(musb_channel->epnum,
+ 						MUSB_TXCSR);

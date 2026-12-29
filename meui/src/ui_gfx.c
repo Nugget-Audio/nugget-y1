@@ -1,5 +1,5 @@
 #include "ui_gfx.h"
-#include "liby1.h"
+#include "innilib.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -359,11 +359,11 @@ static const struct ui_palette k_pal_mono_hc = {
 
 static void update_active_palette(void)
 {
-    int hc = y1_a11y_high_contrast_mode();
-    if (hc == Y1_HC_LIGHT)      { g_pal = &k_pal_light_hc; return; }
-    else if (hc == Y1_HC_DARK)  { g_pal = &k_pal_dark_hc;  return; }
-    else if (hc == Y1_HC_AMBER) { g_pal = &k_pal_amber_hc; return; }
-    else if (hc == Y1_HC_MONO)  { g_pal = &k_pal_mono_hc;  return; }
+    int hc = inni_a11y_high_contrast_mode();
+    if (hc == INNI_HC_LIGHT)      { g_pal = &k_pal_light_hc; return; }
+    else if (hc == INNI_HC_DARK)  { g_pal = &k_pal_dark_hc;  return; }
+    else if (hc == INNI_HC_AMBER) { g_pal = &k_pal_amber_hc; return; }
+    else if (hc == INNI_HC_MONO)  { g_pal = &k_pal_mono_hc;  return; }
     if (g_wp_sharp && g_wp_blur) {
         const struct ui_palette *base = g_dark_enabled ? &k_pal_glass_dark : &k_pal_glass_light;
         g_dyn_pal = *base;
@@ -1129,7 +1129,7 @@ void gfx_clear(uint32_t color)
 
 void gfx_present(void)
 {
-    y1_fb_present_xrgb8888(fb);
+    inni_fb_present_xrgb8888(fb);
 }
 
 void gfx_fill_rect(int x, int y, int w, int h, uint32_t color)
@@ -1664,7 +1664,7 @@ static const struct glyph_entry *get_glyph(uint32_t cp, float size_px, enum ui_f
 int gfx_text_width(const char *utf8, float size_px, enum ui_font_weight weight)
 {
     if (!utf8 || !g_fonts[weight].loaded) return 0;
-    size_px *= y1_a11y_font_scale();
+    size_px *= inni_a11y_font_scale();
     int width = 0;
     const char *p = utf8;
     while (*p) {
@@ -1838,7 +1838,7 @@ void gfx_draw_text(int x, int y, const char *utf8, float size_px,
                    enum ui_font_weight weight, uint32_t color)
 {
     if (!utf8 || !g_fonts[weight].loaded) return;
-    size_px *= y1_a11y_font_scale();
+    size_px *= inni_a11y_font_scale();
     if (g_text_shadow && g_wp_sharp && g_wp_blur) {
         uint32_t sh_rgb = g_dark_enabled ? 0x00000000U : 0x00FFFFFFU;
         draw_text_pass(x + 1, y + 1, utf8, size_px, weight, sh_rgb | 0x90000000U);
@@ -1853,7 +1853,7 @@ void gfx_draw_text_ellipsize(int x, int y, int max_w, const char *utf8, float si
     int full_w = gfx_text_width(utf8, size_px, weight);
     if (full_w <= max_w) {
         gfx_draw_text(x, y, utf8, size_px, weight, color);
-        if (g_marquee_active && y1_a11y_button_shapes())
+        if (g_marquee_active && inni_a11y_button_shapes())
             gfx_fill_rect(x, y + (int)size_px + 2, full_w, 2, color);
         return;
     }
@@ -1862,10 +1862,10 @@ void gfx_draw_text_ellipsize(int x, int y, int max_w, const char *utf8, float si
         int overflow = full_w - max_w + 4;
         uint64_t elapsed = gfx_mnow_ms() - g_marquee_reset_ms;
         int scroll_px = 0;
-        if (y1_a11y_reduce_motion()) {
+        if (inni_a11y_reduce_motion()) {
             scroll_px = ((elapsed / 1800ULL) % 2ULL) ? overflow : 0;
         } else {
-            int spd = y1_a11y_marquee_speed_px();
+            int spd = inni_a11y_marquee_speed_px();
             uint64_t hold_ms = 550ULL;
             uint64_t pan_ms  = ((uint64_t)overflow * 1000ULL) / (uint64_t)spd;
             if (pan_ms < 350ULL) pan_ms = 350ULL;
@@ -1880,7 +1880,7 @@ void gfx_draw_text_ellipsize(int x, int y, int max_w, const char *utf8, float si
         g_clip_x0 = x < 0 ? 0 : x;
         g_clip_x1 = (x + max_w) > UI_W ? UI_W : (x + max_w);
         gfx_draw_text(x - scroll_px, y, utf8, size_px, weight, color);
-        if (y1_a11y_button_shapes())
+        if (inni_a11y_button_shapes())
             gfx_fill_rect(g_clip_x0, y + (int)size_px + 2, g_clip_x1 - g_clip_x0, 2, color);
         g_clip_x0 = prev_x0;
         g_clip_x1 = prev_x1;

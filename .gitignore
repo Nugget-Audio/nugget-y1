@@ -64,8 +64,25 @@ modules/builtins/*/history.csv
 modules/builtins/*/stats.json
 
 
-# Y2 repack staging & separated dist outputs
+# InniLib 2.0 build artifacts
+innilib/build/
+innilib/examples/hello_y1
+innilib/third_party/fdk-aac/lib/.neon_built
+innilib/third_party/fdk-aac/lib/*.la
+innilib/third_party/fdk-aac/lib/pkgconfig/
+
+# Nugget 6.18 Kernel build outputs & local source trees
+kernels/out/
+kernels/src/
+kernels/build/
+*.dtb
+
+# Compiled helper binaries
+tools/adbd
+
+# Y2 repack staging, QEMU workspace & separated dist outputs
 y2_repack/
+y2_qemu/
 dist/y1/
 dist/y2/
 

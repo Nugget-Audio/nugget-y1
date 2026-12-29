@@ -1,68 +1,73 @@
 🌐 [한국어](kr/POWER_MANAGEMENT.md) | **English**
 
-# Power Management: Innioasis Y1
+# Power Management (Nugget OS 3.0.0 — Linux 6.18.56 & InniLib 2.0)
 
-This document describes the power management mechanisms implemented in the Nugget Linux environment and `liby1` on the MediaTek MT6572 / MT6323 hardware platform.
+This document describes CPU frequency scaling, sleep/suspend states, battery fuel gauging, and charging control in **Nugget OS 3.0.0**.
 
 ---
 
-## 1. Kernel Suspend & Wakelock Architecture
+## 1. Nugget 6.18 Sleep & Suspend Architecture
 
-Downstream MediaTek kernel 3.4.67 uses Android `earlysuspend` and `wakelock` sysfs interfaces (`/sys/power/state`, `/sys/power/wake_lock`, `/sys/power/wake_unlock`).
-
-### 1.1 Display Early-Suspend vs. Full `mem` Suspend
+Unlike legacy Android 3.4.67 (`earlysuspend` / `/sys/power/wake_lock`), Nugget Kernels (Linux 6.18.56) use clean standard Linux power management:
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Active: rockbox_active locked, state="on"
-    Active --> EarlySuspend: y1_display_enter_early_suspend()
-    EarlySuspend --> MemSuspend: y1_power_set_idle_sleep(true)
-    MemSuspend --> Active: Wake IRQ + y1_power_set_idle_sleep(false) + y1_display_exit_early_suspend()
-    EarlySuspend --> Active: y1_display_exit_early_suspend()
+    [*] --> Active: Display ON, user CPU mode active
+    Active --> ScreenOffPlayback: inni_display_enter_early_suspend()\n(BL=0, FBIOBLANK, wheel sleep, 299MHz clamp)
+    ScreenOffPlayback --> RealSleep: inni_power_set_idle_sleep(true)\n("mem" / "freeze" -> /sys/power/state)
+    RealSleep --> Active: MT6323 PWRKEY EINT16 Wake IRQ\n+ inni_display_exit_early_suspend()
+    ScreenOffPlayback --> Active: User input / USB plug\n+ inni_display_exit_early_suspend()
 ```
 
-- **Early-Suspend (`y1_display_enter_early_suspend()`):**
-  - Acquires `"rockbox_active"` in `/sys/power/wake_lock` and writes `"mem\n"` to `/sys/power/state`.
-  - Because a userspace wakelock is held, kernel `earlysuspend` handlers power down the display controller, backlight, touch scan, and GPU without freezing userspace processes (used during screen-off audio playback).
-- **Full `mem` Suspend (`y1_power_set_idle_sleep(true)`):**
-  - Skipped if USB Mass Storage is attached (`y1_usb_is_storage_attached()`).
-  - Unlocks `"rockbox_active"` and `"y1play"` in `/sys/power/wake_unlock` and writes `"mem\n"` to `/sys/power/state`, allowing the kernel to enter `mem` suspend (RAM retention, userspace frozen) when audio DMA is idle.
-- **Resume (`y1_power_set_idle_sleep(false)` + `y1_display_exit_early_suspend()`):**
-  - Re-acquires `"rockbox_active"` in `/sys/power/wake_lock` and writes `"on\n"` to `/sys/power/state`.
-- **Startup State Reset (`y1_fb_init()`):**
-  - Acquires `"rockbox_active"` and writes `"on\n"` to `/sys/power/state` before `MTKFB_POWERON` so `CG_MMSYS1` display clocks always gate off cleanly on the next `early_suspend` / SPM Deep Idle transition, even if a prior app left `/sys/power/state` in `"mem"`.
-
-### 1.2 Audio Playback Wakelock & SPM Deep-Idle
-
-- `y1_audio_wake_lock(true)` / `y1_audio_wake_lock(false)` holds or releases `"y1play"` in `/sys/power/wake_lock` / `/sys/power/wake_unlock` so `mem` suspend is prevented while audio playback is active.
-- `y1_audio_set_deep_idle(false)` disables MT6572 SPM CPU powerdown while AFE DL1 DMA is running so DMA transfers are not interrupted; `y1_audio_set_deep_idle(true)` re-enables it when audio stops.
+- **Screen-Off Audio Playback (`inni_display_enter_early_suspend()`):**
+  - Sets backlight to `0`, blanks display via `FBIOBLANK` (`FB_BLANK_POWERDOWN`), disables 8-pad wheel polling and touch scanning, and applies screen-off CPU clamp (`299 MHz`) while keeping audio playback running smoothly.
+- **Real Linux Sleep (`inni_power_set_idle_sleep(true)`):**
+  - Triggered only when playback, FM, Transparency Mode, Recording, BT Receiver, and USB Mass Storage are all idle.
+  - Writes `"mem"` (fallback `"freeze"`) to `/sys/power/state` synchronously; the device wakes cleanly via the **MT6323 PWRKEY EINT16 hardware wakeup IRQ** (`y1_pmic_keys.c`, Center Select button).
+- **Tickless Idle (`CONFIG_NO_HZ_IDLE=y`, `CONFIG_HZ_100=y`):**
+  - Reduces timer wakeups during screen-off playback for ~26h battery life on Y1 at 299 MHz.
 
 ---
 
-## 2. CPU Frequency & Core Hotplug Control
+## 2. CPU Frequency Scaling & Strict Mode Enforcement
 
-### 2.1 Kernel Sysfs Interfaces
-- Frequency governor/speed: `/sys/devices/system/cpu/cpu0/cpufreq/` (`scaling_governor`, `scaling_setspeed`)
-- Core 1 hotplug: `/sys/devices/system/cpu/cpu1/online` (`0` = offline, `1` = online)
+### 2.1 Kernel Driver (`y1-cpufreq`)
+- Sysfs path: `/sys/devices/system/cpu/cpu0/cpufreq/`
+- MT6572 OPP table: `299000 494000 598000 747500 1001000 1196000 1300000` kHz
+- Governors: `userspace`, `powersave`, `ondemand`, `performance`, `conservative`, `schedutil`
 
-### 2.2 `liby1` CPU Modes (`enum y1_cpu_mode_id`)
+### 2.2 InniLib CPU Modes (`enum inni_cpu_mode_id`)
 
 | Mode | Constant | Behavior |
 | :--- | :--- | :--- |
-| Dynamic | `Y1_CPU_MODE_DYNAMIC` (`0`) | `ondemand` governor (390 MHz – 1001 MHz) |
-| Powersave | `Y1_CPU_MODE_POWERSAVE` (`1`) | Fixed 390 MHz (`userspace` governor, lowest 1.05 V OPP, no governor timer wakeups) |
-| Balanced | `Y1_CPU_MODE_BALANCED` (`2`) | Fixed 1001 MHz |
-| Performance | `Y1_CPU_MODE_PERFORMANCE` (`3`) | Fixed 1209 MHz |
-| Turbo | `Y1_CPU_MODE_TURBO` (`4`) | Fixed 1300 MHz |
+| Dynamic | `INNI_CPU_MODE_DYNAMIC` (`0`) | `ondemand` governor (`299 MHz` – `dynamic_max_mhz`, default `1001 MHz`) |
+| Powersave | `INNI_CPU_MODE_POWERSAVE` (`1`) | Strict `299 MHz` (`userspace` governor set before tightening `scaling_min_freq` / `scaling_max_freq` / `scaling_setspeed`) |
+| Balanced | `INNI_CPU_MODE_BALANCED` (`2`) | Fixed `1001 MHz` (`performance`) |
+| Performance | `INNI_CPU_MODE_PERFORMANCE` (`3`) | Fixed `1196 MHz` (`performance`) |
+| Turbo | `INNI_CPU_MODE_TURBO` (`4`) | Fixed `1300 MHz` (`performance`) |
 
-- `y1_cpu_set_dual_core(bool dual_core)` enables or offlines CPU1 via `/sys/devices/system/cpu/cpu1/online`.
-- `y1_cpu_set_screen_off_clamp(bool screen_off)` clamps CPU frequency and offlines CPU1 when the display is off.
-- `y1_cpu_boost_for_conversion(bool enable)` temporarily raises CPU frequency/cores during bulk database or artwork processing and restores the prior mode when disabled.
+### 2.3 Fixed-Frequency Guarantee (Nugget OS 3.0.0)
+- `inni_cpu.c` probes live sysfs (`scaling_governor` / `scaling_max_freq`) and `/mnt/sdcard/.system/configapp/settings.conf` whenever saving mode prior to `inni_cpu_set_screen_off_clamp()` or `inni_cpu_boost_for_conversion()`, ensuring a user-selected **299 MHz Powersave** mode is never overwritten with `ondemand` on screen wake or USB detach.
+- `meui` checks the user's `cpu_mode` preference before applying UI burst scaling; explicit fixed modes (`1..4`) are strictly preserved.
+- On kernels with `CONFIG_HOTPLUG_CPU=n`, `inni_cpu_set_dual_core(false)` pins workloads to CPU0 via `sched_setaffinity()` so CPU1 remains in WFI.
 
 ---
 
-## 3. Peripheral Power-Down When Idle
+## 3. Battery Fuel Gauge & Charger (`y1_battery.c`)
 
-- **Display Eco Mode:** `y1_fb_set_eco_mode(true)` writes `/proc/dispsys/eco_mode`.
-- **Touch Scanning:** `y1_input_set_touch_scanning(false)` disables touch-wheel scanning via `/proc/tpd_keys_enable`.
-- **Audio Analog Stage:** Closing `/dev/eac` (`y1_audio_close()`) powers down the MT6323 headphone amplifier and DAC bias after draining settling samples.
+- Exposes `/sys/class/power_supply/battery` (`capacity`, `voltage_now`, `status`, `fast_charge`, `charge_enable`) and `/sys/class/power_supply/usb` (`online`).
+- Uses 4× oversampled MT6323 AUXADC ch7 (`BATSNS`), IR-drop compensation (`180 mV` @ 450 mA, `280 mV` @ 800 mA), EMA smoothing, and monotonic rate-limited SOC so battery percentage never jumps on plug/unplug.
+- `inni_power_set_fast_charge(bool)` toggles 450 mA vs 800 mA charging; `inni_power_set_charge_limit(pct)` halts charging at the configured threshold with 5% hysteresis.
+
+---
+
+## 4. Watchdog & Crash Telemetry
+
+- Hardware watchdog (`mtk-wdt`, 15 s timeout) prevents silent lockups.
+- `CONFIG_PANIC_TIMEOUT=5` + `CONFIG_PSTORE_RAM` (`ramoops@9de00000`, 1 MB) automatically reboots on kernel panic and preserves logs in `/sys/fs/pstore/`.
+
+---
+
+## 5. Legacy Linux 3.4.67 Fallback
+
+On legacy 3.4 kernels (`!inni_kernel_is_nugget()`), InniLib automatically falls back to Android `/sys/power/wake_lock`, `/sys/power/autosleep`, `/sys/power/dpidle_state`, and `/sys/devices/platform/mt-pmic/pmic_access`.

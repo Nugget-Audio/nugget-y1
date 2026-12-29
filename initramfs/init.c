@@ -601,6 +601,9 @@ static void global_hotkey_monitor(void)
         /* 10-second continuous Play/Pause hold -> Hard Power Off regardless of software */
         if (play_held && (hotkey_monotonic_ms() - play_press_ms >= 10000ULL)) {
             write_sysfs("/sys/class/timed_output/vibrator/enable", "60\n");
+            write_sysfs("/sys/class/leds/vibrator/brightness", "1\n");
+            write_sysfs("/sys/class/backlight/y1-backlight/brightness", "0\n");
+            write_sysfs("/sys/class/backlight/y2-backlight/brightness", "0\n");
             write_sysfs("/sys/class/leds/lcd-backlight/brightness", "0\n");
             sync();
             reboot(RB_POWER_OFF);
@@ -1883,6 +1886,14 @@ static void mount_storage_at_boot(int verbose)
             (void)!symlink("/mnt/sdcard", "/sdcard");
 
             link_sdcard_to_root();
+
+            /* Bring up loopback interface (needed by adbd) and activate MT6572/MT6627 CONSYS
+             * now that /mnt/sdcard/.system/firmware is mounted so hci0/wlan0 are ready. */
+            (void)!system("ip link set lo up 2>/dev/null || ifconfig lo 127.0.0.1 up 2>/dev/null");
+            if (access("/sys/class/bluetooth/hci0", F_OK) != 0 &&
+                access("/sys/devices/platform/soc/18070000.consys/activate", W_OK) == 0) {
+                write_sysfs("/sys/devices/platform/soc/18070000.consys/activate", "1\n");
+            }
         }
     }
 
@@ -3317,20 +3328,34 @@ static void run_fallback_text_menu(int event_fds[16])
                                 /* If PC clicked Eject, keep the USB LUN attached (do not unmount). */
                                 if (fb_lun0) {
                                     char lbuf[128] = {0};
-                                    int lfd = open("/sys/class/android_usb/android0/f_mass_storage/lun0/file", O_RDONLY);
-                                    if (lfd < 0)
-                                        lfd = open("/sys/class/android_usb/android0/f_mass_storage/lun/file", O_RDONLY);
+                                    int is_cfgfs = (access("/sys/class/android_usb/android0/enable", F_OK) != 0);
+                                    int lfd = -1;
+                                    if (is_cfgfs) {
+                                        lfd = open("/sys/kernel/config/usb_gadget/nugget/functions/mass_storage.usb0/lun.0/file", O_RDONLY);
+                                    } else {
+                                        lfd = open("/sys/class/android_usb/android0/f_mass_storage/lun0/file", O_RDONLY);
+                                        if (lfd < 0)
+                                            lfd = open("/sys/class/android_usb/android0/f_mass_storage/lun/file", O_RDONLY);
+                                    }
                                     if (lfd >= 0) {
                                         ssize_t lr = read(lfd, lbuf, sizeof(lbuf) - 1);
                                         close(lfd);
                                         if (lr <= 0 || lbuf[0] == '\n' || lbuf[0] == '\0') {
                                             char rebuf[140];
                                             snprintf(rebuf, sizeof(rebuf), "%s\n", fb_lun0);
-                                            write_sysfs("/sys/class/android_usb/android0/f_mass_storage/lun0/file", rebuf);
-                                            write_sysfs("/sys/class/android_usb/android0/f_mass_storage/lun/file", rebuf);
-                                            if (active_ext_dev[0] && access(active_ext_dev, F_OK) == 0) {
-                                                snprintf(rebuf, sizeof(rebuf), "%s\n", active_ext_dev);
-                                                write_sysfs("/sys/class/android_usb/android0/f_mass_storage/lun1/file", rebuf);
+                                            if (is_cfgfs) {
+                                                write_sysfs("/sys/kernel/config/usb_gadget/nugget/functions/mass_storage.usb0/lun.0/file", rebuf);
+                                                if (active_ext_dev[0] && access(active_ext_dev, F_OK) == 0) {
+                                                    snprintf(rebuf, sizeof(rebuf), "%s\n", active_ext_dev);
+                                                    write_sysfs("/sys/kernel/config/usb_gadget/nugget/functions/mass_storage.usb0/lun.1/file", rebuf);
+                                                }
+                                            } else {
+                                                write_sysfs("/sys/class/android_usb/android0/f_mass_storage/lun0/file", rebuf);
+                                                write_sysfs("/sys/class/android_usb/android0/f_mass_storage/lun/file", rebuf);
+                                                if (active_ext_dev[0] && access(active_ext_dev, F_OK) == 0) {
+                                                    snprintf(rebuf, sizeof(rebuf), "%s\n", active_ext_dev);
+                                                    write_sysfs("/sys/class/android_usb/android0/f_mass_storage/lun1/file", rebuf);
+                                                }
                                             }
                                         }
                                     }
@@ -3362,24 +3387,62 @@ static void run_fallback_text_menu(int event_fds[16])
                                     }
                                 }
                             }
-                            write_sysfs("/sys/class/android_usb/android0/f_mass_storage/lun0/file", "\n");
-                            write_sysfs("/sys/class/android_usb/android0/f_mass_storage/lun/file", "\n");
-                            write_sysfs("/sys/class/android_usb/android0/f_mass_storage/lun1/file", "\n");
-                            write_sysfs("/sys/class/android_usb/android0/f_mass_storage/bicr", "0\n");
-                            write_sysfs("/sys/class/android_usb/android0/enable", "0\n");
+                            if (access("/sys/class/android_usb/android0/enable", F_OK) == 0) {
+                                write_sysfs("/sys/class/android_usb/android0/f_mass_storage/lun0/file", "\n");
+                                write_sysfs("/sys/class/android_usb/android0/f_mass_storage/lun/file", "\n");
+                                write_sysfs("/sys/class/android_usb/android0/f_mass_storage/lun1/file", "\n");
+                                write_sysfs("/sys/class/android_usb/android0/f_mass_storage/bicr", "0\n");
+                                write_sysfs("/sys/class/android_usb/android0/enable", "0\n");
+                            } else {
+                                write_sysfs("/sys/kernel/config/usb_gadget/nugget/functions/mass_storage.usb0/lun.0/file", "\n");
+                                write_sysfs("/sys/kernel/config/usb_gadget/nugget/functions/mass_storage.usb0/lun.1/file", "\n");
+                                write_sysfs("/sys/kernel/config/usb_gadget/nugget/UDC", "\n");
+                            }
                             sync();
                         } else if (sel == 1) {
                             /* Serial Console */
                             unlink("/tmp/exit_terminal");
-                            write_sysfs("/sys/class/android_usb/android0/enable", "0\n");
-                            write_sysfs("/sys/class/android_usb/android0/idVendor", "0e8d\n");
-                            write_sysfs("/sys/class/android_usb/android0/idProduct", "2007\n");
-                            write_sysfs("/sys/class/android_usb/android0/f_acm/instances", "2\n");
-                            write_sysfs("/sys/class/android_usb/android0/functions", "acm\n");
-                            write_sysfs("/sys/class/android_usb/android0/bDeviceClass", "0\n");
-                            write_sysfs("/sys/class/android_usb/android0/bDeviceSubClass", "0\n");
-                            write_sysfs("/sys/class/android_usb/android0/bDeviceProtocol", "0\n");
-                            write_sysfs("/sys/class/android_usb/android0/enable", "1\n");
+                            if (access("/sys/class/android_usb/android0/enable", F_OK) == 0) {
+                                write_sysfs("/sys/class/android_usb/android0/enable", "0\n");
+                                write_sysfs("/sys/class/android_usb/android0/idVendor", "0e8d\n");
+                                write_sysfs("/sys/class/android_usb/android0/idProduct", "2007\n");
+                                write_sysfs("/sys/class/android_usb/android0/f_acm/instances", "2\n");
+                                write_sysfs("/sys/class/android_usb/android0/functions", "acm\n");
+                                write_sysfs("/sys/class/android_usb/android0/bDeviceClass", "0\n");
+                                write_sysfs("/sys/class/android_usb/android0/bDeviceSubClass", "0\n");
+                                write_sysfs("/sys/class/android_usb/android0/bDeviceProtocol", "0\n");
+                                write_sysfs("/sys/class/android_usb/android0/enable", "1\n");
+                            } else {
+                                mkdir("/sys/kernel/config", 0755);
+                                (void)mount("configfs", "/sys/kernel/config", "configfs", 0, NULL);
+                                mkdir("/sys/kernel/config/usb_gadget/nugget", 0755);
+                                write_sysfs("/sys/kernel/config/usb_gadget/nugget/UDC", "\n");
+                                unlink("/sys/kernel/config/usb_gadget/nugget/configs/c.1/mass_storage.usb0");
+                                unlink("/sys/kernel/config/usb_gadget/nugget/configs/c.1/acm.usb0");
+                                mkdir("/sys/kernel/config/usb_gadget/nugget/strings", 0755);
+                                mkdir("/sys/kernel/config/usb_gadget/nugget/strings/0x409", 0755);
+                                mkdir("/sys/kernel/config/usb_gadget/nugget/configs", 0755);
+                                mkdir("/sys/kernel/config/usb_gadget/nugget/configs/c.1", 0755);
+                                mkdir("/sys/kernel/config/usb_gadget/nugget/functions", 0755);
+                                mkdir("/sys/kernel/config/usb_gadget/nugget/functions/acm.usb0", 0755);
+                                write_sysfs("/sys/kernel/config/usb_gadget/nugget/idVendor", "0x0e8d\n");
+                                write_sysfs("/sys/kernel/config/usb_gadget/nugget/idProduct", "0x2007\n");
+                                (void)!symlink("/sys/kernel/config/usb_gadget/nugget/functions/acm.usb0",
+                                               "/sys/kernel/config/usb_gadget/nugget/configs/c.1/acm.usb0");
+                                DIR *ud = opendir("/sys/class/udc");
+                                if (ud) {
+                                    struct dirent *de;
+                                    while ((de = readdir(ud)) != NULL) {
+                                        if (de->d_name[0] != '.') {
+                                            char ubuf[140];
+                                            snprintf(ubuf, sizeof(ubuf), "%s\n", de->d_name);
+                                            write_sysfs("/sys/kernel/config/usb_gadget/nugget/UDC", ubuf);
+                                            break;
+                                        }
+                                    }
+                                    closedir(ud);
+                                }
+                            }
 
                             if (bpp == 32) {
                                 for (int y = 0; y < h; y++) {
@@ -3414,6 +3477,8 @@ static void run_fallback_text_menu(int event_fds[16])
                             }
                             unlink("/tmp/exit_terminal");
                             write_sysfs("/sys/class/android_usb/android0/enable", "0\n");
+                            write_sysfs("/sys/kernel/config/usb_gadget/nugget/UDC", "\n");
+                            unlink("/sys/kernel/config/usb_gadget/nugget/configs/c.1/acm.usb0");
                         } else if (sel == 2) {
                             /* Shut Down */
                             munmap(fb, map_len);
@@ -3577,10 +3642,16 @@ static void remount_sdcard_after_usb(void)
         return;
 
     /* Detach mass-storage LUNs first so f_mass_storage releases the block device */
-    write_sysfs("/sys/class/android_usb/android0/f_mass_storage/lun0/file", "\n");
-    write_sysfs("/sys/class/android_usb/android0/f_mass_storage/lun/file", "\n");
-    write_sysfs("/sys/class/android_usb/android0/f_mass_storage/lun1/file", "\n");
-    write_sysfs("/sys/class/android_usb/android0/enable", "0\n");
+    if (access("/sys/class/android_usb/android0/enable", F_OK) == 0) {
+        write_sysfs("/sys/class/android_usb/android0/f_mass_storage/lun0/file", "\n");
+        write_sysfs("/sys/class/android_usb/android0/f_mass_storage/lun/file", "\n");
+        write_sysfs("/sys/class/android_usb/android0/f_mass_storage/lun1/file", "\n");
+        write_sysfs("/sys/class/android_usb/android0/enable", "0\n");
+    } else {
+        write_sysfs("/sys/kernel/config/usb_gadget/nugget/functions/mass_storage.usb0/lun.0/file", "\n");
+        write_sysfs("/sys/kernel/config/usb_gadget/nugget/functions/mass_storage.usb0/lun.1/file", "\n");
+        write_sysfs("/sys/kernel/config/usb_gadget/nugget/UDC", "\n");
+    }
     usleep(300000);
     sync();
 
@@ -3842,12 +3913,72 @@ static void start_play_shutdown_watchdog(void)
     log_line("Hardware 10s Play/Pause power-off watchdog started.\n");
 }
 
+
+static void init_set_backlight_raw(int val_0_255)
+{
+    if (val_0_255 < 0) val_0_255 = 0;
+    if (val_0_255 > 255) val_0_255 = 255;
+    static const char *const dirs[] = {
+        "/sys/class/backlight/y1-backlight",
+        "/sys/class/backlight/y2-backlight",
+        "/sys/class/backlight/backlight",
+        "/sys/class/leds/lcd-backlight",
+        NULL
+    };
+    for (int i = 0; dirs[i]; i++) {
+        char bpath[128], mpath[128], vbuf[16];
+        snprintf(bpath, sizeof(bpath), "%s/brightness", dirs[i]);
+        if (access(bpath, W_OK) != 0)
+            continue;
+        snprintf(mpath, sizeof(mpath), "%s/max_brightness", dirs[i]);
+        int max_hw = 255;
+        char mbuf[16];
+        if (read_text_file(mpath, mbuf, sizeof(mbuf))) {
+            int mv = atoi(mbuf);
+            if (mv > 0) max_hw = mv;
+        }
+        int hw_val = (max_hw == 255) ? val_0_255 : ((val_0_255 * max_hw + 127) / 255);
+        if (val_0_255 > 0 && hw_val == 0) hw_val = 1;
+        snprintf(vbuf, sizeof(vbuf), "%d\n", hw_val);
+        write_sysfs(bpath, vbuf);
+        return;
+    }
+}
+
+static int is_udc_attached(void)
+{
+    DIR *ud = opendir("/sys/class/udc");
+    if (!ud)
+        return 0;
+    struct dirent *de;
+    char path[256], st[32];
+    int attached = 0;
+    while ((de = readdir(ud)) != NULL) {
+        if (de->d_name[0] == '.')
+            continue;
+        snprintf(path, sizeof(path), "/sys/class/udc/%s/state", de->d_name);
+        if (read_text_file(path, st, sizeof(st))) {
+            /* Only active host enumeration counts as attached; MUSB transitions
+             * to "suspended" on unplug when PHY session is forced valid. */
+            if (strncmp(st, "configured", 10) == 0 ||
+                strncmp(st, "addressed", 9) == 0) {
+                attached = 1;
+                break;
+            }
+        }
+    }
+    closedir(ud);
+    return attached;
+}
+
 static int is_usb_power_online(void)
 {
     char buf[16];
-    if (read_text_file("/sys/class/power_supply/usb/online", buf, sizeof(buf)) && atoi(buf) > 0)
-        return 1;
-    return 0;
+    if (read_text_file("/sys/class/power_supply/usb/online", buf, sizeof(buf)))
+        return atoi(buf) > 0 ? 1 : 0;
+    if (read_text_file("/sys/class/power_supply/y2-usb-presence/online", buf, sizeof(buf)))
+        return atoi(buf) > 0 ? 1 : 0;
+    return is_udc_attached();
 }
 
 static int is_ipod_usb_mode_enabled(void)
@@ -4037,6 +4168,158 @@ static void ensure_ipod_device_files(void)
     }
 }
 
+static void setup_usb_gadget_configfs(const char *sd_dev, const char *ext_dev, int ipod_mode)
+{
+    if (access("/sys/kernel/config/usb_gadget", F_OK) != 0) {
+        mkdir("/sys/kernel/config", 0755);
+        (void)mount("configfs", "/sys/kernel/config", "configfs", 0, NULL);
+    }
+
+    char udc[128] = "";
+    DIR *ud = opendir("/sys/class/udc");
+    if (ud) {
+        struct dirent *de;
+        while ((de = readdir(ud)) != NULL) {
+            if (de->d_name[0] != '.') {
+                snprintf(udc, sizeof(udc), "%s", de->d_name);
+                break;
+            }
+        }
+        closedir(ud);
+    }
+    if (!udc[0]) {
+        log_line("[usb-cfgfs] ERROR: No UDC found in /sys/class/udc\n");
+        return;
+    }
+
+    const char *g = "/sys/kernel/config/usb_gadget/nugget";
+    mkdir(g, 0755);
+    write_sysfs("/sys/kernel/config/usb_gadget/nugget/UDC", "\n");
+    unlink("/sys/kernel/config/usb_gadget/nugget/configs/c.1/mass_storage.usb0");
+    unlink("/sys/kernel/config/usb_gadget/nugget/configs/c.1/acm.usb0");
+
+    mkdir("/sys/kernel/config/usb_gadget/nugget/strings", 0755);
+    mkdir("/sys/kernel/config/usb_gadget/nugget/strings/0x409", 0755);
+    mkdir("/sys/kernel/config/usb_gadget/nugget/configs", 0755);
+    mkdir("/sys/kernel/config/usb_gadget/nugget/configs/c.1", 0755);
+    mkdir("/sys/kernel/config/usb_gadget/nugget/configs/c.1/strings", 0755);
+    mkdir("/sys/kernel/config/usb_gadget/nugget/configs/c.1/strings/0x409", 0755);
+    mkdir("/sys/kernel/config/usb_gadget/nugget/functions", 0755);
+    mkdir("/sys/kernel/config/usb_gadget/nugget/functions/mass_storage.usb0", 0755);
+
+    write_sysfs("/sys/kernel/config/usb_gadget/nugget/bcdUSB", "0x0200\n");
+    write_sysfs("/sys/kernel/config/usb_gadget/nugget/bDeviceClass", "0x00\n");
+    write_sysfs("/sys/kernel/config/usb_gadget/nugget/bDeviceSubClass", "0x00\n");
+    write_sysfs("/sys/kernel/config/usb_gadget/nugget/bDeviceProtocol", "0x00\n");
+    write_sysfs("/sys/kernel/config/usb_gadget/nugget/configs/c.1/MaxPower", "500\n");
+
+    const char *inq = "Innioasis Y1 Player     0100";
+    if (ipod_mode) {
+        char serial_buf[48];
+        char dev_serial[32] = "8K7289LAV9K";
+        read_ipod_usb_serial(serial_buf, sizeof(serial_buf));
+        /* Strip trailing newline for VPD proc command */
+        char guid_clean[48];
+        snprintf(guid_clean, sizeof(guid_clean), "%s", serial_buf);
+        size_t gl = strlen(guid_clean);
+        while (gl > 0 && (guid_clean[gl - 1] == '\n' || guid_clean[gl - 1] == '\r'))
+            guid_clean[--gl] = '\0';
+        FILE *sfp = fopen("/mnt/sdcard/iPod_Control/Device/SysInfo", "r");
+        if (sfp) {
+            char sline[256];
+            while (fgets(sline, sizeof(sline), sfp)) {
+                if (strncmp(sline, "pszSerialNumber:", 16) == 0) {
+                    const char *p = sline + 16;
+                    while (*p == ' ' || *p == '\t') p++;
+                    size_t n = 0;
+                    while (n + 1 < sizeof(dev_serial) &&
+                           ((p[n] >= '0' && p[n] <= '9') ||
+                            (p[n] >= 'A' && p[n] <= 'Z') ||
+                            (p[n] >= 'a' && p[n] <= 'z'))) {
+                        dev_serial[n] = p[n];
+                        n++;
+                    }
+                    if (n > 0) dev_serial[n] = '\0';
+                    break;
+                }
+            }
+            fclose(sfp);
+        }
+        if (access("/proc/y1_ipod_vpd", W_OK) == 0) {
+            char vpd_cmd[96];
+            snprintf(vpd_cmd, sizeof(vpd_cmd), "on %s %s\n", dev_serial, guid_clean);
+            write_sysfs("/proc/y1_ipod_vpd", vpd_cmd);
+        }
+        write_sysfs("/sys/kernel/config/usb_gadget/nugget/idVendor", "0x05ac\n");
+        write_sysfs("/sys/kernel/config/usb_gadget/nugget/idProduct", "0x1209\n");
+        write_sysfs("/sys/kernel/config/usb_gadget/nugget/bcdDevice", "0x0002\n");
+        write_sysfs("/sys/kernel/config/usb_gadget/nugget/strings/0x409/manufacturer", "Apple\n");
+        write_sysfs("/sys/kernel/config/usb_gadget/nugget/strings/0x409/product", "iPod\n");
+        write_sysfs("/sys/kernel/config/usb_gadget/nugget/strings/0x409/serialnumber", serial_buf);
+        write_sysfs("/sys/kernel/config/usb_gadget/nugget/configs/c.1/strings/0x409/configuration", "iPod Mass Storage\n");
+        inq = "Apple   iPod            1.62";
+    } else {
+        if (access("/proc/y1_ipod_vpd", W_OK) == 0)
+            write_sysfs("/proc/y1_ipod_vpd", "off\n");
+        write_sysfs("/sys/kernel/config/usb_gadget/nugget/idVendor", "0x0e8d\n");
+        write_sysfs("/sys/kernel/config/usb_gadget/nugget/idProduct", "0x0001\n");
+        write_sysfs("/sys/kernel/config/usb_gadget/nugget/bcdDevice", "0x0100\n");
+        write_sysfs("/sys/kernel/config/usb_gadget/nugget/strings/0x409/manufacturer", "Innioasis\n");
+        write_sysfs("/sys/kernel/config/usb_gadget/nugget/strings/0x409/product", "Innioasis Player\n");
+        write_sysfs("/sys/kernel/config/usb_gadget/nugget/strings/0x409/serialnumber", "0123456789ABCDEF\n");
+        write_sysfs("/sys/kernel/config/usb_gadget/nugget/configs/c.1/strings/0x409/configuration", "Mass Storage\n");
+    }
+
+    const char *target_lun0 = NULL;
+    if (access("/dev/block/mmcblk1", F_OK) == 0) target_lun0 = "/dev/block/mmcblk1";
+    else if (access("/dev/mmcblk1", F_OK) == 0) target_lun0 = "/dev/mmcblk1";
+    else if (sd_dev && access(sd_dev, F_OK) == 0) target_lun0 = sd_dev;
+    else if (access("/dev/block/mmcblk1p1", F_OK) == 0) target_lun0 = "/dev/block/mmcblk1p1";
+    else if (access("/dev/mmcblk1p1", F_OK) == 0) target_lun0 = "/dev/mmcblk1p1";
+
+    write_sysfs("/sys/kernel/config/usb_gadget/nugget/functions/mass_storage.usb0/stall", "0\n");
+    write_sysfs("/sys/kernel/config/usb_gadget/nugget/functions/mass_storage.usb0/lun.0/cdrom", "0\n");
+    write_sysfs("/sys/kernel/config/usb_gadget/nugget/functions/mass_storage.usb0/lun.0/removable", "1\n");
+    write_sysfs("/sys/kernel/config/usb_gadget/nugget/functions/mass_storage.usb0/lun.0/ro", "0\n");
+    write_sysfs("/sys/kernel/config/usb_gadget/nugget/functions/mass_storage.usb0/lun.0/nofua", "1\n");
+    {
+        int ifd = open("/sys/kernel/config/usb_gadget/nugget/functions/mass_storage.usb0/lun.0/inquiry_string", O_WRONLY | O_CLOEXEC);
+        if (ifd >= 0) {
+            size_t il = strlen(inq);
+            if (il > 28) il = 28;
+            (void)!write(ifd, inq, il);
+            close(ifd);
+        }
+    }
+    if (target_lun0) {
+        char fbuf[128];
+        snprintf(fbuf, sizeof(fbuf), "%s\n", target_lun0);
+        write_sysfs("/sys/kernel/config/usb_gadget/nugget/functions/mass_storage.usb0/lun.0/file", fbuf);
+    }
+
+    if (!ipod_mode && ext_dev && access(ext_dev, F_OK) == 0) {
+        char ebuf[128];
+        snprintf(ebuf, sizeof(ebuf), "%s\n", ext_dev);
+        mkdir("/sys/kernel/config/usb_gadget/nugget/functions/mass_storage.usb0/lun.1", 0755);
+        write_sysfs("/sys/kernel/config/usb_gadget/nugget/functions/mass_storage.usb0/lun.1/cdrom", "0\n");
+        write_sysfs("/sys/kernel/config/usb_gadget/nugget/functions/mass_storage.usb0/lun.1/removable", "1\n");
+        write_sysfs("/sys/kernel/config/usb_gadget/nugget/functions/mass_storage.usb0/lun.1/ro", "0\n");
+        write_sysfs("/sys/kernel/config/usb_gadget/nugget/functions/mass_storage.usb0/lun.1/nofua", "1\n");
+        write_sysfs("/sys/kernel/config/usb_gadget/nugget/functions/mass_storage.usb0/lun.1/file", ebuf);
+    } else {
+        write_sysfs("/sys/kernel/config/usb_gadget/nugget/functions/mass_storage.usb0/lun.1/file", "\n");
+        rmdir("/sys/kernel/config/usb_gadget/nugget/functions/mass_storage.usb0/lun.1");
+    }
+
+    (void)symlink("/sys/kernel/config/usb_gadget/nugget/functions/mass_storage.usb0",
+                  "/sys/kernel/config/usb_gadget/nugget/configs/c.1/mass_storage.usb0");
+
+    char ubuf[140];
+    snprintf(ubuf, sizeof(ubuf), "%s\n", udc);
+    write_sysfs("/sys/kernel/config/usb_gadget/nugget/UDC", ubuf);
+    log_line("[usb-cfgfs] Bound ConfigFS USB Mass Storage gadget.\n");
+}
+
 static void setup_usb_gadget(const char *sd_dev, const char *ext_dev, int allow_ipod)
 {
     log_line("Configuring USB Mass Storage gadget for PC access...\n");
@@ -4049,6 +4332,11 @@ static void setup_usb_gadget(const char *sd_dev, const char *ext_dev, int allow_
         }
     }
     sync();
+
+    if (access("/sys/class/android_usb/android0/enable", F_OK) != 0) {
+        setup_usb_gadget_configfs(sd_dev, ext_dev, ipod_mode);
+        return;
+    }
 
     /* 1. Disable gadget while reconfiguring */
     write_sysfs("/sys/class/android_usb/android0/enable", "0\n");
@@ -4590,7 +4878,7 @@ static void battery_mode_enable_keypad_wakeup(void)
 
 static void battery_mode_enter_sleep(int allow_full_mem_suspend)
 {
-    write_sysfs("/sys/class/leds/lcd-backlight/brightness", "0\n");
+    init_set_backlight_raw(0);
     write_sysfs("/proc/tpd_keys_enable", "0\n");
     battery_mode_enable_keypad_wakeup();
     if (allow_full_mem_suspend) {
@@ -4612,7 +4900,7 @@ static void battery_mode_wake_display(int pct, int mode)
     usleep(120000);
     draw_battery_screen(pct, mode);
     usleep(15000);
-    write_sysfs("/sys/class/leds/lcd-backlight/brightness", "128\n");
+    init_set_backlight_raw(128);
 }
 
 static int open_battery_input_fds(int fds[16])
@@ -4737,7 +5025,7 @@ static int run_charger_mode(void)
             } else if (now - unplugged_since >= 2500ULL) {
                 log_line("[charger] Charger unplugged; powering off.\n");
                 close_battery_input_fds(fds);
-                write_sysfs("/sys/class/leds/lcd-backlight/brightness", "0\n");
+                init_set_backlight_raw(0);
                 sync();
                 reboot(RB_POWER_OFF);
                 while (1) sleep(1);
@@ -4807,6 +5095,7 @@ static int run_low_battery_mode(void)
     optimize_power_and_battery();
     apply_powersave_cpu();
     write_sysfs("/sys/class/android_usb/android0/enable", "0\n");
+    write_sysfs("/sys/kernel/config/usb_gadget/nugget/UDC", "\n");
     write_sysfs("/sys/class/rfkill/rfkill0/state", "0\n");
     write_sysfs("/sys/class/rfkill/rfkill1/state", "0\n");
     battery_mode_enable_keypad_wakeup();
@@ -4868,7 +5157,7 @@ static int run_low_battery_mode(void)
         if (pct == 0 && mv > 0 && mv < 3350) {
             log_line("[power] Critical empty battery voltage; powering off.\n");
             close_battery_input_fds(fds);
-            write_sysfs("/sys/class/leds/lcd-backlight/brightness", "0\n");
+            init_set_backlight_raw(0);
             sync();
             reboot(RB_POWER_OFF);
             while (1) sleep(1);
@@ -4951,6 +5240,8 @@ int main(int argc, char *argv[])
 
     mkdir("/sys", 0755);
     mount("sysfs", "/sys", "sysfs", 0, NULL);
+    mkdir("/sys/kernel/config", 0755);
+    mount("configfs", "/sys/kernel/config", "configfs", 0, NULL);
     write_sysfs("/sys/class/android_usb/android0/f_mass_storage/bicr", "0\n");
 
     /* Boost CPU to 1.2 GHz Dual-Core immediately for maximum boot performance */
@@ -4982,7 +5273,7 @@ int main(int argc, char *argv[])
     /* 2b. Off-mode charging (MT6572 KPOC) & low-battery (<5%) boot guard */
     if (is_charger_boot_mode()) {
         if (!run_charger_mode()) {
-            write_sysfs("/sys/class/leds/lcd-backlight/brightness", "0\n");
+            init_set_backlight_raw(0);
             sync();
             reboot(RB_POWER_OFF);
             while (1) sleep(1);
@@ -4993,7 +5284,7 @@ int main(int argc, char *argv[])
         int boot_batt = read_battery_percent();
         if (boot_batt >= 0 && boot_batt < 5) {
             if (!run_low_battery_mode()) {
-                write_sysfs("/sys/class/leds/lcd-backlight/brightness", "0\n");
+                init_set_backlight_raw(0);
                 sync();
                 reboot(RB_POWER_OFF);
                 while (1) sleep(1);
@@ -5113,10 +5404,16 @@ int main(int argc, char *argv[])
                          active_ext_dev[0] ? active_ext_dev : NULL,
                          is_system_ready_to_boot());
     } else {
-        write_sysfs("/sys/class/android_usb/android0/f_mass_storage/lun0/file", "\n");
-        write_sysfs("/sys/class/android_usb/android0/f_mass_storage/lun/file", "\n");
-        write_sysfs("/sys/class/android_usb/android0/f_mass_storage/lun1/file", "\n");
-        write_sysfs("/sys/class/android_usb/android0/enable", "0\n");
+        if (access("/sys/class/android_usb/android0/enable", F_OK) == 0) {
+            write_sysfs("/sys/class/android_usb/android0/f_mass_storage/lun0/file", "\n");
+            write_sysfs("/sys/class/android_usb/android0/f_mass_storage/lun/file", "\n");
+            write_sysfs("/sys/class/android_usb/android0/f_mass_storage/lun1/file", "\n");
+            write_sysfs("/sys/class/android_usb/android0/enable", "0\n");
+        } else {
+            write_sysfs("/sys/kernel/config/usb_gadget/nugget/functions/mass_storage.usb0/lun.0/file", "\n");
+            write_sysfs("/sys/kernel/config/usb_gadget/nugget/functions/mass_storage.usb0/lun.1/file", "\n");
+            write_sysfs("/sys/kernel/config/usb_gadget/nugget/UDC", "\n");
+        }
     }
 
     /* 8. Setup / Update gate: require /mnt/sdcard/.system AND matching VERSION */
@@ -5149,27 +5446,33 @@ int main(int argc, char *argv[])
             /* If user transferred files over USB Mass Storage and then ejected
              * or disconnected USB, remount /mnt/sdcard and apply setup/update. */
             {
-                if (is_usb_power_online()) {
-                    int ufd = open("/sys/class/android_usb/android0/state", O_RDONLY);
-                    if (ufd >= 0) {
-                        char usb_state[32] = {0};
-                        ssize_t rb = read(ufd, usb_state, sizeof(usb_state) - 1);
-                        close(ufd);
-                        if (rb > 0) {
-                            usb_state[rb] = '\0';
-                            if (strncmp(usb_state, "CONFIGURED", 10) == 0 ||
-                                strncmp(usb_state, "CONNECTED", 9) == 0)
-                                usb_to_pc = 1;
+                if (access("/sys/class/android_usb/android0/state", F_OK) == 0) {
+                    if (is_usb_power_online()) {
+                        int ufd = open("/sys/class/android_usb/android0/state", O_RDONLY);
+                        if (ufd >= 0) {
+                            char usb_state[32] = {0};
+                            ssize_t rb = read(ufd, usb_state, sizeof(usb_state) - 1);
+                            close(ufd);
+                            if (rb > 0) {
+                                usb_state[rb] = '\0';
+                                if (strncmp(usb_state, "CONFIGURED", 10) == 0 ||
+                                    strncmp(usb_state, "CONNECTED", 9) == 0)
+                                    usb_to_pc = 1;
+                            }
                         }
                     }
+                } else {
+                    if (is_usb_power_online() && is_udc_attached())
+                        usb_to_pc = 1;
                 }
 
                 if (usb_to_pc && saw_ftu_usb) {
                     const char *lun_paths[] = {
+                        "/sys/kernel/config/usb_gadget/nugget/functions/mass_storage.usb0/lun.0/file",
                         "/sys/class/android_usb/android0/f_mass_storage/lun0/file",
                         "/sys/class/android_usb/android0/f_mass_storage/lun/file"
                     };
-                    for (int li = 0; li < 2; li++) {
+                    for (int li = 0; li < 3; li++) {
                         int lfd = open(lun_paths[li], O_RDONLY);
                         if (lfd >= 0) {
                             char lbuf[128] = {0};
@@ -5427,6 +5730,7 @@ int main(int argc, char *argv[])
                     waitpid(rb_pid, &status, 0);
                 }
                 write_sysfs("/sys/class/android_usb/android0/enable", "0\n");
+                write_sysfs("/sys/kernel/config/usb_gadget/nugget/UDC", "\n");
                 write_sysfs("/sys/class/rfkill/rfkill0/state", "0\n");
                 write_sysfs("/sys/class/rfkill/rfkill1/state", "0\n");
                 sync();
@@ -5438,7 +5742,7 @@ int main(int argc, char *argv[])
                     last_screen = "boot";
                     continue;
                 }
-                write_sysfs("/sys/class/leds/lcd-backlight/brightness", "0\n");
+                init_set_backlight_raw(0);
                 sync();
                 reboot(RB_POWER_OFF);
                 while (1) sleep(1);
@@ -5499,20 +5803,25 @@ int main(int argc, char *argv[])
          * - When issues are resolved, seamlessly continue operation! */
         while (1) {
             int usb_to_pc = 0;
-            if (is_usb_power_online()) {
-                int ufd = open("/sys/class/android_usb/android0/state", O_RDONLY);
-                if (ufd >= 0) {
-                    char usb_state[32] = {0};
-                    ssize_t rb = read(ufd, usb_state, sizeof(usb_state) - 1);
-                    close(ufd);
-                    if (rb > 0) {
-                        usb_state[rb] = '\0';
-                        if (strncmp(usb_state, "CONFIGURED", 10) == 0 ||
-                            strncmp(usb_state, "CONNECTED", 9) == 0) {
-                            usb_to_pc = 1;
+            if (access("/sys/class/android_usb/android0/state", F_OK) == 0) {
+                if (is_usb_power_online()) {
+                    int ufd = open("/sys/class/android_usb/android0/state", O_RDONLY);
+                    if (ufd >= 0) {
+                        char usb_state[32] = {0};
+                        ssize_t rb = read(ufd, usb_state, sizeof(usb_state) - 1);
+                        close(ufd);
+                        if (rb > 0) {
+                            usb_state[rb] = '\0';
+                            if (strncmp(usb_state, "CONFIGURED", 10) == 0 ||
+                                strncmp(usb_state, "CONNECTED", 9) == 0) {
+                                usb_to_pc = 1;
+                            }
                         }
                     }
                 }
+            } else {
+                if (is_usb_power_online() && is_udc_attached())
+                    usb_to_pc = 1;
             }
 
             int rb_avail = has_sdcard_rockbox();
@@ -5552,6 +5861,7 @@ int main(int argc, char *argv[])
             if (rb_avail && !usb_to_pc) {
                 log_line("Issues resolved! Continuing operation...\n");
                 write_sysfs("/sys/class/android_usb/android0/enable", "0\n");
+                write_sysfs("/sys/kernel/config/usb_gadget/nugget/UDC", "\n");
                 sync();
                 write_sysfs("/proc/sys/vm/drop_caches", "3\n");
                 if (!crashed && saw_usb_pc && is_ipod_usb_mode_enabled() && access("/bin/ipod_sync", X_OK) == 0) {

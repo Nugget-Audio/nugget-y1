@@ -3,7 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
-#include "liby1.h"
+#include "innilib.h"
 
 #ifdef HAVE_WPE_WEBKIT
 #include <wpe/wpe.h>
@@ -66,19 +66,19 @@ bool y1_wpe_backend_init(void)
      * (critical on FAT32 where .so and .so.1 are separate dereferenced files). */
     if (!wpe_loader_init("libWPEBackend-fdo-1.0.so.1")) {
         fprintf(stderr, "[browser] wpe_loader_init(libWPEBackend-fdo-1.0.so.1) failed\n");
-        y1_log("[browser] wpe_loader_init(libWPEBackend-fdo-1.0.so.1) failed");
+        inni_log("[browser] wpe_loader_init(libWPEBackend-fdo-1.0.so.1) failed");
         return false;
     }
     if (!wpe_fdo_initialize_shm()) {
         fprintf(stderr, "[browser] wpe_fdo_initialize_shm() failed\n");
-        y1_log("[browser] wpe_fdo_initialize_shm() failed");
+        inni_log("[browser] wpe_fdo_initialize_shm() failed");
         return false;
     }
 
     g_exportable = wpe_view_backend_exportable_fdo_create(&k_fdo_client, NULL, UI_W, PAGE_H);
     if (!g_exportable) {
         fprintf(stderr, "[browser] wpe_view_backend_exportable_fdo_create() failed\n");
-        y1_log("[browser] wpe_view_backend_exportable_fdo_create() failed");
+        inni_log("[browser] wpe_view_backend_exportable_fdo_create() failed");
         return false;
     }
 #endif

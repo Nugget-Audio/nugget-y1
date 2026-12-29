@@ -1,7 +1,7 @@
 #define _GNU_SOURCE
 #include "modules_ui.h"
 #include "ui_gfx.h"
-#include "liby1.h"
+#include "innilib.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -367,7 +367,7 @@ void mod_ui_render(void)
         int x = 14, w = UI_W - 28, h = 64;
 
         gfx_fill_round_rect(x, ry, w, h, 18, sel ? COL_SURFACE_HI : COL_SURFACE);
-        if (sel) gfx_stroke_round_rect(x, ry, w, h, 18, (y1_a11y_high_contrast() || y1_a11y_button_shapes()) ? 3 : 2, COL_TEXT);
+        if (sel) gfx_stroke_round_rect(x, ry, w, h, 18, (inni_a11y_high_contrast() || inni_a11y_button_shapes()) ? 3 : 2, COL_TEXT);
         gfx_set_marquee_active(sel);
 
         if (idx == 0) {
@@ -453,7 +453,7 @@ void mod_ui_on_osk_commit(const char *text)
     g_osk_setting_idx = -1;
 
     if (m->enabled)
-        y1_mod_send_control("mod.reload", m->id, "");
+        inni_mod_send_control("mod.reload", m->id, "");
     if (g_host.show_toast)
         g_host.show_toast((g_host.is_korean && g_host.is_korean()) ? "저장됨" : "Saved", 1200);
 }
@@ -465,27 +465,27 @@ void mod_ui_handle_btn(uint32_t btn)
     bool ko = g_host.is_korean ? g_host.is_korean() : false;
 
     if (g_log_open) {
-        if (btn == Y1_BTN_MENU) { g_log_open = false; return; }
-        if (btn == Y1_BTN_SCROLL_FWD && g_log_scroll + 7 < g_log_count) g_log_scroll++;
-        else if (btn == Y1_BTN_SCROLL_BACK && g_log_scroll > 0) g_log_scroll--;
+        if (btn == INNI_BTN_MENU) { g_log_open = false; return; }
+        if (btn == INNI_BTN_SCROLL_FWD && g_log_scroll + 7 < g_log_count) g_log_scroll++;
+        else if (btn == INNI_BTN_SCROLL_BACK && g_log_scroll > 0) g_log_scroll--;
         return;
     }
 
-    if (btn == Y1_BTN_MENU) {
+    if (btn == INNI_BTN_MENU) {
         mod_ui_close();
         return;
     }
 
     int total = detail_row_count(m);
-    if (btn == Y1_BTN_SCROLL_FWD) {
+    if (btn == INNI_BTN_SCROLL_FWD) {
         if (g_sel + 1 < total) g_sel++;
         return;
     }
-    if (btn == Y1_BTN_SCROLL_BACK) {
+    if (btn == INNI_BTN_SCROLL_BACK) {
         if (g_sel > 0) g_sel--;
         return;
     }
-    if (btn != Y1_BTN_SELECT) return;
+    if (btn != INNI_BTN_SELECT) return;
 
     char cfg[384];
     snprintf(cfg, sizeof(cfg), "%s/config.ini", m->dir);
@@ -493,8 +493,8 @@ void mod_ui_handle_btn(uint32_t btn)
     if (g_sel == 0) {
         m->enabled = !m->enabled;
         write_kv(cfg, "enabled", m->enabled ? "1" : "0");
-        y1_mod_ensure_daemon();
-        y1_mod_send_control(m->enabled ? "mod.enable" : "mod.disable", m->id, "");
+        inni_mod_ensure_daemon();
+        inni_mod_send_control(m->enabled ? "mod.enable" : "mod.disable", m->id, "");
         snprintf(m->status, sizeof(m->status), "%s", m->enabled ? "Running" : "Disabled");
         if (g_host.show_toast)
             g_host.show_toast(m->enabled ? (ko ? "모듈 켜짐" : "Module enabled")
@@ -508,7 +508,7 @@ void mod_ui_handle_btn(uint32_t btn)
             bool on = (strcmp(sd->value, "1") == 0 || strcasecmp(sd->value, "true") == 0);
             snprintf(sd->value, sizeof(sd->value), "%s", on ? "0" : "1");
             write_kv(cfg, sd->key, sd->value);
-            if (m->enabled) y1_mod_send_control("mod.reload", m->id, "");
+            if (m->enabled) inni_mod_send_control("mod.reload", m->id, "");
         } else if (sd->type == MOD_SET_SELECT && sd->extra[0]) {
             /* Cycle through comma-separated options */
             char opts[16][48];
@@ -524,7 +524,7 @@ void mod_ui_handle_btn(uint32_t btn)
             if (nopt > 0) {
                 snprintf(sd->value, sizeof(sd->value), "%s", opts[(cur + 1) % nopt]);
                 write_kv(cfg, sd->key, sd->value);
-                if (m->enabled) y1_mod_send_control("mod.reload", m->id, "");
+                if (m->enabled) inni_mod_send_control("mod.reload", m->id, "");
             }
         } else if (sd->type == MOD_SET_INT) {
             int mn = 0, mx = 100, step = 1;
@@ -534,7 +534,7 @@ void mod_ui_handle_btn(uint32_t btn)
             if (v > mx) v = mn;
             snprintf(sd->value, sizeof(sd->value), "%d", v);
             write_kv(cfg, sd->key, sd->value);
-            if (m->enabled) y1_mod_send_control("mod.reload", m->id, "");
+            if (m->enabled) inni_mod_send_control("mod.reload", m->id, "");
         } else {
             g_osk_setting_idx = si;
             if (g_host.open_osk)
@@ -542,8 +542,8 @@ void mod_ui_handle_btn(uint32_t btn)
         }
     } else if (g_sel < 2 + m->num_settings + m->num_actions) {
         int ai = g_sel - 2 - m->num_settings;
-        y1_mod_ensure_daemon();
-        y1_mod_send_control("mod.action", m->id, m->actions[ai].key);
+        inni_mod_ensure_daemon();
+        inni_mod_send_control("mod.action", m->id, m->actions[ai].key);
         if (g_host.show_toast)
             g_host.show_toast(ko ? "작업 실행됨" : "Action triggered", 1400);
         usleep(150000);
@@ -560,7 +560,7 @@ void mod_ui_handle_btn(uint32_t btn)
         char ak[64];
         snprintf(ak, sizeof(ak), "auto.%s", ad->key);
         write_kv(cfg, ak, ad->auto_trigger);
-        if (m->enabled) y1_mod_send_control("mod.reload", m->id, "");
+        if (m->enabled) inni_mod_send_control("mod.reload", m->id, "");
     } else {
         load_mod_log(m);
         g_log_open = true;

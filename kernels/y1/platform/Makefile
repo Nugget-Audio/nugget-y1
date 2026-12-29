@@ -1,0 +1,9 @@
+obj-$(CONFIG_Y1_PLATFORM) += y1_clocks.o y1_pinctrl.o y1_pwrap.o y1_fb.o
+obj-$(CONFIG_Y1_PLATFORM) += y1_backlight.o y1_battery.o y1_keypad.o y1_pmic_keys.o
+obj-$(CONFIG_CPU_FREQ) += y1_cpufreq.o
+obj-$(CONFIG_I2C) += y1_i2c.o
+obj-$(CONFIG_Y1_PLATFORM) += connectivity/
+obj-$(CONFIG_USB_MUSB_HDRC) += y1_usb.o
+obj-$(CONFIG_USB_CONFIGFS_MASS_STORAGE) += y1_ipod_vpd.o
+obj-$(CONFIG_SND_PCM) += y1_audio.o
+obj-$(CONFIG_INPUT_EVDEV) += apt32f-wheel.o

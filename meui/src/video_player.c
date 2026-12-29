@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 #include "video_player.h"
-#include "liby1.h"
+#include "innilib.h"
 #include "y1_video_lib.h"
 
 #include <stdio.h>
@@ -124,10 +124,10 @@ void videos_scan(void)
     g_video_count = 0;
 
     /* 1. iTunes-synced Movies, TV Shows, and Music Videos from iTunesDB */
-    int nv = y1_ipod_native_video_count();
+    int nv = inni_ipod_native_video_count();
     for (int i = 0; i < nv; i++) {
-        struct y1_ipod_video_info info;
-        if (!y1_ipod_native_video_get(i, &info))
+        struct inni_ipod_video_info info;
+        if (!inni_ipod_native_video_get(i, &info))
             continue;
         struct video_item vi;
         memset(&vi, 0, sizeof(vi));
@@ -287,11 +287,11 @@ static void vp_apply_volume(int vol_pct)
 {
     if (vol_pct < 0) vol_pct = 0;
     if (vol_pct > 100) vol_pct = 100;
-    /* y1_audio_set_hp_analog_gain expects 0..7 (0=quietest, 7=+6dB loudest) */
+    /* inni_audio_set_hp_analog_gain expects 0..7 (0=quietest, 7=+6dB loudest) */
     int idx = (vol_pct == 0) ? 0 : (1 + (vol_pct * 6) / 100);
     if (idx < 0) idx = 0;
     if (idx > 7) idx = 7;
-    y1_audio_set_hp_analog_gain(idx, idx);
+    inni_audio_set_hp_analog_gain(idx, idx);
 }
 
 static void vp_scale_pcm(int16_t *pcm, int frames, int vol_pct)
@@ -324,14 +324,14 @@ static void *vp_audio_worker(void *arg)
         while (!g_vp_stop && (!g_vp_playing || g_vp_eof)) {
             if (audio_opened) {
                 pthread_mutex_unlock(&g_vp_mtx);
-                y1_audio_set_dma_running(false);
-                y1_audio_close();
+                inni_audio_set_dma_running(false);
+                inni_audio_close();
                 audio_opened = false;
                 pthread_mutex_lock(&g_vp_mtx);
             }
             if (wl_held) {
                 pthread_mutex_unlock(&g_vp_mtx);
-                y1_audio_wake_lock(false);
+                inni_audio_wake_lock(false);
                 wl_held = false;
                 pthread_mutex_lock(&g_vp_mtx);
             }
@@ -351,7 +351,7 @@ static void *vp_audio_worker(void *arg)
             continue;
 
         if (!wl_held) {
-            y1_audio_wake_lock(true);
+            inni_audio_wake_lock(true);
             wl_held = true;
         }
 
@@ -362,49 +362,49 @@ static void *vp_audio_worker(void *arg)
             continue;
         }
 
-        if (y1_bt_a2dp_is_streaming()) {
+        if (inni_bt_a2dp_is_streaming()) {
             if (audio_opened) {
-                y1_audio_set_dma_running(false);
-                y1_audio_close();
+                inni_audio_set_dma_running(false);
+                inni_audio_close();
                 audio_opened = false;
             }
             if (vol != last_vol) {
                 uint8_t abs_vol = (uint8_t)((vol * 127 + 50) / 100);
-                y1_bt_set_absolute_volume(abs_vol);
+                inni_bt_set_absolute_volume(abs_vol);
                 last_vol = vol;
             }
-            if (!y1_bt_has_absolute_volume() || vol <= 0)
+            if (!inni_bt_has_absolute_volume() || vol <= 0)
                 vp_scale_pcm(pcm, got, vol);
             size_t bytes = (size_t)got * 4;
-            while (!g_vp_stop && y1_bt_a2dp_get_ring_free() < bytes)
+            while (!g_vp_stop && inni_bt_a2dp_get_ring_free() < bytes)
                 usleep(5000);
             if (!g_vp_stop)
-                y1_bt_a2dp_write_pcm(pcm, bytes, 44100);
+                inni_bt_a2dp_write_pcm(pcm, bytes, 44100);
         } else {
             vp_scale_pcm(pcm, got, vol);
             if (!audio_opened) {
-                if (y1_audio_open(44100) == 0) {
+                if (inni_audio_open(44100) == 0) {
                     audio_opened = true;
                     vp_apply_volume(vol);
                     last_vol = vol;
-                    y1_audio_set_dma_running(true);
+                    inni_audio_set_dma_running(true);
                 }
             } else if (vol != last_vol) {
                 vp_apply_volume(vol);
                 last_vol = vol;
             }
             if (audio_opened) {
-                y1_audio_write_pcm(pcm, (size_t)got * 4);
+                inni_audio_write_pcm(pcm, (size_t)got * 4);
             }
         }
     }
 
     if (audio_opened) {
-        y1_audio_set_dma_running(false);
-        y1_audio_close();
+        inni_audio_set_dma_running(false);
+        inni_audio_close();
     }
     if (wl_held)
-        y1_audio_wake_lock(false);
+        inni_audio_wake_lock(false);
     return NULL;
 }
 
@@ -446,7 +446,7 @@ static void *vp_video_worker(void *arg)
 
         if (!playing) {
             if (boosted) {
-                y1_cpu_boost_for_conversion(false);
+                inni_cpu_boost_for_conversion(false);
                 boosted = false;
             }
             have_origin = false;
@@ -458,7 +458,7 @@ static void *vp_video_worker(void *arg)
         }
 
         if (!boosted) {
-            y1_cpu_boost_for_conversion(true);
+            inni_cpu_boost_for_conversion(true);
             boosted = true;
         }
 
@@ -506,7 +506,7 @@ static void *vp_video_worker(void *arg)
     }
 
     if (boosted)
-        y1_cpu_boost_for_conversion(false);
+        inni_cpu_boost_for_conversion(false);
     free(scratch);
     return NULL;
 }
@@ -572,7 +572,7 @@ void video_player_close(void)
     g_vp_frame_ready = false;
     g_vp_active = false;
     g_vp_playing = false;
-    y1_audio_wake_lock(false);
+    inni_audio_wake_lock(false);
 }
 
 void video_player_toggle_pause(void)
