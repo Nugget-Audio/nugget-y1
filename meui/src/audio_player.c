@@ -807,6 +807,11 @@ static void *audio_output_worker(void *arg)
         if (!playing || got == 0) {
             if (!playing) {
                 g_bt_pace_ns = 0;
+                /* Stop ALSA/EAC DMA immediately on pause so the ring buffer never
+                 * loops while keeping the DAC open for 30s to avoid pop/latency. */
+                if (inni_audio_is_open() && !inni_fm_is_powered() && !inni_audio_get_transparency() && !inni_audio_rec_is_active()) {
+                    inni_audio_set_dma_running(false);
+                }
                 /* Keep audio open for 30s after pause to accommodate keyclicks without DAC pop/latency,
                  * unless screen-off idle sleep requested an immediate close (g_out_force_close). */
                 struct timespec ts;

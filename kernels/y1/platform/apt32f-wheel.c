@@ -142,7 +142,9 @@ static void apt32f_read_frame(struct apt32f_wheel *w)
 	r4 = apt32f_read_reg(w->client, 4);
 	r5 = apt32f_read_reg(w->client, 5);
 	r6 = apt32f_read_reg(w->client, 6);
-	(void)r5;
+	/* Auto-heal if the APT32F MCU ever silently drops out of raw pad mode */
+	if (w->pad_mode && r5 >= 0 && r5 != APT32F_MODE_PADS)
+		apt32f_write_reg(w->client, APT32F_REG_MODE, APT32F_MODE_PADS);
 	(void)r6;
 
 	if (r2 < 0 || r3 < 0 || r4 < 0) {
@@ -214,7 +216,7 @@ static void apt32f_poll_work(struct work_struct *work)
 	apt32f_read_frame(w);
 
 	if (w->enabled)
-		schedule_delayed_work(&w->poll_work, msecs_to_jiffies(25));
+		queue_delayed_work(system_highpri_wq, &w->poll_work, 1);
 }
 
 static irqreturn_t apt32f_eint_hardirq(int irq, void *dev_id)
@@ -287,7 +289,7 @@ static ssize_t tpd_enable_write(struct file *file, const char __user *buf,
 			}
 			mutex_unlock(&g_apt32f->io_lock);
 			if (en)
-				schedule_delayed_work(&g_apt32f->poll_work, msecs_to_jiffies(25));
+				queue_delayed_work(system_highpri_wq, &g_apt32f->poll_work, 1);
 			else
 				cancel_delayed_work_sync(&g_apt32f->poll_work);
 		}
@@ -448,12 +450,12 @@ static int apt32f_probe(struct i2c_client *client)
 		mb();
 	}
 
-	/* Poll regs 1..6 every 15ms while enabled (stops completely when
-	 * /proc/tpd_keys_enable=0 on sleep). Avoid requesting EINT2 GIC IRQ 33
-	 * which storms on MT6572 sysirq. */
-	schedule_delayed_work(&w->poll_work, msecs_to_jiffies(25));
+	/* Poll regs 1..6 every 1 jiffy (10ms / 100 Hz) on high-priority workqueue
+	 * while enabled (stops completely when /proc/tpd_keys_enable=0 on sleep).
+	 * Avoid requesting EINT2 GIC IRQ 33 which storms on MT6572 sysirq. */
+	queue_delayed_work(system_highpri_wq, &w->poll_work, 1);
 
-	dev_info(dev, "APT32F click-wheel ready (r0=%d, fw=%d, 15ms poll)\n",
+	dev_info(dev, "APT32F click-wheel ready (r0=%d, fw=%d, 10ms highpri poll)\n",
 		 w->reg0, w->version);
 	return 0;
 }

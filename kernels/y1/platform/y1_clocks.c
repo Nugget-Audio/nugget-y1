@@ -140,8 +140,12 @@ static int y1_clocks_probe(struct platform_device *pdev)
 		g->lock = lock;
 		init.name = y1_clk_defs[i].name;
 		init.ops = &y1_gate_ops;
-		/* Allow CCF to gate unused GPU (MFG) and Audio clocks for battery life */
-		init.flags = (i == Y1_CLK_MFG || i == Y1_CLK_AUDIO) ? 0 : CLK_IGNORE_UNUSED;
+		/* Allow CCF to gate unused GPU, Audio, UART0, and I2C0 clocks;
+		 * keep USB0 & APDMA ungated so USB plug-in detection, I2C1 clickwheel,
+		 * and MMC DMA never stall. */
+		init.flags = (i == Y1_CLK_MFG || i == Y1_CLK_AUDIO ||
+			      i == Y1_CLK_UART0 || i == Y1_CLK_I2C0)
+			     ? 0 : CLK_IGNORE_UNUSED;
 		g->hw.init = &init;
 		ret = devm_clk_hw_register(dev, &g->hw);
 		if (ret)

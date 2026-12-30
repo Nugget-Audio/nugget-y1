@@ -1008,6 +1008,81 @@ static int is_mounted(const char *target)
 
 static char custom_app_override[256] = {0};
 
+/* Scan /mnt/sdcard/.* /APP_MANIFEST.NUG to resolve any installed app dynamically
+ * (by id, name, or folder name without hardcoding specific players). */
+static int resolve_manifest_app_exec(const char *wanted, char *out, size_t out_sz)
+{
+    if (!out || out_sz == 0) return 0;
+    out[0] = '\0';
+
+    DIR *d = opendir("/mnt/sdcard");
+    if (!d) return 0;
+
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] != '.') continue;
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0 ||
+            strcmp(de->d_name, ".system") == 0 || strcmp(de->d_name, ".applet") == 0 ||
+            strcmp(de->d_name, ".fseventsd") == 0 || strcmp(de->d_name, ".Spotlight-V100") == 0 ||
+            strncmp(de->d_name, ".Trash", 6) == 0)
+            continue;
+
+        char dir_path[256], mpath[300];
+        snprintf(dir_path, sizeof(dir_path), "/mnt/sdcard/%s", de->d_name);
+        snprintf(mpath, sizeof(mpath), "%s/APP_MANIFEST.NUG", dir_path);
+        FILE *mf = fopen(mpath, "r");
+        if (!mf) continue;
+
+        char id[64] = "", name[64] = "", exec_rel[192] = "";
+        char line[256];
+        while (fgets(line, sizeof(line), mf)) {
+            char *p = line;
+            while (*p == ' ' || *p == '\t') p++;
+            if (*p == '\0' || *p == '#' || *p == '\r' || *p == '\n') continue;
+            char *nl = strpbrk(p, "\r\n");
+            if (nl) *nl = '\0';
+            char *eq = strchr(p, '=');
+            if (!eq) continue;
+            *eq = '\0';
+            char *k = p, *v = eq + 1;
+            for (int i = (int)strlen(k) - 1; i >= 0 && (k[i] == ' ' || k[i] == '\t'); i--) k[i] = '\0';
+            while (*v == ' ' || *v == '\t') v++;
+            if (strcmp(k, "id") == 0) snprintf(id, sizeof(id), "%s", v);
+            else if (strcmp(k, "name") == 0) snprintf(name, sizeof(name), "%s", v);
+            else if (strcmp(k, "exec") == 0) snprintf(exec_rel, sizeof(exec_rel), "%s", v);
+        }
+        fclose(mf);
+        if (!exec_rel[0]) continue;
+
+        int match = 0;
+        if (!wanted || !wanted[0]) {
+            match = 1;
+        } else {
+            const char *folder_bare = (de->d_name[0] == '.') ? (de->d_name + 1) : de->d_name;
+            if ((id[0] && strcasecmp(wanted, id) == 0) ||
+                (name[0] && strcasecmp(wanted, name) == 0) ||
+                strcasecmp(wanted, de->d_name) == 0 ||
+                strcasecmp(wanted, folder_bare) == 0)
+                match = 1;
+        }
+        if (!match) continue;
+
+        if (exec_rel[0] == '/')
+            snprintf(out, out_sz, "%s", exec_rel);
+        else
+            snprintf(out, out_sz, "%s/%s", dir_path, exec_rel);
+
+        if (access(out, F_OK) == 0) {
+            chmod(out, 0755);
+            closedir(d);
+            return 1;
+        }
+        out[0] = '\0';
+    }
+    closedir(d);
+    return 0;
+}
+
 static const char *get_sdcard_app_binary(void)
 {
     if (!is_mounted("/mnt/sdcard"))
@@ -1037,10 +1112,10 @@ static const char *get_sdcard_app_binary(void)
     if (access("/mnt/sdcard/.system/app", X_OK) == 0)
         return "/mnt/sdcard/.system/app";
 
-    /* Check configured default player if present */
+    /* Check configured default player if present (dynamic: path, configapp, or any manifest id/name) */
     FILE *dp_fp = fopen("/mnt/sdcard/.system/default_player", "r");
     if (dp_fp) {
-        char player[64] = {0};
+        char player[256] = {0};
         if (fgets(player, sizeof(player), dp_fp)) {
             char *p = player;
             while (*p && (*p == ' ' || *p == '\t')) p++;
@@ -1049,27 +1124,27 @@ static const char *get_sdcard_app_binary(void)
                 *e = '\0';
                 e--;
             }
-            if (strcmp(p, "rockbox") == 0) {
-                if (access("/mnt/sdcard/.rockbox/rockbox", F_OK) == 0) {
-                    chmod("/mnt/sdcard/.rockbox/rockbox", 0755);
+            static char custom_dp_path[256];
+            if (p[0] == '/') {
+                snprintf(custom_dp_path, sizeof(custom_dp_path), "%s", p);
+                if (access(custom_dp_path, F_OK) == 0) {
+                    chmod(custom_dp_path, 0755);
                     fclose(dp_fp);
-                    return "/mnt/sdcard/.rockbox/rockbox";
+                    return custom_dp_path;
                 }
-            } else if (strcmp(p, "meui") == 0) {
-                if (access("/mnt/sdcard/.meui/meui", F_OK) == 0) {
-                    chmod("/mnt/sdcard/.meui/meui", 0755);
-                    fclose(dp_fp);
-                    return "/mnt/sdcard/.meui/meui";
-                }
-            } else if (strcmp(p, "configapp") == 0) {
+            } else if (strcasecmp(p, "configapp") == 0) {
                 if (access("/mnt/sdcard/.system/configapp/configapp", F_OK) == 0) {
                     chmod("/mnt/sdcard/.system/configapp/configapp", 0755);
                     fclose(dp_fp);
                     return "/mnt/sdcard/.system/configapp/configapp";
                 }
-            } else if (p[0] == '/') {
-                static char custom_dp_path[128];
-                snprintf(custom_dp_path, sizeof(custom_dp_path), "%s", p);
+            } else if (p[0] != '\0') {
+                if (resolve_manifest_app_exec(p, custom_dp_path, sizeof(custom_dp_path))) {
+                    fclose(dp_fp);
+                    return custom_dp_path;
+                }
+                /* Legacy fallback if manifest is absent for .<id>/<id> */
+                snprintf(custom_dp_path, sizeof(custom_dp_path), "/mnt/sdcard/.%s/%s", p, p);
                 if (access(custom_dp_path, F_OK) == 0) {
                     chmod(custom_dp_path, 0755);
                     fclose(dp_fp);
@@ -1084,10 +1159,10 @@ static const char *get_sdcard_app_binary(void)
         chmod("/mnt/sdcard/.system/configapp/configapp", 0755);
         return "/mnt/sdcard/.system/configapp/configapp";
     }
-    if (access("/mnt/sdcard/.rockbox/rockbox", X_OK) == 0 ||
-        access("/mnt/sdcard/.rockbox/rockbox", F_OK) == 0) {
-        chmod("/mnt/sdcard/.rockbox/rockbox", 0755);
-        return "/mnt/sdcard/.rockbox/rockbox";
+    {
+        static char fallback_app_path[256];
+        if (resolve_manifest_app_exec(NULL, fallback_app_path, sizeof(fallback_app_path)))
+            return fallback_app_path;
     }
     return NULL;
 }
@@ -1522,21 +1597,16 @@ static void ftu_apply_nugget_cfg(const char *cfg_path)
         }
     }
 
-    /* Preferred default boot */
+    /* Preferred default boot (dynamic: accept any app id/name/path) */
     if (default_boot[0] != '\0') {
-        const char *norm = NULL;
-        if (strcasecmp(default_boot, "rockbox") == 0) norm = "rockbox";
-        else if (strcasecmp(default_boot, "meui") == 0) norm = "meui";
-        else if (strcasecmp(default_boot, "configapp") == 0 || strcasecmp(default_boot, "settings") == 0) norm = "configapp";
-        if (norm) {
-            FILE *df = fopen("/mnt/sdcard/.system/default_player", "w");
-            if (df) {
-                fprintf(df, "%s\n", norm);
-                fflush(df);
-                fsync(fileno(df));
-                fclose(df);
-                log_line("FTU: Configured preferred default boot player.\n");
-            }
+        const char *norm = (strcasecmp(default_boot, "settings") == 0) ? "configapp" : default_boot;
+        FILE *df = fopen("/mnt/sdcard/.system/default_player", "w");
+        if (df) {
+            fprintf(df, "%s\n", norm);
+            fflush(df);
+            fsync(fileno(df));
+            fclose(df);
+            log_line("FTU: Configured preferred default boot player.\n");
         }
     }
 }

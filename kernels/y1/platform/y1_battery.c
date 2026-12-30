@@ -52,7 +52,10 @@
 #define Y1_VBAT_RECHARGE_MV    4050
 #define Y1_VBAT_SAFETY_MV      4220
 #define Y1_POLL_MS             2000
+#define Y1_POLL_IDLE_MS        2000
 #define Y1_IR_COMP_450MA_MV    180
+
+extern void y1_usb_set_vbus_state(bool online) __weak;
 #define Y1_IR_COMP_800MA_MV    280
 #define Y1_SOC_STEP_MS         20000ULL
 
@@ -332,6 +335,8 @@ done:
 		b->last_online = online;
 		if (b->usb_psy)
 			power_supply_changed(b->usb_psy);
+		if (y1_usb_set_vbus_state)
+			y1_usb_set_vbus_state(online);
 	}
 	if (new_status != b->last_status || b->soc_pct != prev_soc) {
 		b->last_status = new_status;
@@ -343,12 +348,17 @@ done:
 static void y1_charger_work(struct work_struct *work)
 {
 	struct y1_battery *b = container_of(to_delayed_work(work), struct y1_battery, work);
+	bool online;
 
 	mutex_lock(&b->lock);
 	y1_charger_step_locked(b);
+	online = b->last_online;
 	mutex_unlock(&b->lock);
 
-	schedule_delayed_work(&b->work, msecs_to_jiffies(Y1_POLL_MS));
+	/* Pet MT6323 hardware charger watchdog every 2s while USB/charging;
+	 * relax to 20s on battery to cut idle PWRAP/AUXADC wakeups by 10x. */
+	schedule_delayed_work(&b->work,
+			      msecs_to_jiffies(online ? Y1_POLL_MS : Y1_POLL_IDLE_MS));
 }
 
 static enum power_supply_property y1_bat_props[] = {

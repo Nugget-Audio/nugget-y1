@@ -285,6 +285,7 @@ void inni_cpu_boost_for_conversion(bool enable);
 #define INNI_BTN_PLAY         0x0040
 #define INNI_BTN_HEADSET_MFB  0x0080
 #define INNI_BTN_HEADSET_LONG 0x0100
+#define INNI_BTN_POWER        0x0200 /* Y2 dedicated Power button (Y1 has no Power button) */
 
 struct inni_input_event {
     int      keycode;     /* Raw Linux input_event code */

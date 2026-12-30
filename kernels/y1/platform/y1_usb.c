@@ -17,6 +17,7 @@
 #include <linux/of.h>
 #include <linux/of_irq.h>
 #include <linux/platform_device.h>
+#include <linux/regulator/consumer.h>
 #include <linux/usb/musb.h>
 #include <linux/usb/otg.h>
 #include <linux/usb/phy.h>
@@ -35,22 +36,54 @@ struct y1_usb_glue {
 	struct device *dev;
 	struct platform_device *musb;
 	struct clk *clk;
+	struct regulator *vusb;
 	void __iomem *phy;
+	void __iomem *mregs;
 	struct usb_phy xceiv;
 	struct usb_otg otg;
+	struct mutex pm_lock;
+	bool usb_powered;
 };
 
 static struct y1_usb_glue *g_y1_usb;
+static bool y1_usb_pm_en = false;
+module_param_named(usb_pm, y1_usb_pm_en, bool, 0644);
 static irqreturn_t y1_musb_interrupt(int irq, void *__hci);
+
+static void y1_usb_set_48m(bool on)
+{
+	void __iomem *reg = ioremap(MT6572_USB_48M_PHYS, 4);
+	u32 val;
+	if (!reg)
+		return;
+	val = readl(reg);
+	if (on)
+		val |= MT6572_USB_48M_BIT;
+	else
+		val &= ~MT6572_USB_48M_BIT;
+	writel(val, reg);
+	iounmap(reg);
+}
 
 static void y1_usb_enable_48m(void)
 {
-	void __iomem *reg = ioremap(MT6572_USB_48M_PHYS, 4);
-	if (!reg)
+	y1_usb_set_48m(true);
+}
+
+static void y1_usb_phy_suspend(void __iomem *mregs, void __iomem *phy)
+{
+	if (mregs) {
+		writel(0, mregs + MT6572_USB_L1INTM);
+		writeb(readb(mregs + MUSB_POWER) & ~MUSB_POWER_SOFTCONN,
+		       mregs + MUSB_POWER);
+	}
+	if (!phy)
 		return;
-	/* MT_CG_USB_48M in CG_MIXED (bit 28 = 1 enables 48MHz USB clock) */
-	writel(readl(reg) | MT6572_USB_48M_BIT, reg);
-	iounmap(reg);
+	/* MT6572 USB PHY save-current sequence: release B-valid, enter SUSPENDM=0 */
+	writeb(readb(phy + 0x6c) & ~0x2e, phy + 0x6c);
+	writeb(readb(phy + 0x6a) | 0x04, phy + 0x6a);
+	writeb(readb(phy + 0x68) | 0x40, phy + 0x68);
+	udelay(100);
 }
 
 static void y1_usb_phy_recover(void __iomem *mregs, void __iomem *phy)
@@ -168,6 +201,7 @@ static int y1_musb_init(struct musb *musb)
 	musb->xceiv = &g_y1_usb->xceiv;
 	musb->is_host = false;
 	musb->isr = y1_musb_interrupt;
+	g_y1_usb->mregs = musb->mregs;
 
 	dev_info(g_y1_usb->dev, "MT6572 MUSB init: devctl=0x%02x power=0x%02x cfg=0x%02x\n",
 		 readb(musb->mregs + MUSB_DEVCTL),
@@ -394,6 +428,13 @@ static int y1_usb_probe(struct platform_device *pdev)
 	if (irq < 0)
 		return irq;
 
+	mutex_init(&glue->pm_lock);
+	glue->vusb = devm_regulator_get_optional(dev, "vusb");
+	if (IS_ERR(glue->vusb))
+		glue->vusb = NULL;
+	if (glue->vusb)
+		(void)regulator_enable(glue->vusb);
+
 	y1_usb_enable_48m();
 
 	glue->clk = devm_clk_get_optional(dev, "usb");
@@ -402,6 +443,7 @@ static int y1_usb_probe(struct platform_device *pdev)
 	ret = clk_prepare_enable(glue->clk);
 	if (ret)
 		return ret;
+	glue->usb_powered = true;
 
 	glue->xceiv.dev = dev;
 	glue->xceiv.label = "y1-usb-phy";
@@ -434,6 +476,40 @@ static int y1_usb_probe(struct platform_device *pdev)
 	dev_info(dev, "MT6572 MUSB peripheral glue registered (mac=%pR irq=%d)\n", mac_res, irq);
 	return 0;
 }
+
+void y1_usb_set_vbus_state(bool online)
+{
+	struct y1_usb_glue *glue = g_y1_usb;
+
+	if (!glue || !y1_usb_pm_en)
+		return;
+
+	mutex_lock(&glue->pm_lock);
+	if (!online && glue->usb_powered) {
+		y1_usb_phy_suspend(glue->mregs, glue->phy);
+		y1_usb_set_48m(false);
+		clk_disable_unprepare(glue->clk);
+		if (glue->vusb)
+			regulator_disable(glue->vusb);
+		glue->usb_powered = false;
+		dev_info(glue->dev, "USB unplugged: PHY/48M/VUSB powered down\n");
+	} else if (online && !glue->usb_powered) {
+		if (glue->vusb)
+			(void)regulator_enable(glue->vusb);
+		(void)clk_prepare_enable(glue->clk);
+		y1_usb_set_48m(true);
+		if (glue->mregs) {
+			y1_usb_phy_recover(glue->mregs, glue->phy);
+			writeb(readb(glue->mregs + MUSB_POWER) | MUSB_POWER_HSENAB | MUSB_POWER_SOFTCONN,
+			       glue->mregs + MUSB_POWER);
+			writel(MT6572_USB_L1_DMA, glue->mregs + MT6572_USB_L1INTM);
+		}
+		glue->usb_powered = true;
+		dev_info(glue->dev, "USB plugged in: PHY/48M/VUSB restored\n");
+	}
+	mutex_unlock(&glue->pm_lock);
+}
+EXPORT_SYMBOL_GPL(y1_usb_set_vbus_state);
 
 static const struct of_device_id y1_usb_match[] = {
 	{ .compatible = "innioasis,y1-usb" },

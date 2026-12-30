@@ -204,7 +204,7 @@ static int cpu_detect_current_mode_locked(void)
         inni_sysfs_read_int("/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq", &cur_max) &&
         inni_sysfs_read_int("/sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq", &cur_min)) {
         if ((strncmp(gov, "userspace", 9) == 0 || strncmp(gov, "powersave", 9) == 0) &&
-            cur_max <= hw_min) {
+            cur_max <= (hw_min > 300000 ? hw_min : 300000)) {
             return INNI_CPU_MODE_POWERSAVE;
         }
         if (strncmp(gov, "performance", 11) == 0 && cur_min == cur_max) {
@@ -251,6 +251,14 @@ static void write_cpu_freq_bounds(int cpu, const char *min_f, const char *max_f)
     write_cpu_node(cpu, "scaling_min_freq", min_f);
 }
 
+static const char *cpu_powersave_freq_str(void)
+{
+    /* Interactive Powersave stays at 299 MHz (/4 @ 1.05V) so Rockbox, MeUI,
+     * and the clickwheel remain smooth; 166 MHz (/6) is reserved for screen-off
+     * idle/sleep and the bottom floor of Dynamic mode. */
+    return "299000\n";
+}
+
 static void cpu_set_mode_locked(int mode)
 {
     if (current_cpu_mode == mode)
@@ -258,7 +266,7 @@ static void cpu_set_mode_locked(int mode)
 
     current_cpu_mode = mode;
 
-    const char *min_f = cpu_min_freq_str();
+    const char *ps_f  = cpu_powersave_freq_str();
 
     int max_cpu = inni_kernel_is_nugget() ? 1 : 2;
     for (int cpu = 0; cpu < max_cpu; cpu++) {
@@ -267,12 +275,12 @@ static void cpu_set_mode_locked(int mode)
 
         switch (mode) {
         case INNI_CPU_MODE_POWERSAVE:
-            /* Lock strictly to the lowest MT6572 OPP (299 MHz / /4 divider / 1.05V)
-             * using the kernel 'powersave' governor so frequency can NEVER jump. */
+            /* Lock strictly to 299 MHz (/4 @ 1.05V) using kernel 'powersave'
+             * governor so UI & clickwheel stay responsive without jumping. */
             inni_sysfs_write("/proc/cpufreq/usb_raise_freq", "0\n");
             write_cpu_node(cpu, "scaling_governor", "powersave\n");
-            write_cpu_freq_bounds(cpu, min_f, min_f);
-            inni_sysfs_write("/proc/cpufreq/cpufreq_cur_freq", min_f);
+            write_cpu_freq_bounds(cpu, ps_f, ps_f);
+            inni_sysfs_write("/proc/cpufreq/cpufreq_cur_freq", ps_f);
             break;
 
         case INNI_CPU_MODE_BALANCED:
@@ -297,13 +305,13 @@ static void cpu_set_mode_locked(int mode)
         default:
         {
             /* Smooth battery-friendly dynamic scaling (299 MHz .. dynamic_max_khz).
-             * Prefer 'conservative' on Nugget 6.18 so frequency doesn't spike wildly
-             * to 1 GHz on brief 10ms UI ticks; fall back to tuned 'ondemand'. */
+             * Floor is strictly 299 MHz (166 MHz stops the clickwheel and is reserved
+             * exclusively for screen-off / sleep). */
             cpu_load_dynamic_max_from_conf();
             char max_str[24];
             snprintf(max_str, sizeof(max_str), "%d\n", dynamic_max_khz);
             inni_sysfs_write("/proc/cpufreq/usb_raise_freq", "0\n");
-            write_cpu_freq_bounds(cpu, min_f, max_str);
+            write_cpu_freq_bounds(cpu, ps_f, max_str);
             char gov_path[96];
             snprintf(gov_path, sizeof(gov_path),
                      "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_governor", cpu);
@@ -496,21 +504,28 @@ void inni_cpu_set_screen_off_clamp(bool screen_off)
         if (saved_cpu_mode == -1) {
             saved_cpu_mode = cpu_detect_current_mode_locked();
         }
-        bool audio_active = inni_audio_is_open() || inni_bt_a2dp_is_streaming();
-        if (!audio_active && saved_cpu1_online == -1) {
+        bool skip_hotplug = !inni_kernel_is_nugget() &&
+                            (inni_audio_is_open() || inni_bt_a2dp_is_streaming());
+        if (!skip_hotplug && saved_cpu1_online == -1) {
             saved_cpu1_online = inni_cpu_is_dual_core() ? 1 : 0;
         }
         screen_off_clamped = true;
         inni_sysfs_write("/proc/cpufreq/usb_raise_freq", "0\n");
         current_cpu_mode = -1;
-        if (!audio_active) {
-            inni_log("[liby1-cpu] screen-off: clamping to powersave single-core\n");
+        if (!skip_hotplug) {
+            inni_log("[liby1-cpu] screen-off: clamping to lowest OPP + single-core (CPU1 offline)\n");
             cpu_set_dual_core_locked(false);
         } else {
-            inni_log("[liby1-cpu] screen-off: audio active, skipping CPU1 hotplug to avoid stutter\n");
+            inni_log("[liby1-cpu] screen-off: audio active on legacy 3.4, skipping CPU1 hotplug\n");
         }
         cpu_set_mode_locked(INNI_CPU_MODE_POWERSAVE);
-        inni_sysfs_write("/proc/cpufreq/cpufreq_cur_freq", cpu_min_freq_str());
+        /* Screen-off idle/sleep drops all the way to the hardware floor (166 MHz /6 @ 1.05V) */
+        {
+            const char *idle_f = cpu_min_freq_str();
+            write_cpu_node(0, "scaling_governor", "powersave\n");
+            write_cpu_freq_bounds(0, idle_f, idle_f);
+            inni_sysfs_write("/proc/cpufreq/cpufreq_cur_freq", idle_f);
+        }
     } else {
         screen_off_clamped = false;
         if (saved_cpu_mode != -1) {

@@ -14,6 +14,7 @@
 #include <time.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <linux/fb.h>
 
 #include "innilib.h"
@@ -46,10 +47,20 @@ static int green_shift = 8;
 static int blue_shift = 0;
 
 static uint32_t rgb565_lut[65536] __attribute__((aligned(64)));
+static uint16_t rgb565_fx_lut16[65536] __attribute__((aligned(64)));
 static uint32_t fx_r_lut[256] __attribute__((aligned(64)));
 static uint32_t fx_g_lut[256] __attribute__((aligned(64)));
 static uint32_t fx_b_lut[256] __attribute__((aligned(64)));
+static uint8_t  fx_r8_lut[256] __attribute__((aligned(64)));
+static uint8_t  fx_g8_lut[256] __attribute__((aligned(64)));
+static uint8_t  fx_b8_lut[256] __attribute__((aligned(64)));
+static uint16_t fx_r565_lut[256] __attribute__((aligned(64)));
+static uint16_t fx_g565_lut[256] __attribute__((aligned(64)));
+static uint16_t fx_b565_lut[256] __attribute__((aligned(64)));
 static bool lut_inited = false;
+static bool fx_lut_inited = false;
+static time_t   g_disp_conf_mtime = 0;
+static uint64_t g_disp_conf_last_check_ms = 0;
 static uint32_t sw_backbuf[INNI_FB_WIDTH * INNI_FB_HEIGHT] __attribute__((aligned(64)));
 static bool sw_backbuf_valid = false;
 
@@ -265,32 +276,66 @@ static void display_get_rgb_scales(uint32_t *r_scale, uint32_t *g_scale, uint32_
 
 static void display_load_conf_once(void)
 {
-    if (g_disp_conf_loaded)
+    uint64_t now_ms = rr_now_ms();
+    if (g_disp_conf_loaded && (now_ms - g_disp_conf_last_check_ms) < 500ULL)
         return;
+    g_disp_conf_last_check_ms = now_ms;
+
+    struct stat st;
+    if (stat("/mnt/sdcard/.system/configapp/settings.conf", &st) != 0) {
+        g_disp_conf_loaded = true;
+        return;
+    }
+    if (g_disp_conf_loaded && st.st_mtime == g_disp_conf_mtime)
+        return;
+    g_disp_conf_mtime = st.st_mtime;
     g_disp_conf_loaded = true;
+
     FILE *f = fopen("/mnt/sdcard/.system/configapp/settings.conf", "r");
     if (!f)
         return;
+    int ns_mode = 0, ns_int = 50, ns_sh = 22, ns_eh = 7;
+    int edim = 0, inv = 0, cfilt = 0, omode = 0, oopac = 0, swc = 100, swb = 0;
     char line[128];
     while (fgets(line, sizeof(line), f)) {
         char k[64];
         int v = 0;
         if (sscanf(line, "%63[^=]=%d", k, &v) == 2) {
-            if (strcmp(k, "night_shift_mode") == 0) g_ns_mode = (v < 0 ? 0 : (v > 2 ? 2 : v));
-            else if (strcmp(k, "night_shift_intensity") == 0) g_ns_intensity = (v < 0 ? 0 : (v > 100 ? 100 : v));
-            else if (strcmp(k, "night_shift_start") == 0) g_ns_start_hour = (v < 0 ? 0 : (v > 23 ? 23 : v));
-            else if (strcmp(k, "night_shift_end") == 0) g_ns_end_hour = (v < 0 ? 0 : (v > 23 ? 23 : v));
-            else if (strcmp(k, "extra_dim_pct") == 0) g_extra_dim_pct = (v < 0 ? 0 : (v > 80 ? 80 : v));
-            else if (strcmp(k, "invert_colors") == 0) g_invert_colors = (v != 0) ? 1 : 0;
-            else if (strcmp(k, "color_filter") == 0) g_color_filter = (v < 0 ? 0 : (v > 4 ? 4 : v));
-            else if (strcmp(k, "color_overlay_mode") == 0) g_overlay_mode = (v < 0 ? 0 : (v > 5 ? 5 : v));
-            else if (strcmp(k, "color_overlay_opacity") == 0) g_overlay_opacity = (v < 0 ? 0 : (v > 80 ? 80 : v));
-            else if (strcmp(k, "sw_contrast") == 0) g_sw_contrast = (v < 50 ? 50 : (v > 200 ? 200 : v));
-            else if (strcmp(k, "sw_brightness") == 0) g_sw_brightness = (v < -50 ? -50 : (v > 50 ? 50 : v));
+            if (strcmp(k, "night_shift_mode") == 0) ns_mode = (v < 0 ? 0 : (v > 2 ? 2 : v));
+            else if (strcmp(k, "night_shift_intensity") == 0) ns_int = (v < 0 ? 0 : (v > 100 ? 100 : v));
+            else if (strcmp(k, "night_shift_start") == 0) ns_sh = (v < 0 ? 0 : (v > 23 ? 23 : v));
+            else if (strcmp(k, "night_shift_end") == 0) ns_eh = (v < 0 ? 0 : (v > 23 ? 23 : v));
+            else if (strcmp(k, "extra_dim_pct") == 0) edim = (v < 0 ? 0 : (v > 80 ? 80 : v));
+            else if (strcmp(k, "invert_colors") == 0) inv = (v != 0) ? 1 : 0;
+            else if (strcmp(k, "color_filter") == 0) cfilt = (v < 0 ? 0 : (v > 4 ? 4 : v));
+            else if (strcmp(k, "color_overlay_mode") == 0) omode = (v < 0 ? 0 : (v > 5 ? 5 : v));
+            else if (strcmp(k, "color_overlay_opacity") == 0) oopac = (v < 0 ? 0 : (v > 80 ? 80 : v));
+            else if (strcmp(k, "sw_contrast") == 0) swc = (v < 50 ? 50 : (v > 200 ? 200 : v));
+            else if (strcmp(k, "sw_brightness") == 0) swb = (v < -50 ? -50 : (v > 50 ? 50 : v));
             else if (strcmp(k, "dynamic_refresh_rate") == 0) g_dyn_refresh = (v != 0) ? 1 : 0;
         }
     }
     fclose(f);
+    if (g_ns_mode != ns_mode || g_ns_intensity != ns_int ||
+        g_ns_start_hour != ns_sh || g_ns_end_hour != ns_eh ||
+        g_extra_dim_pct != edim || g_invert_colors != inv ||
+        g_color_filter != cfilt || g_overlay_mode != omode ||
+        g_overlay_opacity != oopac || g_sw_contrast != swc ||
+        g_sw_brightness != swb) {
+        g_ns_mode = ns_mode;
+        g_ns_intensity = ns_int;
+        g_ns_start_hour = ns_sh;
+        g_ns_end_hour = ns_eh;
+        g_extra_dim_pct = edim;
+        g_invert_colors = inv;
+        g_color_filter = cfilt;
+        g_overlay_mode = omode;
+        g_overlay_opacity = oopac;
+        g_sw_contrast = swc;
+        g_sw_brightness = swb;
+        lut_inited = false;
+        fx_lut_inited = false;
+    }
 }
 
 static inline int clamp255(int v)
@@ -380,26 +425,44 @@ static inline uint32_t rgb565_to_xrgb8888_calc(uint32_t px, uint32_t rs, uint32_
     return 0xFF000000U | ((uint32_t)r8 << red_shift) | ((uint32_t)g8 << green_shift) | ((uint32_t)b8 << blue_shift);
 }
 
-static void init_rgb565_lut(void)
+/* Ultra-fast 256-entry per-channel LUT (<5us) for XRGB8888 / RGB888 / RGB565 FX */
+static void init_fx_rgb8_lut(void)
 {
-    display_load_conf_once();
     uint32_t rs, gs, bs;
     display_get_rgb_scales(&rs, &gs, &bs);
-    for (uint32_t i = 0; i < 65536; i++) {
-        rgb565_lut[i] = rgb565_to_xrgb8888_calc(i, rs, gs, bs);
-    }
-    /* Precompute per-channel 256-entry pre-shifted LUTs for fast XRGB8888 FX
-     * (Invert, Color Overlay, SW Contrast/Brightness, Night Shift, Extra Dim) */
     int saved_filter = g_color_filter;
     g_color_filter = 0;
     for (int i = 0; i < 256; i++) {
         int r = i, g = i, b = i;
         display_apply_fx_rgb8(&r, &g, &b, rs, gs, bs);
+        fx_r8_lut[i] = (uint8_t)r;
+        fx_g8_lut[i] = (uint8_t)g;
+        fx_b8_lut[i] = (uint8_t)b;
+        fx_r565_lut[i] = (uint16_t)((r & 0xF8) << 8);
+        fx_g565_lut[i] = (uint16_t)((g & 0xFC) << 3);
+        fx_b565_lut[i] = (uint16_t)(b >> 3);
         fx_r_lut[i] = (uint32_t)r << red_shift;
         fx_g_lut[i] = (uint32_t)g << green_shift;
         fx_b_lut[i] = (uint32_t)b << blue_shift;
     }
     g_color_filter = saved_filter;
+    fx_lut_inited = true;
+}
+
+static void init_rgb565_lut(void)
+{
+    display_load_conf_once();
+    init_fx_rgb8_lut();
+    uint32_t rs, gs, bs;
+    display_get_rgb_scales(&rs, &gs, &bs);
+    for (uint32_t i = 0; i < 65536; i++) {
+        uint32_t px32 = rgb565_to_xrgb8888_calc(i, rs, gs, bs);
+        rgb565_lut[i] = px32;
+        uint32_t r8 = (px32 >> red_shift) & 0xFFU;
+        uint32_t g8 = (px32 >> green_shift) & 0xFFU;
+        uint32_t b8 = (px32 >> blue_shift) & 0xFFU;
+        rgb565_fx_lut16[i] = (uint16_t)(((r8 & 0xF8U) << 8) | ((g8 & 0xFCU) << 3) | (b8 >> 3));
+    }
     lut_inited = true;
 }
 
@@ -411,6 +474,7 @@ void inni_display_set_night_shift(int mode, int intensity_pct, int start_hour, i
     g_ns_start_hour = (start_hour < 0) ? 0 : (start_hour > 23 ? 23 : start_hour);
     g_ns_end_hour   = (end_hour < 0) ? 0 : (end_hour > 23 ? 23 : end_hour);
     lut_inited = false;
+    fx_lut_inited = false;
 }
 
 void inni_display_get_night_shift(int *mode, int *intensity_pct, int *start_hour, int *end_hour)
@@ -427,6 +491,7 @@ void inni_display_set_extra_dim(int pct)
     g_disp_conf_loaded = true;
     g_extra_dim_pct = (pct < 0) ? 0 : (pct > 80 ? 80 : pct);
     lut_inited = false;
+    fx_lut_inited = false;
 }
 
 int inni_display_get_extra_dim(void)
@@ -446,6 +511,7 @@ void inni_display_set_color_fx(int invert, int color_filter, int overlay_mode,
     g_sw_contrast     = (sw_contrast < 50) ? 50 : (sw_contrast > 200 ? 200 : sw_contrast);
     g_sw_brightness   = (sw_brightness < -50) ? -50 : (sw_brightness > 50 ? 50 : sw_brightness);
     lut_inited = false;
+    fx_lut_inited = false;
 }
 
 void inni_display_get_color_fx(int *invert, int *color_filter, int *overlay_mode,
@@ -475,6 +541,7 @@ int inni_fb_get_fps_cap(void)
 
 uint32_t inni_fb_rgb565_to_xrgb8888(uint16_t px)
 {
+    display_load_conf_once();
     if (!lut_inited)
         init_rgb565_lut();
     return rgb565_lut[px];
@@ -774,6 +841,7 @@ void inni_fb_blit_rgb565_rect(const uint16_t *src_base, int src_stride_px,
     if (fb_fd < 0 || !mapped_fb || !src_base)
         return;
 
+    display_load_conf_once();
     if (!lut_inited)
         init_rgb565_lut();
 
@@ -836,13 +904,21 @@ void inni_fb_blit_rgb565_rect(const uint16_t *src_base, int src_stride_px,
     } else {
         if (skip_flip)
             return;
+        uint32_t rs, gs, bs;
+        display_get_rgb_scales(&rs, &gs, &bs);
+        bool has_fx = display_has_active_fx(rs, gs, bs);
         fb_wait_vsync_if_single_buffered();
         for (int r = y; r < y + height; r++) {
             const uint16_t *src_row = src_base + r * src_stride_px + x;
             uint16_t *dst_row = (uint16_t *)(mapped_fb + r * stride + x * 2);
             if (blend_cb) {
                 for (int c = 0; c < width; c++) {
-                    dst_row[c] = blend_cb(x + c, r, src_row[c], blend_user);
+                    uint16_t px = blend_cb(x + c, r, src_row[c], blend_user);
+                    dst_row[c] = has_fx ? rgb565_fx_lut16[px] : px;
+                }
+            } else if (has_fx) {
+                for (int c = 0; c < width; c++) {
+                    dst_row[c] = rgb565_fx_lut16[src_row[c]];
                 }
             } else {
                 /* 32-bit aligned word copy for ARMv7 write-combining simplefb */
@@ -871,6 +947,7 @@ void inni_fb_blit_rgb565_classic_scaled(const uint16_t *src_base, int src_stride
     if (fb_fd < 0 || !mapped_fb || !src_base)
         return;
 
+    display_load_conf_once();
     if (!lut_inited)
         init_rgb565_lut();
 
@@ -958,6 +1035,9 @@ void inni_fb_blit_rgb565_classic_scaled(const uint16_t *src_base, int src_stride
             fb_pan_to_page(0);
         }
     } else {
+        uint32_t rs, gs, bs;
+        display_get_rgb_scales(&rs, &gs, &bs);
+        bool has_fx = display_has_active_fx(rs, gs, bs);
         uint16_t *sw_backbuf16 = (uint16_t *)sw_backbuf;
         for (int sy = sy0, dy = dy0; sy < sy1; sy += 2, dy += 3) {
             const uint16_t *srow0 = src_base + sy * src_stride_px;
@@ -976,6 +1056,12 @@ void inni_fb_blit_rgb565_classic_scaled(const uint16_t *src_base, int src_stride
                     t1 = blend_cb(sx + 1, sy, t1, blend_user);
                     b0 = blend_cb(sx, sy + 1, b0, blend_user);
                     b1 = blend_cb(sx + 1, sy + 1, b1, blend_user);
+                }
+                if (has_fx) {
+                    t0 = rgb565_fx_lut16[t0];
+                    t1 = rgb565_fx_lut16[t1];
+                    b0 = rgb565_fx_lut16[b0];
+                    b1 = rgb565_fx_lut16[b1];
                 }
 
                 uint16_t tm = avg_rgb565(t0, t1);
@@ -1033,17 +1119,52 @@ void inni_fb_present_xrgb8888(const uint32_t *pixels_480x360)
 
     if (vinfo.bits_per_pixel == 16) {
         bool has_fx = display_has_active_fx(rs, gs, bs);
+        if (has_fx && g_color_filter == 0 && !fx_lut_inited)
+            init_fx_rgb8_lut();
         for (int row = 0; row < max_h; row++) {
             const uint32_t *src_row = pixels_480x360 + row * INNI_FB_WIDTH;
             uint16_t *dst_row = (uint16_t *)(dst_fb + row * stride);
-            for (int c = 0; c < max_w; c++) {
-                uint32_t px = src_row[c];
-                int r = (int)((px >> 16) & 0xFFU);
-                int g = (int)((px >> 8) & 0xFFU);
-                int b = (int)(px & 0xFFU);
-                if (has_fx)
+            if (!has_fx) {
+                int c = 0;
+                for (; c + 1 < max_w; c += 2) {
+                    uint32_t p0 = src_row[c];
+                    uint32_t p1 = src_row[c + 1];
+                    uint32_t d0 = ((p0 >> 8) & 0xF800U) | ((p0 >> 5) & 0x07E0U) | ((p0 >> 3) & 0x001FU);
+                    uint32_t d1 = ((p1 >> 8) & 0xF800U) | ((p1 >> 5) & 0x07E0U) | ((p1 >> 3) & 0x001FU);
+                    *(uint32_t *)(dst_row + c) = d0 | (d1 << 16);
+                }
+                if (c < max_w) {
+                    uint32_t p0 = src_row[c];
+                    dst_row[c] = (uint16_t)(((p0 >> 8) & 0xF800U) | ((p0 >> 5) & 0x07E0U) | ((p0 >> 3) & 0x001FU));
+                }
+            } else if (g_color_filter == 0) {
+                int c = 0;
+                for (; c + 1 < max_w; c += 2) {
+                    uint32_t p0 = src_row[c];
+                    uint32_t p1 = src_row[c + 1];
+                    uint32_t d0 = (uint32_t)(fx_r565_lut[(p0 >> 16) & 0xFFU] |
+                                             fx_g565_lut[(p0 >> 8) & 0xFFU] |
+                                             fx_b565_lut[p0 & 0xFFU]);
+                    uint32_t d1 = (uint32_t)(fx_r565_lut[(p1 >> 16) & 0xFFU] |
+                                             fx_g565_lut[(p1 >> 8) & 0xFFU] |
+                                             fx_b565_lut[p1 & 0xFFU]);
+                    *(uint32_t *)(dst_row + c) = d0 | (d1 << 16);
+                }
+                if (c < max_w) {
+                    uint32_t p0 = src_row[c];
+                    dst_row[c] = fx_r565_lut[(p0 >> 16) & 0xFFU] |
+                                 fx_g565_lut[(p0 >> 8) & 0xFFU] |
+                                 fx_b565_lut[p0 & 0xFFU];
+                }
+            } else {
+                for (int c = 0; c < max_w; c++) {
+                    uint32_t px = src_row[c];
+                    int r = (int)((px >> 16) & 0xFFU);
+                    int g = (int)((px >> 8) & 0xFFU);
+                    int b = (int)(px & 0xFFU);
                     display_apply_fx_rgb8(&r, &g, &b, rs, gs, bs);
-                dst_row[c] = (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
+                    dst_row[c] = (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
+                }
             }
         }
         fb_pan_to_page(dst_page);
@@ -1053,24 +1174,38 @@ void inni_fb_present_xrgb8888(const uint32_t *pixels_480x360)
     if (vinfo.bits_per_pixel == 24) {
         bool has_fx = display_has_active_fx(rs, gs, bs);
         bool bgr = (vinfo.blue.offset == 0);
+        if (has_fx && g_color_filter == 0 && !fx_lut_inited)
+            init_fx_rgb8_lut();
         for (int row = 0; row < max_h; row++) {
             const uint32_t *src_row = pixels_480x360 + row * INNI_FB_WIDTH;
             uint8_t *dst_row = dst_fb + row * stride;
-            for (int c = 0; c < max_w; c++) {
-                uint32_t px = src_row[c];
-                int r = (int)((px >> 16) & 0xFFU);
-                int g = (int)((px >> 8) & 0xFFU);
-                int b = (int)(px & 0xFFU);
-                if (has_fx)
+            if (!has_fx) {
+                for (int c = 0; c < max_w; c++) {
+                    uint32_t px = src_row[c];
+                    uint8_t r = (uint8_t)((px >> 16) & 0xFFU);
+                    uint8_t g = (uint8_t)((px >> 8) & 0xFFU);
+                    uint8_t b = (uint8_t)(px & 0xFFU);
+                    if (bgr) { dst_row[c * 3] = b; dst_row[c * 3 + 1] = g; dst_row[c * 3 + 2] = r; }
+                    else     { dst_row[c * 3] = r; dst_row[c * 3 + 1] = g; dst_row[c * 3 + 2] = b; }
+                }
+            } else if (g_color_filter == 0) {
+                for (int c = 0; c < max_w; c++) {
+                    uint32_t px = src_row[c];
+                    uint8_t r = fx_r8_lut[(px >> 16) & 0xFFU];
+                    uint8_t g = fx_g8_lut[(px >> 8) & 0xFFU];
+                    uint8_t b = fx_b8_lut[px & 0xFFU];
+                    if (bgr) { dst_row[c * 3] = b; dst_row[c * 3 + 1] = g; dst_row[c * 3 + 2] = r; }
+                    else     { dst_row[c * 3] = r; dst_row[c * 3 + 1] = g; dst_row[c * 3 + 2] = b; }
+                }
+            } else {
+                for (int c = 0; c < max_w; c++) {
+                    uint32_t px = src_row[c];
+                    int r = (int)((px >> 16) & 0xFFU);
+                    int g = (int)((px >> 8) & 0xFFU);
+                    int b = (int)(px & 0xFFU);
                     display_apply_fx_rgb8(&r, &g, &b, rs, gs, bs);
-                if (bgr) {
-                    dst_row[c * 3 + 0] = (uint8_t)b;
-                    dst_row[c * 3 + 1] = (uint8_t)g;
-                    dst_row[c * 3 + 2] = (uint8_t)r;
-                } else {
-                    dst_row[c * 3 + 0] = (uint8_t)r;
-                    dst_row[c * 3 + 1] = (uint8_t)g;
-                    dst_row[c * 3 + 2] = (uint8_t)b;
+                    if (bgr) { dst_row[c * 3] = (uint8_t)b; dst_row[c * 3 + 1] = (uint8_t)g; dst_row[c * 3 + 2] = (uint8_t)r; }
+                    else     { dst_row[c * 3] = (uint8_t)r; dst_row[c * 3 + 1] = (uint8_t)g; dst_row[c * 3 + 2] = (uint8_t)b; }
                 }
             }
         }
@@ -1088,9 +1223,9 @@ void inni_fb_present_xrgb8888(const uint32_t *pixels_480x360)
             }
         }
     } else if (g_color_filter == 0) {
-        /* Fast 3-LUT path: zero branches, zero multiplies/divisions per pixel */
-        if (!lut_inited)
-            init_rgb565_lut();
+        /* Ultra-fast 3-LUT path: zero branches, zero multiplies, 256-entry LUT only */
+        if (!fx_lut_inited)
+            init_fx_rgb8_lut();
         const int rsh = red_shift, gsh = green_shift, bsh = blue_shift;
         for (int r = 0; r < INNI_FB_HEIGHT; r++) {
             const uint32_t *src_row = pixels_480x360 + r * INNI_FB_WIDTH;
@@ -1388,6 +1523,8 @@ int inni_backlight_get_raw(void)
     return last_bl_hw_val;
 }
 
+static bool g_bt_idle_suspended = false;
+
 void inni_display_enter_early_suspend(void)
 {
     /* Do not enter early_suspend or gate INFRA clocks if USB storage is attached */
@@ -1440,11 +1577,23 @@ void inni_display_enter_early_suspend(void)
         inni_cpu_set_screen_off_clamp(true);
         if (fb_fd >= 0)
             (void)ioctl(fb_fd, FBIOBLANK, FB_BLANK_POWERDOWN);
+        /* Drop MIPI DSI / OVL / RDMA scanout to ~5 Hz while backlight is off
+         * to slash DRAM + display engine power without resetting panel GRAM. */
+        if (inni_backend_get()->refresh_proc)
+            inni_sysfs_write(inni_backend_get()->refresh_proc, "sleep\n");
+        /* Auto-sleep idle Bluetooth/CONSYS when screen turns off with no active
+         * BT connection/stream/scan so MT6627 radio rails power down completely. */
+        if (inni_bt_is_enabled() && !inni_bt_is_connected() &&
+            !inni_bt_a2dp_is_streaming() && !inni_bt_is_scanning() &&
+            !inni_bt_is_receiver_mode()) {
+            g_bt_idle_suspended = true;
+            inni_bt_set_enabled(false);
+        }
         early_suspended = true;
         pthread_mutex_lock(&bl_mutex);
         last_bl_hw_val = 0;
         pthread_mutex_unlock(&bl_mutex);
-        inni_log("[innilib-bl] Nugget 6.18 screen-off (backlight=0 + wheel sleep + cpu clamp)\n");
+        inni_log("[innilib-bl] Nugget 6.18 screen-off (backlight=0 + DSI sleep + wheel sleep + cpu clamp)\n");
         pthread_mutex_unlock(&disp_pwr_mtx);
         return;
     }
@@ -1481,12 +1630,98 @@ void inni_display_enter_early_suspend(void)
     pthread_mutex_unlock(&disp_pwr_mtx);
 }
 
+static uint64_t last_suspend_fail_ms = 0;
+
+static uint64_t pwr_boottime_ms(void)
+{
+    struct timespec ts;
+#ifdef CLOCK_BOOTTIME
+    if (clock_gettime(CLOCK_BOOTTIME, &ts) == 0)
+        return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+#endif
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+/* Dedicated non-blocking sleep worker for Nugget 6.18 kernels:
+ * Writing "mem" to /sys/power/state is synchronous on mainline Linux 6.18,
+ * so running it on a dedicated worker prevents blocking Rockbox's tick_worker
+ * (holding sim_irq_mtx), backlight_thread, or MeUI/ConfigApp main input loops. */
+static pthread_mutex_t g_pwr_sleep_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_pwr_sleep_cond = PTHREAD_COND_INITIALIZER;
+static pthread_t       g_pwr_sleep_thread;
+static bool            g_pwr_sleep_thread_started = false;
+static volatile bool   g_idle_sleep_wanted = false;
+
+static void *pwr_sleep_worker_fn(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&g_pwr_sleep_mtx);
+        while (!g_idle_sleep_wanted)
+            pthread_cond_wait(&g_pwr_sleep_cond, &g_pwr_sleep_mtx);
+        pthread_mutex_unlock(&g_pwr_sleep_mtx);
+
+        /* Brief settle window so rapid wake/cancel clears g_idle_sleep_wanted
+         * before we freeze userspace. */
+        usleep(120000);
+        if (!g_idle_sleep_wanted || !early_suspended)
+            continue;
+
+        pthread_mutex_lock(&disp_pwr_mtx);
+        if (!g_idle_sleep_wanted || !early_suspended ||
+            inni_usb_is_storage_attached() || inni_bt_is_receiver_mode() ||
+            inni_power_usb_online()) {
+            g_idle_sleep_wanted = false;
+            pthread_mutex_unlock(&disp_pwr_mtx);
+            continue;
+        }
+
+        uint64_t now = pwr_boottime_ms();
+        if (last_suspend_fail_ms != 0 && (now - last_suspend_fail_ms) < 60000ULL) {
+            g_idle_sleep_wanted = false;
+            pthread_mutex_unlock(&disp_pwr_mtx);
+            continue;
+        }
+
+        mem_suspend_entered = true;
+        inni_cpu_set_screen_off_clamp(true);
+        inni_log("[innilib-pwr] Entering real Linux sleep (wakeup IRQ armed)\n");
+        pthread_mutex_unlock(&disp_pwr_mtx);
+
+        uint64_t t0 = pwr_boottime_ms();
+        bool ok = inni_sysfs_write("/sys/power/state", "mem\n");
+        if (!ok)
+            ok = inni_sysfs_write("/sys/power/state", "freeze\n");
+        uint64_t elapsed = pwr_boottime_ms() - t0;
+
+        /* Clear g_idle_sleep_wanted on resume so the application's input loop
+         * can process the wake button and call exit_early_suspend() without
+         * racing an immediate re-suspend. Spurious non-key wakes re-arm sleep. */
+        pthread_mutex_lock(&g_pwr_sleep_mtx);
+        g_idle_sleep_wanted = false;
+        pthread_mutex_unlock(&g_pwr_sleep_mtx);
+
+        if (!ok || elapsed < 100ULL) {
+            last_suspend_fail_ms = pwr_boottime_ms();
+        } else {
+            last_suspend_fail_ms = 0;
+        }
+        mem_suspend_entered = false;
+        inni_logf("[innilib-pwr] Woke from real Linux sleep (slept %llu ms, ok=%d)\n",
+                  (unsigned long long)elapsed, ok ? 1 : 0);
+    }
+    return NULL;
+}
+
 void inni_display_exit_early_suspend(void)
 {
+    g_idle_sleep_wanted = false;
     pthread_mutex_lock(&disp_pwr_mtx);
     bool was_suspended = early_suspended;
     bool was_mem_suspend = mem_suspend_entered;
     mem_suspend_entered = false;
+    last_suspend_fail_ms = 0;
 
     inni_sysfs_write("/sys/power/autosleep", "off\n");
     inni_sysfs_write("/sys/power/wake_lock", "nugget_active\n");
@@ -1499,12 +1734,19 @@ void inni_display_exit_early_suspend(void)
             last_bl_hw_val = -1;
             pthread_mutex_unlock(&bl_mutex);
         }
+        /* Restore native DSI refresh rate immediately before unblanking */
+        if (inni_backend_get()->refresh_proc)
+            inni_sysfs_write(inni_backend_get()->refresh_proc, "default\n");
         inni_input_set_touch_scanning(true);
         if (fb_fd >= 0)
             (void)ioctl(fb_fd, FBIOBLANK, FB_BLANK_UNBLANK);
         if (g_pads_restore_on_wake) {
             inni_wheel_pads_set_enabled(true);
             g_pads_restore_on_wake = false;
+        }
+        if (g_bt_idle_suspended) {
+            g_bt_idle_suspended = false;
+            inni_bt_set_enabled(true);
         }
         pthread_mutex_unlock(&disp_pwr_mtx);
         return;
@@ -1572,7 +1814,7 @@ bool inni_display_is_early_suspended(void)
 
 bool inni_power_is_mem_suspended(void)
 {
-    return mem_suspend_entered;
+    return mem_suspend_entered || g_idle_sleep_wanted;
 }
 
 void inni_power_set_idle_sleep(bool allow_suspend)
@@ -1580,6 +1822,7 @@ void inni_power_set_idle_sleep(bool allow_suspend)
     if (!allow_suspend) {
         /* Never block on disp_pwr_mtx when waking (may be called from tick_worker
          * IRQ context while backlight_thread holds disp_pwr_mtx in early_suspend). */
+        g_idle_sleep_wanted = false;
         inni_sysfs_write("/sys/power/autosleep", "off\n");
         inni_sysfs_write("/sys/power/wake_lock", "nugget_active\n");
         if (pthread_mutex_trylock(&disp_pwr_mtx) == 0) {
@@ -1613,16 +1856,35 @@ void inni_power_set_idle_sleep(bool allow_suspend)
     }
     inni_audio_mark_suspended(true);
     if (inni_kernel_is_nugget()) {
-        /* Real Linux suspend (mem / freeze s2idle) woken by MT6323 PWRKEY EINT16 IRQ.
-         * Note: writing /sys/power/state is synchronous and blocks until Center wakes us. */
-        mem_suspend_entered = true;
+        /* Stay awake (screen-off + low-power idle only) while USB/ADB is connected
+         * so ADB sessions and USB transfers never drop; enter deep sleep on battery only. */
+        if (inni_power_usb_online()) {
+            inni_cpu_set_screen_off_clamp(true);
+            pthread_mutex_unlock(&disp_pwr_mtx);
+            return;
+        }
+        /* Back off for 60s if kernel suspend recently failed (e.g. -EBUSY). */
+        uint64_t now = pwr_boottime_ms();
+        if (last_suspend_fail_ms != 0 && (now - last_suspend_fail_ms) < 60000ULL) {
+            pthread_mutex_unlock(&disp_pwr_mtx);
+            return;
+        }
         inni_cpu_set_screen_off_clamp(true);
-        inni_log("[innilib-pwr] Entering real Linux sleep (PMIC PWRKEY wakeup IRQ armed)\n");
         pthread_mutex_unlock(&disp_pwr_mtx);
-        if (!inni_sysfs_write("/sys/power/state", "mem\n"))
-            (void)inni_sysfs_write("/sys/power/state", "freeze\n");
-        mem_suspend_entered = false;
-        inni_log("[innilib-pwr] Woke from real Linux sleep\n");
+
+        /* Signal dedicated sleep worker so callers never block inside /sys/power/state */
+        pthread_mutex_lock(&g_pwr_sleep_mtx);
+        if (!g_pwr_sleep_thread_started) {
+            if (pthread_create(&g_pwr_sleep_thread, NULL, pwr_sleep_worker_fn, NULL) == 0) {
+                pthread_detach(g_pwr_sleep_thread);
+                g_pwr_sleep_thread_started = true;
+            }
+        }
+        if (g_pwr_sleep_thread_started) {
+            g_idle_sleep_wanted = true;
+            pthread_cond_signal(&g_pwr_sleep_cond);
+        }
+        pthread_mutex_unlock(&g_pwr_sleep_mtx);
         return;
     }
     inni_sysfs_write("/sys/power/wake_unlock", "nugget_active\n");

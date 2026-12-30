@@ -24,7 +24,7 @@
  
  	if (!curlun) {		/* Unsupported LUNs are okay */
  		common->bad_lun_okay = 1;
-@@ -1893,7 +1906,7 @@
+@@ -1893,7 +1906,9 @@
  	case INQUIRY:
 -		common->data_size_from_cmnd = common->cmnd[4];
 +		common->data_size_from_cmnd = y1_ipod_vpd_active()

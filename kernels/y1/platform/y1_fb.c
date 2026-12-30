@@ -30,6 +30,12 @@
 #define ATAG_CMDLINE          0x54410009U
 
 static char y1_boot_info[2048];
+enum y1_lcm_type {
+	Y1_LCM_GC9503V = 0,
+	Y1_LCM_ST7701  = 1,
+};
+static bool g_lcm_from_cmdline;
+static enum y1_lcm_type g_lcm_type = Y1_LCM_GC9503V;
 
 static void y1_info_append(const char *fmt, ...)
 {
@@ -72,6 +78,13 @@ static void y1_parse_atags(void)
 			cmd[bytes] = '\0';
 			pr_info("Y1BOOT: ATAG_CMDLINE='%s'\n", cmd);
 			y1_info_append("cmdline=%s\n", cmd);
+			if (strstr(cmd, "st7701") || strstr(cmd, "ST7701")) {
+				g_lcm_type = Y1_LCM_ST7701;
+				g_lcm_from_cmdline = true;
+			} else if (strstr(cmd, "gc9503") || strstr(cmd, "GC9503")) {
+				g_lcm_type = Y1_LCM_GC9503V;
+				g_lcm_from_cmdline = true;
+			}
 		}
 		p += size;
 		count++;
@@ -173,11 +186,20 @@ static ssize_t atags_show(struct kobject *kobj, struct kobj_attribute *attr, cha
 static struct kobj_attribute atags_attr = __ATTR_RO(atags);
 
 /* =========================================================================
- * Built-in Dynamic DSI Refresh Rate (/proc/y1_refresh) & Eco Mode
- * (/proc/dispsys/eco_mode) — ported directly from nugget_refresh.c
+ * Built-in Dynamic DSI Refresh Rate (/proc/y1_refresh), Eco Mode
+ * (/proc/dispsys/eco_mode), and Full Hardware Panel Sleep / Re-Init
+ * (reverse-engineered from stock Y1 3.4 vmlinux: gc9503v_hvga_dsi_vdo_hsd
+ *  and st7701_hvga_dsi_vdo_boe, MIPI_TX 0x10011000, DSI 0x1400C000,
+ *  DISP_DBI LCD_RSTB 0x14012010)
  * ========================================================================= */
 #define Y1_DSI_PHYS      0x1400C000UL
 #define Y1_MIPI_TX_PHYS  0x10011000UL
+#define Y1_LCD_DBI_PHYS  0x14012000UL
+#define REG_LCD_RSTB     0x10U
+#define REG_DSI_START    0x00U
+#define REG_DSI_INTSTA   0x0CU
+#define REG_DSI_CON_CTRL 0x10U
+#define REG_DSI_MODE_CTL 0x14U
 #define REG_DSI_VSA_NL   0x20U
 #define REG_DSI_VBP_NL   0x24U
 #define REG_DSI_VFP_NL   0x28U
@@ -185,19 +207,595 @@ static struct kobj_attribute atags_attr = __ATTR_RO(atags);
 #define REG_DSI_HSA_WC   0x50U
 #define REG_DSI_HBP_WC   0x54U
 #define REG_DSI_HFP_WC   0x58U
+#define REG_DSI_CMDQ_SZ  0x60U
+#define REG_DSI_PHY_LC   0x104U
+#define REG_DSI_PHY_LD0  0x108U
+#define REG_DSI_TIME_C0  0x120U
+#define REG_DSI_CMDQ0    0x180U
+#define REG_MIPI_CON     0x00U
+#define REG_MIPI_CLKLANE 0x04U
+#define REG_MIPI_DLANE0  0x08U
+#define REG_MIPI_DLANE1  0x0CU
+#define REG_MIPI_DLANE2  0x10U
+#define REG_MIPI_TOP_CON 0x40U
+#define REG_MIPI_BG_CON  0x44U
 #define REG_PLL_CON0     0x50U
 #define REG_PLL_CON1     0x54U
 #define REG_PLL_CON2     0x58U
+#define REG_PLL_CON3     0x5CU
+#define REG_PLL_TOP      0x64U
+#define REG_PLL_PWR      0x68U
+#define REG_MIPI_GS_CON  0x74U
+#define REG_MIPI_SW_EN   0x80U
+#define REG_MIPI_SW_C1   0x84U
 
 static void __iomem *g_dsi_base;
 static void __iomem *g_mipi_tx_base;
+static void __iomem *g_lcd_dbi_base;
 static void __iomem *g_ovl_base;
 static void __iomem *g_rdma_base;
 static u32 g_orig_vsa, g_orig_vbp, g_orig_vfp, g_orig_vact;
 static u32 g_orig_hsa, g_orig_hbp, g_orig_hfp;
-static u32 g_orig_pll_con0, g_orig_pll_con1, g_orig_pll_con2;
+static u32 g_orig_mode_ctl;
+static u32 g_orig_pll_con0, g_orig_pll_con1, g_orig_pll_con2, g_orig_pll_con3;
 static u32 g_base_hz = 43;
 static bool g_eco_mode;
+static bool g_panel_asleep;
+
+static void y1_dsi_set_vfp(u32 vfp);
+static void y1_dsi_set_hfp(u32 hfp);
+static void y1_dsi_set_pcw(u32 pcw);
+static void y1_dsi_restore_defaults(void);
+
+#define Y1_LCM_DELAY 0xFFEU
+#define Y1_LCM_END   0xFFDU
+
+struct y1_lcm_cmd {
+	u16 cmd;
+	u8  count;
+	u8  data[52];
+};
+
+/* Stock Y1 LCM1: gc9503v_hvga_dsi_vdo_hsd (extracted from stock 3.4 vmlinux @ 0xc080cee4) */
+static const struct y1_lcm_cmd y1_gc9503v_init[] = {
+	{ 0xf0, 5,  { 0x55, 0xaa, 0x52, 0x08, 0x00 } },
+	{ 0xf6, 2,  { 0x5a, 0x87 } },
+	{ 0xc1, 1,  { 0x3f } },
+	{ 0xcd, 1,  { 0x25 } },
+	{ 0xc9, 1,  { 0x12 } },
+	{ 0xa9, 1,  { 0xad } },
+	{ 0xf8, 1,  { 0x8a } },
+	{ 0xac, 1,  { 0x45 } },
+	{ 0xa7, 1,  { 0x47 } },
+	{ 0xa0, 1,  { 0xbb } },
+	{ 0x86, 4,  { 0x99, 0xa3, 0xa3, 0x31 } },
+	{ 0xfa, 4,  { 0x08, 0x08, 0x00, 0x04 } },
+	{ 0xa3, 1,  { 0x6e } },
+	{ 0xfd, 3,  { 0x28, 0x3c, 0x00 } },
+	{ 0x9a, 1,  { 0x99 } },
+	{ 0x9b, 1,  { 0x70 } },
+	{ 0x82, 2,  { 0x5c, 0x5c } },
+	{ 0xb1, 1,  { 0x10 } },
+	{ 0x7a, 2,  { 0x0f, 0x13 } },
+	{ 0x7b, 2,  { 0x0f, 0x13 } },
+	{ 0x69, 7,  { 0x14, 0x22, 0x14, 0x22, 0x44, 0x22, 0x08 } },
+	{ 0x6b, 1,  { 0x07 } },
+	{ 0x6d, 32, { 0x1d, 0x07, 0x10, 0x03, 0x0e, 0x1f, 0x01, 0x1e,
+		      0x09, 0x0a, 0x0b, 0x0c, 0x1e, 0x1e, 0x1e, 0x1e,
+		      0x1e, 0x1e, 0x1e, 0x1e, 0x14, 0x13, 0x12, 0x11,
+		      0x1e, 0x02, 0x1f, 0x0e, 0x03, 0x10, 0x08, 0x1d } },
+	{ 0x60, 8,  { 0x38, 0x0d, 0x62, 0x62, 0x38, 0x0c, 0x62, 0x62 } },
+	{ 0x61, 8,  { 0x38, 0x0e, 0x62, 0x62, 0x38, 0x0e, 0x62, 0x62 } },
+	{ 0x63, 8,  { 0x38, 0x0b, 0x62, 0x62, 0x38, 0x0a, 0x62, 0x62 } },
+	{ 0x64, 16, { 0x38, 0x09, 0x01, 0x67, 0x03, 0x03, 0x38, 0x07,
+		      0x01, 0x69, 0x03, 0x03, 0x62, 0x62, 0x62, 0x62 } },
+	{ 0x65, 16, { 0x38, 0x05, 0x01, 0x6b, 0x00, 0x03, 0x38, 0x03,
+		      0x01, 0x6d, 0x03, 0x03, 0x62, 0x62, 0x62, 0x62 } },
+	{ 0x66, 16, { 0xc1, 0x7c, 0x08, 0x13, 0x00, 0x03, 0xc1, 0x7c,
+		      0x08, 0x13, 0x03, 0x03, 0x72, 0x72, 0x72, 0x72 } },
+	{ 0x67, 16, { 0xc8, 0x13, 0x01, 0x7c, 0x00, 0x03, 0xc8, 0x13,
+		      0x01, 0x7c, 0x03, 0x03, 0x72, 0x72, 0x72, 0x72 } },
+	{ 0xd1, 52, { 0x00, 0x00, 0x00, 0x0c, 0x00, 0x22, 0x00, 0x32,
+		      0x00, 0x46, 0x00, 0x66, 0x00, 0x84, 0x00, 0xad,
+		      0x00, 0xd5, 0x01, 0x12, 0x01, 0x4a, 0x01, 0xa4,
+		      0x01, 0xee, 0x01, 0xf0, 0x02, 0x36, 0x02, 0x88,
+		      0x02, 0xbe, 0x03, 0x01, 0x03, 0x38, 0x03, 0x62,
+		      0x03, 0x81, 0x03, 0xa1, 0x03, 0xcd, 0x03, 0xd8,
+		      0x03, 0xe0, 0x03, 0xff } },
+	{ 0xd2, 52, { 0x00, 0x00, 0x00, 0x0c, 0x00, 0x22, 0x00, 0x32,
+		      0x00, 0x46, 0x00, 0x66, 0x00, 0x84, 0x00, 0xad,
+		      0x00, 0xd5, 0x01, 0x12, 0x01, 0x4a, 0x01, 0xa4,
+		      0x01, 0xee, 0x01, 0xf0, 0x02, 0x36, 0x02, 0x88,
+		      0x02, 0xbe, 0x03, 0x01, 0x03, 0x38, 0x03, 0x62,
+		      0x03, 0x81, 0x03, 0xa1, 0x03, 0xcd, 0x03, 0xd8,
+		      0x03, 0xe0, 0x03, 0xff } },
+	{ 0xd3, 52, { 0x00, 0x00, 0x00, 0x0c, 0x00, 0x22, 0x00, 0x32,
+		      0x00, 0x46, 0x00, 0x66, 0x00, 0x84, 0x00, 0xad,
+		      0x00, 0xd5, 0x01, 0x12, 0x01, 0x4a, 0x01, 0xa4,
+		      0x01, 0xee, 0x01, 0xf0, 0x02, 0x36, 0x02, 0x88,
+		      0x02, 0xbe, 0x03, 0x01, 0x03, 0x38, 0x03, 0x62,
+		      0x03, 0x81, 0x03, 0xa1, 0x03, 0xcd, 0x03, 0xd8,
+		      0x03, 0xe0, 0x03, 0xff } },
+	{ 0xd4, 52, { 0x00, 0x00, 0x00, 0x0c, 0x00, 0x22, 0x00, 0x32,
+		      0x00, 0x46, 0x00, 0x66, 0x00, 0x84, 0x00, 0xad,
+		      0x00, 0xd5, 0x01, 0x12, 0x01, 0x4a, 0x01, 0xa4,
+		      0x01, 0xee, 0x01, 0xf0, 0x02, 0x36, 0x02, 0x88,
+		      0x02, 0xbe, 0x03, 0x01, 0x03, 0x38, 0x03, 0x62,
+		      0x03, 0x81, 0x03, 0xa1, 0x03, 0xcd, 0x03, 0xd8,
+		      0x03, 0xe0, 0x03, 0xff } },
+	{ 0xd5, 52, { 0x00, 0x00, 0x00, 0x0c, 0x00, 0x22, 0x00, 0x32,
+		      0x00, 0x46, 0x00, 0x66, 0x00, 0x84, 0x00, 0xad,
+		      0x00, 0xd5, 0x01, 0x12, 0x01, 0x4a, 0x01, 0xa4,
+		      0x01, 0xee, 0x01, 0xf0, 0x02, 0x36, 0x02, 0x88,
+		      0x02, 0xbe, 0x03, 0x01, 0x03, 0x38, 0x03, 0x62,
+		      0x03, 0x81, 0x03, 0xa1, 0x03, 0xcd, 0x03, 0xd8,
+		      0x03, 0xe0, 0x03, 0xff } },
+	{ 0xd6, 52, { 0x00, 0x00, 0x00, 0x0c, 0x00, 0x22, 0x00, 0x32,
+		      0x00, 0x46, 0x00, 0x66, 0x00, 0x84, 0x00, 0xad,
+		      0x00, 0xd5, 0x01, 0x12, 0x01, 0x4a, 0x01, 0xa4,
+		      0x01, 0xee, 0x01, 0xf0, 0x02, 0x36, 0x02, 0x88,
+		      0x02, 0xbe, 0x03, 0x01, 0x03, 0x38, 0x03, 0x62,
+		      0x03, 0x81, 0x03, 0xa1, 0x03, 0xcd, 0x03, 0xd8,
+		      0x03, 0xe0, 0x03, 0xff } },
+	{ 0x11, 0,  { 0 } },
+	{ Y1_LCM_DELAY, 120, { 0 } },
+	{ 0x29, 0,  { 0 } },
+	{ Y1_LCM_DELAY, 20,  { 0 } },
+	{ Y1_LCM_END, 0, { 0 } },
+};
+
+/* Stock Y1 LCM1 suspend (extracted from stock 3.4 vmlinux @ 0xc080da24) */
+static const struct y1_lcm_cmd y1_gc9503v_suspend[] = {
+	{ 0xf0, 5, { 0x55, 0xaa, 0x52, 0x08, 0x00 } },
+	{ 0xc1, 1, { 0x3f } },
+	{ 0x6c, 1, { 0x60 } },
+	{ Y1_LCM_DELAY, 20, { 0 } },
+	{ 0xb1, 1, { 0x00 } },
+	{ 0xfa, 4, { 0x7f, 0x00, 0x00, 0x00 } },
+	{ Y1_LCM_DELAY, 20, { 0 } },
+	{ 0x6c, 1, { 0x50 } },
+	{ Y1_LCM_DELAY, 10, { 0 } },
+	{ 0x28, 0, { 0 } },
+	{ Y1_LCM_DELAY, 50, { 0 } },
+	{ 0x10, 0, { 0 } },
+	{ Y1_LCM_DELAY, 20, { 0 } },
+	{ 0xf0, 5, { 0x55, 0xaa, 0x52, 0x08, 0x00 } },
+	{ 0xc2, 1, { 0xce } },
+	{ 0xc3, 1, { 0xcd } },
+	{ 0xc6, 1, { 0xfc } },
+	{ 0xc5, 1, { 0x03 } },
+	{ 0xcd, 1, { 0x64 } },
+	{ 0xc4, 1, { 0xff } },
+	{ 0xc9, 1, { 0xcd } },
+	{ 0xf6, 2, { 0x5a, 0x87 } },
+	{ 0xfd, 3, { 0xaa, 0xaa, 0x0a } },
+	{ 0xfe, 2, { 0x6a, 0x0a } },
+	{ 0x78, 2, { 0x2a, 0xaa } },
+	{ 0x92, 2, { 0x17, 0x08 } },
+	{ 0x77, 2, { 0xaa, 0x2a } },
+	{ 0x76, 2, { 0xaa, 0xaa } },
+	{ 0x84, 1, { 0x00 } },
+	{ 0x78, 2, { 0x2b, 0xba } },
+	{ 0x89, 1, { 0x73 } },
+	{ 0x88, 1, { 0x3a } },
+	{ 0x85, 1, { 0xb0 } },
+	{ 0x76, 2, { 0xeb, 0xaa } },
+	{ 0x94, 1, { 0x80 } },
+	{ 0x87, 3, { 0x04, 0x07, 0x30 } },
+	{ 0x93, 1, { 0x27 } },
+	{ 0xaf, 1, { 0x02 } },
+	{ Y1_LCM_END, 0, { 0 } },
+};
+
+/* Stock Y1 LCM2: st7701_hvga_dsi_vdo_boe (extracted from stock 3.4 vmlinux @ 0xc080e564) */
+static const struct y1_lcm_cmd y1_st7701_init[] = {
+	{ 0xff, 5,  { 0x77, 0x01, 0x00, 0x00, 0x13 } },
+	{ 0xef, 1,  { 0x08 } },
+	{ 0xff, 5,  { 0x77, 0x01, 0x00, 0x00, 0x10 } },
+	{ 0xc0, 2,  { 0x2c, 0x00 } },
+	{ 0xc1, 2,  { 0x10, 0x0c } },
+	{ 0xc2, 2,  { 0x21, 0x0a } },
+	{ 0xcc, 1,  { 0x10 } },
+	{ 0xb0, 16, { 0x00, 0x0b, 0x12, 0x0d, 0x10, 0x06, 0x02, 0x08,
+		      0x07, 0x1f, 0x04, 0x11, 0x0f, 0x29, 0x31, 0x1e } },
+	{ 0xb1, 16, { 0x00, 0x0b, 0x13, 0x0d, 0x11, 0x06, 0x03, 0x08,
+		      0x07, 0x20, 0x04, 0x12, 0x11, 0x29, 0x31, 0x1e } },
+	{ 0xff, 5,  { 0x77, 0x01, 0x00, 0x00, 0x11 } },
+	{ 0xb0, 1,  { 0x5d } },
+	{ 0xb1, 1,  { 0x72 } },
+	{ 0xb2, 1,  { 0x84 } },
+	{ 0xb3, 1,  { 0x80 } },
+	{ 0xb5, 1,  { 0x4d } },
+	{ 0xb7, 1,  { 0x85 } },
+	{ 0xb8, 1,  { 0x20 } },
+	{ 0xb9, 1,  { 0x10 } },
+	{ 0xc1, 1,  { 0x78 } },
+	{ 0xc2, 1,  { 0x78 } },
+	{ 0xd0, 1,  { 0x88 } },
+	{ Y1_LCM_DELAY, 100, { 0 } },
+	{ 0xe0, 3,  { 0x80, 0x00, 0x02 } },
+	{ 0xe1, 11, { 0x05, 0x00, 0x07, 0x00, 0x06, 0x00, 0x08, 0x00,
+		      0x00, 0x33, 0x33 } },
+	{ 0xe2, 12, { 0x00, 0x00, 0x30, 0x30, 0x01, 0x00, 0x00, 0x00,
+		      0x01, 0x00, 0x00, 0x00 } },
+	{ 0xe3, 4,  { 0x00, 0x00, 0x11, 0x11 } },
+	{ 0xe4, 2,  { 0x44, 0x44 } },
+	{ 0xe5, 16, { 0x0c, 0x78, 0x00, 0xe0, 0x0e, 0x7a, 0x00, 0xe0,
+		      0x08, 0x74, 0x00, 0xe0, 0x0a, 0x76, 0x00, 0xe0 } },
+	{ 0xe6, 4,  { 0x00, 0x00, 0x11, 0x11 } },
+	{ 0xe7, 2,  { 0x44, 0x44 } },
+	{ 0xe8, 16, { 0x0d, 0x79, 0x00, 0xe0, 0x0f, 0x7b, 0x00, 0xe0,
+		      0x09, 0x75, 0x00, 0xe0, 0x0b, 0x77, 0x00, 0xe0 } },
+	{ 0xe9, 2,  { 0x36, 0x00 } },
+	{ 0xeb, 7,  { 0x00, 0x01, 0xe4, 0xe4, 0x44, 0x88, 0x40 } },
+	{ 0xed, 16, { 0xa1, 0xc2, 0xfb, 0x0f, 0x67, 0x45, 0xff, 0xff,
+		      0xff, 0xff, 0x54, 0x76, 0xf0, 0xbf, 0x2c, 0x1a } },
+	{ 0xef, 6,  { 0x10, 0x0d, 0x04, 0x08, 0x3f, 0x1f } },
+	{ 0xff, 5,  { 0x77, 0x01, 0x00, 0x00, 0x13 } },
+	{ 0xe8, 2,  { 0x00, 0x0e } },
+	{ 0xff, 5,  { 0x77, 0x01, 0x00, 0x00, 0x00 } },
+	{ 0x11, 0,  { 0 } },
+	{ Y1_LCM_DELAY, 120, { 0 } },
+	{ 0xff, 5,  { 0x77, 0x01, 0x00, 0x00, 0x13 } },
+	{ 0xe8, 2,  { 0x00, 0x0c } },
+	{ Y1_LCM_DELAY, 10,  { 0 } },
+	{ 0xe8, 2,  { 0x00, 0x00 } },
+	{ 0xff, 5,  { 0x77, 0x01, 0x00, 0x00, 0x00 } },
+	{ 0x29, 0,  { 0 } },
+	{ Y1_LCM_DELAY, 20, { 0 } },
+	{ Y1_LCM_END, 0, { 0 } },
+};
+
+/* Stock Y1 LCM2 suspend (extracted from stock 3.4 vmlinux @ 0xc080f29c) */
+static const struct y1_lcm_cmd y1_st7701_suspend[] = {
+	{ 0x28, 0, { 0 } },
+	{ Y1_LCM_DELAY, 10,  { 0 } },
+	{ 0x10, 0, { 0 } },
+	{ Y1_LCM_DELAY, 120, { 0 } },
+	{ 0xff, 6, { 0x77, 0x01, 0x00, 0x00, 0x00, 0x80 } },
+	{ 0xff, 5, { 0x77, 0x01, 0x00, 0x00, 0x80 } },
+	{ Y1_LCM_END, 0, { 0 } },
+};
+
+static void y1_dsi_wait_not_busy(void)
+{
+	int tries;
+
+	if (!g_dsi_base)
+		return;
+	for (tries = 0; tries < 2000; tries++) {
+		if (!(readl(g_dsi_base + REG_DSI_INTSTA) & BIT(31)))
+			break;
+		udelay(50);
+	}
+}
+
+/* Exact MT6572 DSI_set_cmdq_V2 encoding (verified from stock vmlinux @ 0xc041f568) */
+static void y1_dsi_send_dcs(u8 cmd, u8 count, const u8 *para)
+{
+	u32 word;
+	int i, tries;
+
+	if (!g_dsi_base)
+		return;
+
+	y1_dsi_wait_not_busy();
+
+	if (count <= 1) {
+		if (count == 0)
+			word = ((u32)cmd << 16) | 0x0500U;
+		else
+			word = ((u32)para[0] << 24) | ((u32)cmd << 16) | 0x1500U;
+		writel(word, g_dsi_base + REG_DSI_CMDQ0);
+		writel(1U, g_dsi_base + REG_DSI_CMDQ_SZ);
+	} else {
+		u32 total = (u32)count + 1U;
+		u32 slots = ((u32)count >> 2) + 2U;
+
+		/* Type 2 Long Packet, Data Type 0x39 (DCS Long Write) */
+		writel((total << 16) | 0x3902U, g_dsi_base + REG_DSI_CMDQ0);
+		/* Pack cmd + para[0..count-1] little-endian into CMDQ1..CMDQ(slots-1) */
+		for (i = 0; i < (int)(slots - 1U); i++) {
+			u32 w = 0;
+			int b;
+
+			for (b = 0; b < 4; b++) {
+				int idx = i * 4 + b;
+				u8 val = 0;
+
+				if (idx == 0)
+					val = cmd;
+				else if (idx - 1 < (int)count)
+					val = para[idx - 1];
+				w |= ((u32)val << (b * 8));
+			}
+			writel(w, g_dsi_base + REG_DSI_CMDQ0 + 4U + (u32)i * 4U);
+		}
+		writel(slots, g_dsi_base + REG_DSI_CMDQ_SZ);
+	}
+
+	writel(readl(g_dsi_base + REG_DSI_INTSTA) & ~BIT(1), g_dsi_base + REG_DSI_INTSTA);
+	writel(0U, g_dsi_base + REG_DSI_START);
+	writel(1U, g_dsi_base + REG_DSI_START);
+	for (tries = 0; tries < 500; tries++) {
+		if (readl(g_dsi_base + REG_DSI_INTSTA) & BIT(1))
+			break;
+		udelay(50);
+	}
+	writel(readl(g_dsi_base + REG_DSI_INTSTA) & ~BIT(1), g_dsi_base + REG_DSI_INTSTA);
+	y1_dsi_wait_not_busy();
+}
+
+static void y1_lcm_push_table(const struct y1_lcm_cmd *tbl)
+{
+	int i;
+
+	for (i = 0; tbl[i].cmd != Y1_LCM_END; i++) {
+		if (tbl[i].cmd == Y1_LCM_DELAY) {
+			msleep(tbl[i].count);
+		} else {
+			y1_dsi_send_dcs((u8)tbl[i].cmd, tbl[i].count, tbl[i].data);
+		}
+	}
+}
+
+static void y1_lcd_set_reset(bool high)
+{
+	if (!g_lcd_dbi_base)
+		return;
+	writel(high ? 1U : 0U, g_lcd_dbi_base + REG_LCD_RSTB);
+	mb();
+}
+
+static void y1_dsi_clk_hs_mode(bool enter)
+{
+	u32 v = readl(g_dsi_base + REG_DSI_PHY_LC);
+
+	if (enter) {
+		if (v & BIT(0))
+			return;
+		writel(v & ~BIT(1), g_dsi_base + REG_DSI_PHY_LC);
+		udelay(1000);
+		writel(readl(g_dsi_base + REG_DSI_PHY_LC) | BIT(0), g_dsi_base + REG_DSI_PHY_LC);
+		udelay(1000);
+	} else {
+		if (!(v & BIT(0)))
+			return;
+		writel(v & ~BIT(0), g_dsi_base + REG_DSI_PHY_LC);
+	}
+}
+
+static void y1_dsi_ulp_enter(void)
+{
+	u32 lc = readl(g_dsi_base + REG_DSI_PHY_LC);
+	u32 ld = readl(g_dsi_base + REG_DSI_PHY_LD0);
+
+	if (!(lc & BIT(1))) {
+		writel(lc & ~BIT(0), g_dsi_base + REG_DSI_PHY_LC);
+		udelay(1000);
+		writel((lc & ~(BIT(0) | BIT(1))) | BIT(1), g_dsi_base + REG_DSI_PHY_LC);
+	}
+	if (!(ld & BIT(1)))
+		writel(ld | BIT(1), g_dsi_base + REG_DSI_PHY_LD0);
+	udelay(1000);
+}
+
+static void y1_dsi_ulp_exit(void)
+{
+	u32 lc = readl(g_dsi_base + REG_DSI_PHY_LC);
+	u32 ld = readl(g_dsi_base + REG_DSI_PHY_LD0);
+
+	if (lc & BIT(1)) {
+		writel(lc & ~BIT(1), g_dsi_base + REG_DSI_PHY_LC);
+		udelay(1000);
+		writel(readl(g_dsi_base + REG_DSI_PHY_LC) | BIT(2), g_dsi_base + REG_DSI_PHY_LC);
+		udelay(1000);
+		writel(readl(g_dsi_base + REG_DSI_PHY_LC) & ~BIT(2), g_dsi_base + REG_DSI_PHY_LC);
+	}
+	if (ld & BIT(1)) {
+		writel(ld & ~BIT(1), g_dsi_base + REG_DSI_PHY_LD0);
+		udelay(1000);
+		writel(readl(g_dsi_base + REG_DSI_PHY_LD0) | BIT(2), g_dsi_base + REG_DSI_PHY_LD0);
+		udelay(1000);
+		writel(readl(g_dsi_base + REG_DSI_PHY_LD0) & ~BIT(2), g_dsi_base + REG_DSI_PHY_LD0);
+		udelay(1000);
+	}
+}
+
+/* Exact MT6572 DSI_PHY_clk_switch(0) power-down (verified @ 0xc041d334) */
+static void y1_mipi_phy_power_off(void)
+{
+	u32 sw = readl(g_mipi_tx_base + REG_MIPI_SW_C1);
+
+	sw |= BIT(0) | BIT(1) | BIT(7) | BIT(8) | BIT(14) | BIT(15);
+	sw &= ~(BIT(20) | BIT(21));
+	writel(sw, g_mipi_tx_base + REG_MIPI_SW_C1);
+	writel(readl(g_mipi_tx_base + REG_MIPI_SW_EN) | BIT(0), g_mipi_tx_base + REG_MIPI_SW_EN);
+
+	writel(readl(g_mipi_tx_base + REG_PLL_CON0) & ~BIT(0), g_mipi_tx_base + REG_PLL_CON0);
+	udelay(1000);
+
+	writel((readl(g_mipi_tx_base + REG_MIPI_TOP_CON) | BIT(11)) & ~BIT(1),
+	       g_mipi_tx_base + REG_MIPI_TOP_CON);
+	writel(readl(g_mipi_tx_base + REG_MIPI_CLKLANE) & ~BIT(0), g_mipi_tx_base + REG_MIPI_CLKLANE);
+	writel(readl(g_mipi_tx_base + REG_MIPI_DLANE0)  & ~BIT(0), g_mipi_tx_base + REG_MIPI_DLANE0);
+	writel(readl(g_mipi_tx_base + REG_MIPI_DLANE1)  & ~BIT(0), g_mipi_tx_base + REG_MIPI_DLANE1);
+	writel(readl(g_mipi_tx_base + REG_MIPI_DLANE2)  & ~BIT(0), g_mipi_tx_base + REG_MIPI_DLANE2);
+	udelay(1000);
+
+	writel(readl(g_mipi_tx_base + REG_MIPI_CON) & ~(BIT(1) | BIT(0)), g_mipi_tx_base + REG_MIPI_CON);
+	writel(readl(g_mipi_tx_base + REG_PLL_TOP) & ~(3U << 8), g_mipi_tx_base + REG_PLL_TOP);
+	writel(readl(g_mipi_tx_base + REG_PLL_CON1) & ~BIT(0), g_mipi_tx_base + REG_PLL_CON1);
+	writel((readl(g_mipi_tx_base + REG_PLL_PWR) | BIT(1)) & ~BIT(0), g_mipi_tx_base + REG_PLL_PWR);
+	udelay(1000);
+
+	writel(readl(g_mipi_tx_base + REG_MIPI_BG_CON) & ~(BIT(1) | BIT(0)), g_mipi_tx_base + REG_MIPI_BG_CON);
+	udelay(1000);
+}
+
+/* Exact MT6572 DSI_PHY_clk_setting() + DSI_PHY_clk_switch(1) (verified @ 0xc041d094) */
+static void y1_mipi_phy_power_on(void)
+{
+	writel(readl(g_mipi_tx_base + REG_MIPI_TOP_CON) | BIT(1), g_mipi_tx_base + REG_MIPI_TOP_CON);
+	writel(readl(g_mipi_tx_base + REG_MIPI_BG_CON) | BIT(1) | BIT(0), g_mipi_tx_base + REG_MIPI_BG_CON);
+	udelay(1000);
+
+	writel(readl(g_mipi_tx_base + REG_MIPI_CON) | BIT(1) | BIT(0), g_mipi_tx_base + REG_MIPI_CON);
+	writel(readl(g_mipi_tx_base + REG_PLL_PWR) | BIT(0), g_mipi_tx_base + REG_PLL_PWR);
+	udelay(1000);
+	writel(readl(g_mipi_tx_base + REG_PLL_PWR) & ~BIT(1), g_mipi_tx_base + REG_PLL_PWR);
+
+	writel(g_orig_pll_con0 & ~BIT(0), g_mipi_tx_base + REG_PLL_CON0);
+	writel((g_orig_pll_con1 | BIT(0) | BIT(1)) & ~BIT(2), g_mipi_tx_base + REG_PLL_CON1);
+	writel(g_orig_pll_con2, g_mipi_tx_base + REG_PLL_CON2);
+	writel(g_orig_pll_con3 ? g_orig_pll_con3 : 0x048b048bU, g_mipi_tx_base + REG_PLL_CON3);
+
+	writel(readl(g_mipi_tx_base + REG_MIPI_CLKLANE) | BIT(0), g_mipi_tx_base + REG_MIPI_CLKLANE);
+	writel(readl(g_mipi_tx_base + REG_MIPI_DLANE0)  | BIT(0), g_mipi_tx_base + REG_MIPI_DLANE0);
+	writel(readl(g_mipi_tx_base + REG_MIPI_DLANE1)  | BIT(0), g_mipi_tx_base + REG_MIPI_DLANE1);
+	writel(readl(g_mipi_tx_base + REG_MIPI_DLANE2)  | BIT(0), g_mipi_tx_base + REG_MIPI_DLANE2);
+
+	writel(g_orig_pll_con0 | BIT(0), g_mipi_tx_base + REG_PLL_CON0);
+	udelay(1000);
+	writel(readl(g_mipi_tx_base + REG_PLL_CON1) | BIT(2), g_mipi_tx_base + REG_PLL_CON1);
+	writel(readl(g_mipi_tx_base + REG_PLL_TOP) | (3U << 8), g_mipi_tx_base + REG_PLL_TOP);
+	writel(readl(g_mipi_tx_base + REG_MIPI_GS_CON) | BIT(6) | BIT(7), g_mipi_tx_base + REG_MIPI_GS_CON);
+
+	/* DSI_PHY_clk_switch(1): release SW override and enable clock path */
+	writel(readl(g_mipi_tx_base + REG_MIPI_TOP_CON) & ~BIT(11), g_mipi_tx_base + REG_MIPI_TOP_CON);
+	writel(readl(g_mipi_tx_base + REG_MIPI_SW_EN) & ~BIT(0), g_mipi_tx_base + REG_MIPI_SW_EN);
+}
+
+/* Exact stock MT6572 OVL/RDMA stop & reset/start (verified @ 0xc0437a3c, 0xc043a058) */
+static void y1_ovl_rdma_stop(void)
+{
+	if (g_ovl_base) {
+		writel(0U, g_ovl_base + 0x004U);
+		writel(0U, g_ovl_base + 0x00CU); /* OVL_EN = 0 */
+		writel(0U, g_ovl_base + 0x008U);
+	}
+	if (g_rdma_base) {
+		writel(readl(g_rdma_base + 0x010U) & ~BIT(0), g_rdma_base + 0x010U); /* RDMA_EN = 0 */
+		writel(0U, g_rdma_base + 0x000U);
+		writel(0U, g_rdma_base + 0x004U);
+	}
+	mb();
+}
+
+static void y1_ovl_rdma_reset_start(void)
+{
+	int tries;
+
+	if (g_ovl_base) {
+		writel(1U, g_ovl_base + 0x014U); /* OVL_RST = 1 */
+		udelay(100);
+		writel(0U, g_ovl_base + 0x014U);
+		writel(0xFU, g_ovl_base + 0x004U);
+		writel(1U, g_ovl_base + 0x00CU); /* OVL_EN = 1 */
+	}
+	if (g_rdma_base) {
+		u32 gc = readl(g_rdma_base + 0x010U);
+
+		writel(gc | BIT(4), g_rdma_base + 0x010U); /* RDMA SOFT_RESET */
+		for (tries = 0; tries < 2000; tries++) {
+			if ((readl(g_rdma_base + 0x010U) & 0x700U) == 0x100U)
+				break;
+			udelay(10);
+		}
+		writel(gc & ~BIT(4), g_rdma_base + 0x010U);
+		writel(0x3FU, g_rdma_base + 0x000U);
+		writel((readl(g_rdma_base + 0x010U) & ~BIT(4)) | BIT(0), g_rdma_base + 0x010U);
+	}
+	mb();
+}
+
+static void y1_dsi_panel_enter_sleep(void)
+{
+	if (!g_dsi_base || !g_mipi_tx_base || g_panel_asleep)
+		return;
+
+	/* 1. Stop OVL & RDMA0 FIRST so RDMA FIFO never overflows while DSI is off */
+	y1_ovl_rdma_stop();
+
+	/* 2. Stop DSI video mode, exit HS clock, switch to Command Mode */
+	writel(readl(g_dsi_base + REG_DSI_START) & ~BIT(0), g_dsi_base + REG_DSI_START);
+	msleep(25);
+	writel(readl(g_dsi_base + REG_DSI_MODE_CTL) & ~3U, g_dsi_base + REG_DSI_MODE_CTL);
+	y1_dsi_clk_hs_mode(false);
+	y1_dsi_wait_not_busy();
+
+	/* 3. Push stock panel deep-standby suspend table */
+	if (g_lcm_type == Y1_LCM_ST7701) {
+		y1_lcm_push_table(y1_st7701_suspend);
+		msleep(50);
+	} else {
+		y1_lcm_push_table(y1_gc9503v_suspend);
+		y1_lcd_set_reset(true);
+		msleep(50);
+	}
+
+	/* 4. Enter ULP mode on clock & data lane 0, disable DSI clk, power off MIPI_TX PHY */
+	y1_dsi_wait_not_busy();
+	y1_dsi_ulp_enter();
+	writel(readl(g_dsi_base + REG_DSI_CON_CTRL) & ~BIT(1), g_dsi_base + REG_DSI_CON_CTRL);
+	y1_mipi_phy_power_off();
+	g_panel_asleep = true;
+}
+
+static void y1_dsi_panel_exit_sleep(void)
+{
+	u32 t0;
+
+	if (!g_dsi_base || !g_mipi_tx_base || !g_panel_asleep)
+		return;
+
+	/* 1. Full MIPI_TX PHY power-up (LDOs, lanes, PLL) */
+	y1_mipi_phy_power_on();
+
+	/* 2. DSI_SleepOut + DSI_Wakeup + DSI_EnableClk + DSI_Reset (verified @ 0xc0424cec) */
+	writel(readl(g_dsi_base + REG_DSI_MODE_CTL) | BIT(20), g_dsi_base + REG_DSI_MODE_CTL);
+	t0 = (readl(g_dsi_base + REG_DSI_TIME_C0) & ~0xFFFFFU) | 0x1B207U;
+	writel(t0, g_dsi_base + REG_DSI_TIME_C0);
+	writel(readl(g_dsi_base + REG_DSI_START) & ~BIT(2), g_dsi_base + REG_DSI_START);
+	writel(readl(g_dsi_base + REG_DSI_START) | BIT(2), g_dsi_base + REG_DSI_START);
+	udelay(1000);
+	writel(readl(g_dsi_base + REG_DSI_MODE_CTL) & ~BIT(20), g_dsi_base + REG_DSI_MODE_CTL);
+	y1_dsi_ulp_exit();
+
+	writel(readl(g_dsi_base + REG_DSI_CON_CTRL) | BIT(1), g_dsi_base + REG_DSI_CON_CTRL);
+	writel(readl(g_dsi_base + REG_DSI_CON_CTRL) | BIT(0), g_dsi_base + REG_DSI_CON_CTRL);
+	writel(readl(g_dsi_base + REG_DSI_CON_CTRL) & ~BIT(0), g_dsi_base + REG_DSI_CON_CTRL);
+
+	/* 3. Switch to Command Mode and run FULL stock lcm_init() (HW reset + init table) */
+	writel(readl(g_dsi_base + REG_DSI_MODE_CTL) & ~3U, g_dsi_base + REG_DSI_MODE_CTL);
+	if (g_lcm_type == Y1_LCM_ST7701) {
+		y1_lcd_set_reset(true);
+		msleep(20);
+		y1_lcd_set_reset(false);
+		msleep(50);
+		y1_lcd_set_reset(true);
+		msleep(150);
+		y1_lcm_push_table(y1_st7701_init);
+	} else {
+		y1_lcd_set_reset(true);
+		msleep(10);
+		y1_lcd_set_reset(false);
+		msleep(10);
+		y1_lcd_set_reset(true);
+		msleep(120);
+		y1_lcm_push_table(y1_gc9503v_init);
+	}
+
+	/* 4. Enter HS clock mode, restore native Video Mode timings, and restart
+	 *    OVL -> RDMA0 -> DSI in frame-synchronized lockstep */
+	y1_dsi_clk_hs_mode(true);
+	writel(g_orig_mode_ctl, g_dsi_base + REG_DSI_MODE_CTL);
+	y1_dsi_restore_defaults();
+	y1_ovl_rdma_reset_start();
+	writel(0U, g_dsi_base + REG_DSI_START);
+	writel(1U, g_dsi_base + REG_DSI_START);
+	g_panel_asleep = false;
+}
 
 static void y1_dsi_set_vfp(u32 vfp)
 {
@@ -327,6 +925,10 @@ static ssize_t y1_refresh_write(struct file *f, const char __user *buf, size_t c
 
 	if (strncmp(kbuf, "default", 7) == 0) {
 		y1_dsi_restore_defaults();
+	} else if (strncmp(kbuf, "sleep", 5) == 0) {
+		/* Safe low-power scanout throttle without resetting OVL/RDMA/MIPI PHY
+		 * or panel GRAM, which desyncs DSI video mode on wake. */
+		y1_dsi_apply_target_hz(30);
 	} else if (sscanf(kbuf, "hz %u", &val) == 1) {
 		y1_dsi_apply_target_hz(val);
 	} else if (sscanf(kbuf, "vfp %u", &val) == 1) {
@@ -425,6 +1027,7 @@ static void y1_fb_init_refresh_proc(void)
 
 	g_dsi_base = ioremap(Y1_DSI_PHYS, 0x1000);
 	g_mipi_tx_base = ioremap(Y1_MIPI_TX_PHYS, 0x1000);
+	g_lcd_dbi_base = ioremap(Y1_LCD_DBI_PHYS, 0x100);
 	if (g_dsi_base && g_mipi_tx_base) {
 		g_orig_vsa = readl(g_dsi_base + REG_DSI_VSA_NL) & 0x7FU;
 		g_orig_vbp = readl(g_dsi_base + REG_DSI_VBP_NL) & 0x7FU;
@@ -433,14 +1036,25 @@ static void y1_fb_init_refresh_proc(void)
 		g_orig_hsa = readl(g_dsi_base + REG_DSI_HSA_WC) & 0xFFFU;
 		g_orig_hbp = readl(g_dsi_base + REG_DSI_HBP_WC) & 0xFFFU;
 		g_orig_hfp = readl(g_dsi_base + REG_DSI_HFP_WC) & 0xFFFU;
+		g_orig_mode_ctl = readl(g_dsi_base + REG_DSI_MODE_CTL);
 		g_orig_pll_con0 = readl(g_mipi_tx_base + REG_PLL_CON0);
 		g_orig_pll_con1 = readl(g_mipi_tx_base + REG_PLL_CON1);
 		g_orig_pll_con2 = readl(g_mipi_tx_base + REG_PLL_CON2);
+		g_orig_pll_con3 = readl(g_mipi_tx_base + REG_PLL_CON3);
+		/* Hardware-verified fallback panel detection if ATAG cmdline lacked lcm=:
+		 * ST7701 uses vbp=100, vfp=100; GC9503V uses vbp=60, vfp=60. */
+		if (!g_lcm_from_cmdline) {
+			if (g_orig_vbp >= 80U || g_orig_vfp >= 80U)
+				g_lcm_type = Y1_LCM_ST7701;
+			else
+				g_lcm_type = Y1_LCM_GC9503V;
+		}
 		proc_create("y1_refresh", 0666, NULL, &y1_refresh_fops);
 		dispsys_dir = proc_mkdir("dispsys", NULL);
 		if (dispsys_dir)
 			proc_create("eco_mode", 0666, dispsys_dir, &y1_eco_fops);
-		pr_info("Y1FB: /proc/y1_refresh & /proc/dispsys/eco_mode ready (vfp=%u hfp=%u pcw=%u)\n",
+		pr_info("Y1FB: /proc/y1_refresh & full %s panel sleep/re-init ready (vfp=%u hfp=%u pcw=%u)\n",
+			g_lcm_type == Y1_LCM_ST7701 ? "st7701" : "gc9503v",
 			g_orig_vfp, g_orig_hfp, (g_orig_pll_con2 >> 24) & 0x7FU);
 	}
 }

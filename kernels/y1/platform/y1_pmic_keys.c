@@ -19,21 +19,30 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_wakeup.h>
+#include <linux/suspend.h>
 #include <linux/proc_fs.h>
 #include <linux/regmap.h>
 #include <linux/seq_file.h>
 #include <linux/workqueue.h>
 
+#define MT6323_CHR_CON0     0x0000
+#define MT6323_RGS_CHRDET   BIT(5)
 #define MT6323_CHRSTATUS    0x0142
 #define MT6323_PWRKEY_DEB   BIT(1)
 #define MT6323_HOMEKEY_DEB  BIT(2)
 
-/* MT6323 interrupt controller registers (verified from stock 3.4 @ 0xc03d76e8) */
-#define MT6323_INT_CON0     0x0172
-#define MT6323_INT_CON1     0x0174
-#define MT6323_INT_STATUS0  0x017a
-#define MT6323_INT_STATUS1  0x017c
-#define MT6323_INT_PWRKEY   (BIT(10) | BIT(11) | BIT(12) | BIT(13)) /* PWRKEY/R + FCHRKEY/R */
+/* MT6323 interrupt controller registers (verified from include/linux/mfd/mt6323/registers.h & core.h) */
+#define MT6323_INT_CON0       0x0160
+#define MT6323_INT_CON0_SET   0x0162
+#define MT6323_INT_CON0_CLR   0x0164
+#define MT6323_INT_CON1       0x0166
+#define MT6323_INT_CON1_SET   0x0168
+#define MT6323_INT_CON1_CLR   0x016a
+#define MT6323_INT_STATUS0    0x0172
+#define MT6323_INT_STATUS1    0x0174
+#define MT6323_INT0_PWRKEY    BIT(5)   /* MT6323_IRQ_STATUS_PWRKEY (Center button) */
+#define MT6323_INT0_CHRDET    BIT(10)  /* MT6323_IRQ_STATUS_CHRDET (USB VBUS plug-in, level-high while VBUS present!) */
+#define MT6323_INT1_FCHRKEY   BIT(1)   /* MT6323_IRQ_STATUS_FCHRKEY (HOMEKEY) */
 
 /* MT6323 ACCDET headset MFB & jack detection registers */
 #define MT6323_TOP_CKPDN_CON1_CLR 0x010c
@@ -65,6 +74,12 @@ struct y1_pmic_keys {
 	int irq;
 	bool pressed;
 	bool irq_seen;
+	bool in_suspend;
+	bool woke_by_irq;
+	bool woke_by_key;
+	bool woke_by_chrdet;
+	unsigned int saved_con0;
+	unsigned int saved_con1;
 	bool headset_mic_present;
 	bool mfb_pressed;
 	int jack_state; /* 0=unplugged, 1=headset_with_mic, 2=headphone_no_mic */
@@ -177,23 +192,31 @@ static void y1_pmic_keys_poll(struct work_struct *work)
 					       struct y1_pmic_keys, poll_work);
 	unsigned int con0 = 0;
 
-	/* mt6397 MFD probes right after us and clears INT_CON0; re-arm PWRKEY bits if cleared */
+	/* mt6397 MFD probes right after us and clears INT_CON0/CON1; re-arm PWRKEY
+	 * (never CHRDET while awake — CHRDET is level-high while VBUS is present
+	 * and would storm EINT16 at 34 kHz!). */
 	if (pk->irq > 0 && regmap_read(pk->map, MT6323_INT_CON0, &con0) == 0 &&
-	    (con0 & MT6323_INT_PWRKEY) != MT6323_INT_PWRKEY) {
-		regmap_write(pk->map, MT6323_INT_CON0, con0 | MT6323_INT_PWRKEY);
+	    ((con0 & MT6323_INT0_PWRKEY) != MT6323_INT0_PWRKEY ||
+	     (con0 & MT6323_INT0_CHRDET))) {
+		if (con0 & MT6323_INT0_CHRDET)
+			regmap_write(pk->map, MT6323_INT_CON0_CLR, MT6323_INT0_CHRDET);
+		regmap_write(pk->map, MT6323_INT_CON0_SET, MT6323_INT0_PWRKEY);
+		regmap_write(pk->map, MT6323_INT_CON1_SET, MT6323_INT1_FCHRKEY);
 		regmap_write(pk->map, MT6323_INT_STATUS0, 0xffff);
+		regmap_write(pk->map, MT6323_INT_STATUS1, 0xffff);
 		if (pk->eint_base) {
 			writel(pk->eint_bit, pk->eint_base + MT6572_EINT_INTACK);
 			writel(pk->eint_bit, pk->eint_base + MT6572_EINT_MASK_CLR);
 		}
 	}
 
-	if (!pk->irq_seen)
-		y1_pmic_keys_sample(pk, false);
+	/* Always sample CHRSTATUS in poll_work: MT6323_IRQ_STATUS_PWRKEY (BIT 5) is
+	 * press-only, so release MUST be sampled via CHRSTATUS or pk->pressed would
+	 * stay stuck true after the first press. Poll fast (20ms) while held. */
+	y1_pmic_keys_sample(pk, false);
 	y1_pmic_accdet_sample(pk);
-	/* Once hardware EINT16 IRQ is verified working, drop to 80ms ACCDET-only poll */
 	schedule_delayed_work(&pk->poll_work,
-			      msecs_to_jiffies(pk->irq_seen ? 80 : 25));
+			      msecs_to_jiffies(pk->pressed ? 20 : 60));
 }
 
 static irqreturn_t y1_pmic_eint_hardirq(int irq, void *dev_id)
@@ -212,6 +235,11 @@ static irqreturn_t y1_pmic_eint_hardirq(int irq, void *dev_id)
 	writel(pk->eint_bit, pk->eint_base + MT6572_EINT_MASK_SET);
 	writel(pk->eint_bit, pk->eint_base + MT6572_EINT_INTACK);
 	mb();
+	if (pk->in_suspend)
+		pk->woke_by_irq = true;
+	/* IRQF_NO_SUSPEND handlers must explicitly call pm_system_wakeup()
+	 * so Linux s2idle_loop() aborts suspend and wakes the system. */
+	pm_system_wakeup();
 	return IRQ_WAKE_THREAD;
 }
 
@@ -223,13 +251,26 @@ static irqreturn_t y1_pmic_eint_thread(int irq, void *dev_id)
 	/* Clear latched MT6323 interrupt status so EINT16 line deasserts */
 	regmap_read(pk->map, MT6323_INT_STATUS0, &st0);
 	regmap_read(pk->map, MT6323_INT_STATUS1, &st1);
+	if (st0 & MT6323_INT0_CHRDET) {
+		/* CHRDET is level-high while VBUS is plugged in; mask immediately
+		 * so it cannot re-assert EINT16 in an infinite IRQ storm. */
+		regmap_write(pk->map, MT6323_INT_CON0_CLR, MT6323_INT0_CHRDET);
+		if (pk->in_suspend && !(st0 & MT6323_INT0_PWRKEY) && !(st1 & MT6323_INT1_FCHRKEY))
+			pk->woke_by_chrdet = true;
+	}
+	if ((st0 & MT6323_INT0_PWRKEY) || (st1 & MT6323_INT1_FCHRKEY)) {
+		if (pk->in_suspend)
+			pk->woke_by_key = true;
+	}
 	if (st0)
 		regmap_write(pk->map, MT6323_INT_STATUS0, st0);
 	if (st1)
 		regmap_write(pk->map, MT6323_INT_STATUS1, st1);
 
 	pk->irq_seen = true;
-	y1_pmic_keys_sample(pk, true);
+	y1_pmic_keys_sample(pk, !(st0 & MT6323_INT0_CHRDET) ||
+				(st0 & MT6323_INT0_PWRKEY) ||
+				(st1 & MT6323_INT1_FCHRKEY));
 
 	if (pk->eint_base) {
 		writel(pk->eint_bit, pk->eint_base + MT6572_EINT_INTACK);
@@ -241,9 +282,11 @@ static irqreturn_t y1_pmic_eint_thread(int irq, void *dev_id)
 
 static void y1_pmic_setup_irq_hw(struct y1_pmic_keys *pk)
 {
-	/* Enable only PWRKEY/HOMEKEY press+release interrupts in MT6323 */
-	regmap_write(pk->map, MT6323_INT_CON1, 0);
-	regmap_write(pk->map, MT6323_INT_CON0, MT6323_INT_PWRKEY);
+	/* Enable PWRKEY (Center) in CON0 and FCHRKEY in CON1.
+	 * Keep CHRDET masked while awake (it is level-high while VBUS is present). */
+	regmap_write(pk->map, MT6323_INT_CON0_CLR, MT6323_INT0_CHRDET);
+	regmap_write(pk->map, MT6323_INT_CON0_SET, MT6323_INT0_PWRKEY);
+	regmap_write(pk->map, MT6323_INT_CON1_SET, MT6323_INT1_FCHRKEY);
 	regmap_write(pk->map, MT6323_INT_STATUS0, 0xffff);
 	regmap_write(pk->map, MT6323_INT_STATUS1, 0xffff);
 
@@ -354,17 +397,79 @@ static int y1_pmic_keys_suspend(struct device *dev)
 {
 	struct y1_pmic_keys *pk = dev_get_drvdata(dev);
 
-	/* Safety guard: NEVER enter s2idle/mem suspend (which halts polling)
-	 * unless the hardware EINT16 PWRKEY wakeup IRQ has actually fired at
-	 * least once on this boot, otherwise Center button cannot wake the device. */
-	if (pk->irq <= 0 || !pk->eint_base || !pk->irq_seen) {
-		dev_warn_ratelimited(dev, "refusing suspend: PMIC wakeup IRQ not verified active\n");
+	if (pk->irq <= 0 || !pk->eint_base) {
+		dev_warn_ratelimited(dev, "refusing suspend: PMIC wakeup IRQ unavailable\n");
 		return -EBUSY;
 	}
 
 	cancel_delayed_work_sync(&pk->poll_work);
-	regmap_write(pk->map, MT6323_INT_CON0, MT6323_INT_PWRKEY);
+	pk->in_suspend = true;
+	pk->woke_by_irq = false;
+	pk->woke_by_key = false;
+	pk->woke_by_chrdet = false;
+	return 0;
+}
+
+/* Runs AFTER parent mt6397_irq_pm_notifier() (which overwrites INT_CON0 with its
+ * wake_mask and would otherwise mask out MT6323_INT0_PWRKEY!). Write ONLY
+ * PWRKEY (plus CHRDET only when USB VBUS is currently unplugged) in CON0 and
+ * FCHRKEY in CON1 so stray PMIC IRQs or level-high CHRDET cannot storm EINT16
+ * during s2idle. */
+static int y1_pmic_keys_suspend_noirq(struct device *dev)
+{
+	struct y1_pmic_keys *pk = dev_get_drvdata(dev);
+	unsigned int chr_con0 = 0;
+	bool usb_online;
+	unsigned int wake_con0;
+
+	if (pk->irq <= 0 || !pk->eint_base)
+		return 0;
+
+	usb_online = (regmap_read(pk->map, MT6323_CHR_CON0, &chr_con0) == 0) &&
+		     !!(chr_con0 & MT6323_RGS_CHRDET);
+	wake_con0 = MT6323_INT0_PWRKEY | (usb_online ? 0 : MT6323_INT0_CHRDET);
+
+	regmap_read(pk->map, MT6323_INT_CON0, &pk->saved_con0);
+	regmap_read(pk->map, MT6323_INT_CON1, &pk->saved_con1);
+	regmap_write(pk->map, MT6323_INT_CON0, wake_con0);
+	regmap_write(pk->map, MT6323_INT_CON1, MT6323_INT1_FCHRKEY);
 	regmap_write(pk->map, MT6323_INT_STATUS0, 0xffff);
+	regmap_write(pk->map, MT6323_INT_STATUS1, 0xffff);
+
+	writel(~pk->eint_bit, pk->eint_base + MT6572_EINT_MASK_SET);
+	writel(pk->eint_bit, pk->eint_base + MT6572_EINT_SENS_SET);
+	writel(pk->eint_bit, pk->eint_base + MT6572_EINT_POL_SET);
+	writel(readl(pk->eint_base + MT6572_EINT_D0EN_AP) | pk->eint_bit,
+	       pk->eint_base + MT6572_EINT_D0EN_AP);
+	writel(readl(pk->eint_base + MT6572_EINT_D0EN) | pk->eint_bit,
+	       pk->eint_base + MT6572_EINT_D0EN);
+	writel(pk->eint_bit, pk->eint_base + MT6572_EINT_INTACK);
+	writel(pk->eint_bit, pk->eint_base + MT6572_EINT_MASK_CLR);
+	mb();
+	return 0;
+}
+
+static int y1_pmic_keys_resume_noirq(struct device *dev)
+{
+	struct y1_pmic_keys *pk = dev_get_drvdata(dev);
+	unsigned int st0 = 0, st1 = 0;
+
+	if (pk->irq <= 0 || !pk->eint_base)
+		return 0;
+
+	regmap_read(pk->map, MT6323_INT_STATUS0, &st0);
+	regmap_read(pk->map, MT6323_INT_STATUS1, &st1);
+	if ((st0 & MT6323_INT0_PWRKEY) || (st1 & MT6323_INT1_FCHRKEY))
+		pk->woke_by_key = true;
+	else if (st0 & MT6323_INT0_CHRDET)
+		pk->woke_by_chrdet = true;
+
+	/* Mask CHRDET before clearing status so VBUS plug-in wakeup cannot storm */
+	regmap_write(pk->map, MT6323_INT_CON0,
+		     (pk->saved_con0 & ~MT6323_INT0_CHRDET) | MT6323_INT0_PWRKEY);
+	regmap_write(pk->map, MT6323_INT_CON1, pk->saved_con1 | MT6323_INT1_FCHRKEY);
+	regmap_write(pk->map, MT6323_INT_STATUS0, 0xffff);
+	regmap_write(pk->map, MT6323_INT_STATUS1, 0xffff);
 	writel(pk->eint_bit, pk->eint_base + MT6572_EINT_INTACK);
 	writel(pk->eint_bit, pk->eint_base + MT6572_EINT_MASK_CLR);
 	mb();
@@ -374,16 +479,36 @@ static int y1_pmic_keys_suspend(struct device *dev)
 static int y1_pmic_keys_resume(struct device *dev)
 {
 	struct y1_pmic_keys *pk = dev_get_drvdata(dev);
+	bool woke_irq = pk->woke_by_irq;
+	bool woke_key = pk->woke_by_key;
+	bool woke_chrdet = pk->woke_by_chrdet;
 
+	pk->in_suspend = false;
+	pk->woke_by_irq = false;
+	pk->woke_by_key = false;
+	pk->woke_by_chrdet = false;
 	pk->irq_seen = true;
 	y1_pmic_keys_sample(pk, true);
+	/* If Center woke us from s2idle and was already released before userspace
+	 * thawed, synthesize a clean KEY_ENTER pulse so apps always wake backlight.
+	 * Do not synthesize KEY_ENTER if wake was purely from USB VBUS plug-in. */
+	if ((woke_key || (woke_irq && !woke_chrdet)) && !pk->pressed) {
+		input_report_key(pk->input, KEY_ENTER, 1);
+		input_sync(pk->input);
+		input_report_key(pk->input, KEY_ENTER, 0);
+		input_sync(pk->input);
+	}
+	dev_info(dev, "resumed from sleep (irq=%d key=%d chrdet=%d pressed=%d)\n",
+		 woke_irq ? 1 : 0, woke_key ? 1 : 0, woke_chrdet ? 1 : 0,
+		 pk->pressed ? 1 : 0);
 	schedule_delayed_work(&pk->poll_work, msecs_to_jiffies(20));
 	return 0;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(y1_pmic_keys_pm_ops,
-				y1_pmic_keys_suspend,
-				y1_pmic_keys_resume);
+static const struct dev_pm_ops y1_pmic_keys_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(y1_pmic_keys_suspend, y1_pmic_keys_resume)
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(y1_pmic_keys_suspend_noirq, y1_pmic_keys_resume_noirq)
+};
 
 static void y1_pmic_keys_remove(struct platform_device *pdev)
 {

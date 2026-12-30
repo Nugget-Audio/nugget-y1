@@ -1,0 +1,60 @@
+--- a/drivers/clocksource/timer-mediatek.c
++++ b/drivers/clocksource/timer-mediatek.c
+@@ -16,6 +16,9 @@
+ #include <linux/sched_clock.h>
+ #include <linux/slab.h>
+ #include "timer-of.h"
++#ifdef CONFIG_Y1_PLATFORM
++#include "../y1/y1_local_timer.h"
++#endif
+ 
+ #define TIMER_CLK_EVT           (1)
+ #define TIMER_CLK_SRC           (2)
+@@ -328,6 +331,10 @@
+ 	gpt_sched_reg = timer_of_base(&to) + GPT_CNT_REG(TIMER_CLK_SRC);
+ 	sched_clock_register(mtk_gpt_read_sched_clock, 32, timer_of_rate(&to));
+ 
++#ifdef CONFIG_Y1_PLATFORM
++	y1_local_timer_prepare(timer_of_base(&to), timer_of_rate(&to));
++#endif
++
+ 	/* Configure clock event */
+ 	mtk_gpt_setup(&to, TIMER_CLK_EVT, GPT_CTRL_OP_REPEAT);
+ 	clockevents_config_and_register(&to.clkevt, timer_of_rate(&to),
+--- a/drivers/clocksource/arm_arch_timer.c
++++ b/drivers/clocksource/arm_arch_timer.c
+@@ -9,6 +9,9 @@
+ #define pr_fmt(fmt) 	"arch_timer: " fmt
+ 
+ #include <linux/init.h>
++#ifdef CONFIG_Y1_PLATFORM
++#include "../y1/y1_local_timer.h"
++#endif
+ #include <linux/kernel.h>
+ #include <linux/device.h>
+ #include <linux/smp.h>
+@@ -828,6 +831,12 @@
+ 	struct clock_event_device *clk = this_cpu_ptr(arch_timer_evt);
+ 	u32 flags;
+ 
++#ifdef CONFIG_Y1_PLATFORM
++	if (of_machine_is_compatible("innioasis,y1")) {
++		int ret = y1_local_timer_cpu_init();
++		if (ret) return ret;
++	}
++#endif
+ 	__arch_timer_setup(clk);
+ 
+ 	flags = check_ppi_trigger(arch_timer_ppi[arch_timer_uses_ppi]);
+@@ -1132,6 +1141,11 @@
+ 	u32 rate;
+ 	bool has_names;
+ 
++#ifdef CONFIG_Y1_PLATFORM
++	if (of_machine_is_compatible("innioasis,y1") && !y1_local_timer_ready())
++		return -ENODEV;
++#endif
++
+ 	if (arch_timer_evt) {
+ 		pr_warn("multiple nodes in dt, skipping\n");
+ 		return 0;

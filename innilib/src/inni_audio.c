@@ -470,7 +470,7 @@ static ssize_t alsa_write_frames(int fd, const void *buf, size_t bytes)
     xfer.buf = (void *)buf;
     xfer.frames = (snd_pcm_uframes_t)frames;
     int r = ioctl(fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &xfer);
-    if (r < 0 && errno == EPIPE) {
+    if (r < 0 && (errno == EPIPE || errno == EBADFD)) {
         (void)ioctl(fd, SNDRV_PCM_IOCTL_PREPARE);
         r = ioctl(fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &xfer);
     }
@@ -1267,6 +1267,15 @@ void inni_audio_set_dma_running(bool running)
     pthread_mutex_lock(&audio_mtx);
     bool changed = (dma_is_running != running);
     dma_is_running = running;
+    if (alsa_active && alsa_fd >= 0) {
+        if (!running) {
+            (void)ioctl(alsa_fd, SNDRV_PCM_IOCTL_DROP);
+        } else if (changed) {
+            (void)ioctl(alsa_fd, SNDRV_PCM_IOCTL_PREPARE);
+        }
+        pthread_mutex_unlock(&audio_mtx);
+        return;
+    }
     if (eac_fd >= 0 && running) {
         struct kernel_audio_state kst;
         read_kernel_audio_state(&kst);

@@ -450,6 +450,7 @@ int inni_wheel_pads_poll_delta(int *out_steps, int steps_per_rev)
             g_pads_smooth_fp = 0;
             g_pads_accum_fp = 0;
             g_pads_deadband_rem = 140;
+            g_pads_last_dir = 0;
             g_pads_fast_streak = 0;
             g_pads_flick_streak = 0;
             g_pads_raw_vel_u256_s = 0;
@@ -511,8 +512,8 @@ int inni_wheel_pads_poll_delta(int *out_steps, int steps_per_rev)
 
     /* Shortest signed modular difference on 4096-unit ring (-2048..+2047) */
     int raw_delta = ((raw4096 - g_pads_raw_angle4096 + 6144) & 4095) - 2048;
-    if (raw_delta > 768 || raw_delta < -768) {
-        /* Reject abrupt finger jumps (> 3 half-pads in one poll) */
+    if (raw_delta > 1536 || raw_delta < -1536) {
+        /* Reject only true opposite-side jumps (> 135 deg in one poll) */
         g_pads_raw_angle4096 = raw4096;
         g_pads_smooth_fp = raw4096;
         g_pads_accum_fp = 0;
@@ -522,11 +523,9 @@ int inni_wheel_pads_poll_delta(int *out_steps, int steps_per_rev)
     int abs_d = (raw_delta > 0) ? raw_delta : -raw_delta;
     int cand_dir = (raw_delta > 0) ? 1 : ((raw_delta < 0) ? -1 : 0);
     bool is_reversing = (g_pads_last_dir != 0 && cand_dir != 0 && cand_dir != g_pads_last_dir);
-    /* Pad-edge flicker between 1 pad and 2 pads is 256 ring units (1 half-pad = 22.5 deg).
-     * Require > 1 half-pad (320 units) ONLY when reversing direction so a held finger on
-     * a pad edge never bounces up/down, while every forward/same-direction half-pad
-     * registers cleanly (full 16 positions per rotation at any speed). */
-    int jitter_thresh = is_reversing ? 320 : 16;
+    /* Require > 1 half-pad (260 units) ONLY when reversing direction so a held
+     * finger on a pad edge never bounces, without locking out genuine reversals. */
+    int jitter_thresh = is_reversing ? 260 : 16;
     if (abs_d < jitter_thresh) {
         raw_delta = 0;
     } else {
@@ -755,6 +754,8 @@ unsigned long inni_input_read_wake_irq_count(void)
     char line[160];
     while (fgets(line, sizeof(line), f)) {
         if (strstr(line, "mtk-kpd") || strstr(line, "kpd") ||
+            strstr(line, "y1-pmic-keys") || strstr(line, "pmic-keys") ||
+            strstr(line, "mt6323") || strstr(line, "gpio-keys") ||
             strstr(line, "EINT") || strstr(line, "eint")) {
             char *colon = strchr(line, ':');
             if (colon)
@@ -880,6 +881,9 @@ uint32_t inni_input_map_keycode(int keycode)
     case KEY_STOPCD:        /* 166: ACCDET long-press MFB */
     case KEY_HANGUEL:       /* 122 */
         return INNI_BTN_HEADSET_LONG;
+
+    case KEY_POWER:         /* 116: Y2 dedicated Power button (Y1 has no Power button) */
+        return INNI_BTN_POWER;
 
     default:
         return INNI_BTN_NONE;

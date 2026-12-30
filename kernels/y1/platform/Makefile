@@ -1,4 +1,5 @@
 obj-$(CONFIG_Y1_PLATFORM) += y1_clocks.o y1_pinctrl.o y1_pwrap.o y1_fb.o
+obj-$(CONFIG_Y1_PLATFORM) += y1_local_timer.o y1_spm.o
 obj-$(CONFIG_Y1_PLATFORM) += y1_backlight.o y1_battery.o y1_keypad.o y1_pmic_keys.o
 obj-$(CONFIG_CPU_FREQ) += y1_cpufreq.o
 obj-$(CONFIG_I2C) += y1_i2c.o

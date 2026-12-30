@@ -1,0 +1,53 @@
+--- a/arch/arm/mach-mediatek/platsmp.c
++++ b/arch/arm/mach-mediatek/platsmp.c
+@@ -12,6 +12,11 @@
+ #include <linux/of_address.h>
+ #include <linux/string.h>
+ #include <linux/threads.h>
++#include <asm/cacheflush.h>
++#include <asm/cp15.h>
++#ifdef CONFIG_Y1_PLATFORM
++#include "../../../drivers/y1/y1_spm.h"
++#endif
+ 
+ #define MTK_MAX_CPU		8
+ #define MTK_SMP_REG_SIZE	0x1000
+@@ -76,6 +81,13 @@
+ 	writel_relaxed(mtk_smp_info->core_keys[cpu-1],
+ 		mtk_smp_base + mtk_smp_info->core_regs[cpu-1]);
+ 
++#ifdef CONFIG_Y1_PLATFORM
++	if (of_machine_is_compatible("innioasis,y1")) {
++		int ret = y1_spm_cpu_boot(cpu, __pa_symbol(secondary_startup_arm));
++		if (ret)
++			return ret;
++	}
++#endif
+ 	arch_send_wakeup_ipi_mask(cpumask_of(cpu));
+ 
+ 	return 0;
+@@ -148,3 +160,23 @@
+ 	.smp_boot_secondary = mtk_boot_secondary,
+ };
+ CPU_METHOD_OF_DECLARE(mt6589_smp, "mediatek,mt6589-smp", &mt6589_smp_ops);
++
++#if defined(CONFIG_Y1_PLATFORM) && defined(CONFIG_HOTPLUG_CPU)
++static void y1_cpu_die(unsigned int cpu)
++{
++	v7_exit_coherency_flush(louis);
++	asm volatile("clrex" : : : "memory");
++	for (;;)
++		asm volatile("dsb sy\n\twfi" : : : "memory");
++}
++#endif
++
++static const struct smp_operations y1_smp_ops __initconst = {
++	.smp_prepare_cpus = mtk_smp_prepare_cpus,
++	.smp_boot_secondary = mtk_boot_secondary,
++#if defined(CONFIG_Y1_PLATFORM) && defined(CONFIG_HOTPLUG_CPU)
++	.cpu_disable = y1_spm_cpu_disable,
++	.cpu_die = y1_cpu_die,
++	.cpu_kill = y1_spm_cpu_kill,
++#endif
++};
++CPU_METHOD_OF_DECLARE(y1_smp, "innioasis,y1-smp", &y1_smp_ops);

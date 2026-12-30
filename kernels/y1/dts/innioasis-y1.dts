@@ -16,6 +16,23 @@
 	model = "Innioasis Y1";
 	compatible = "innioasis,y1", "mediatek,mt6572";
 
+	/* Enable Y1 MT6572 SPM CPU1 hotplug ops */
+	cpus {
+		enable-method = "innioasis,y1-smp";
+	};
+
+	/* Cortex-A7 Generic Timer backed by GPT6 13MHz counter (enables NO_HZ_IDLE) */
+	arch_timer: arch-timer {
+		compatible = "arm,armv7-timer";
+		interrupt-parent = <&gic>;
+		interrupts = <GIC_PPI 13 (GIC_CPU_MASK_SIMPLE(2) | IRQ_TYPE_LEVEL_LOW)>,
+			     <GIC_PPI 14 (GIC_CPU_MASK_SIMPLE(2) | IRQ_TYPE_LEVEL_LOW)>,
+			     <GIC_PPI 11 (GIC_CPU_MASK_SIMPLE(2) | IRQ_TYPE_LEVEL_LOW)>,
+			     <GIC_PPI 10 (GIC_CPU_MASK_SIMPLE(2) | IRQ_TYPE_LEVEL_LOW)>;
+		clock-frequency = <13000000>;
+		arm,cpu-registers-not-fw-configured;
+	};
+
 	aliases {
 		serial0 = &uart1;
 		serial1 = &uart0;
@@ -233,7 +250,6 @@
 						regulator-name = "vusb";
 						regulator-min-microvolt = <3300000>;
 						regulator-max-microvolt = <3300000>;
-						regulator-always-on;
 					};
 
 					vmc: ldo_vmc {
@@ -340,6 +356,7 @@
 			interrupts = <GIC_SPI 20 IRQ_TYPE_LEVEL_LOW>;
 			clocks = <&y1clk Y1_CLK_USB0>;
 			clock-names = "usb";
+			vusb-supply = <&vusb>;
 			dr_mode = "peripheral";
 			status = "okay";
 		};

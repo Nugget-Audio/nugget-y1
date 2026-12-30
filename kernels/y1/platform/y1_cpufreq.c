@@ -21,10 +21,11 @@
 #define MT6572_TOP_CKDIV1    0x0008
 
 /* MT6572 TOP_CKDIV1[4:0] glitch-free synchronous ARMPLL dividers:
- *   0x00 = /1 (~1001 MHz), 0x0a = /2 (~500 MHz), 0x0b = /4 (~250 MHz) */
+ *   0x00 = /1 (~1001 MHz), 0x0a = /2 (~500 MHz), 0x0b = /4 (~250 MHz), 0x0d = /6 (~166 MHz) */
 #define CKDIV1_DIV1          0x00
 #define CKDIV1_DIV2          0x0a
 #define CKDIV1_DIV4          0x0b
+#define CKDIV1_DIV6          0x0d
 
 struct y1_opp {
 	unsigned int freq_khz;
@@ -34,6 +35,7 @@ struct y1_opp {
 };
 
 static const struct y1_opp y1_opps[] = {
+	{  166000, CKDIV1_DIV6, 1050000, 1250000 }, /* /6 (~166 MHz) @ 1.05V (idle / screen-off) */
 	{  299000, CKDIV1_DIV4, 1050000, 1250000 }, /* /4 (~250 MHz) @ 1.05V */
 	{  494000, CKDIV1_DIV2, 1100000, 1250000 }, /* /2 (~500 MHz) @ 1.10V */
 	{  598000, CKDIV1_DIV2, 1100000, 1250000 }, /* /2 (~500 MHz) @ 1.10V */

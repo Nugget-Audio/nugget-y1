@@ -99,6 +99,9 @@ struct y1_audio {
 	bool cap_running;
 	bool cap_irq_seen;
 	bool dac_powered;
+	bool clk_on;
+	int clk_refs;
+	struct mutex clk_lock;
 	dma_addr_t dma_addr;
 	void *dma_area;
 	size_t dma_bytes;
@@ -303,10 +306,39 @@ static const struct snd_pcm_hardware y1_pcm_hw = {
 	.periods_max = 16,
 };
 
+static void y1_audio_clk_get(struct y1_audio *a)
+{
+	mutex_lock(&a->clk_lock);
+	if (a->clk_refs++ == 0) {
+		clk_prepare_enable(a->clk);
+		mb();
+		udelay(50);
+		WRITE_ONCE(a->clk_on, true);
+	}
+	mutex_unlock(&a->clk_lock);
+}
+
+static void y1_audio_clk_put(struct y1_audio *a)
+{
+	mutex_lock(&a->clk_lock);
+	if (a->clk_refs > 0 && --a->clk_refs == 0) {
+		/* Clear pending AFE IRQs and wait for any in-flight ISR before
+		 * gating Y1_CLK_AUDIO so y1_afe_irq never reads a gated AFE bus. */
+		writel(0, a->afe + AFE_IRQ_MCU_CON);
+		writel(0xfU, a->afe + AFE_IRQ_CLR);
+		mb();
+		WRITE_ONCE(a->clk_on, false);
+		if (a->irq >= 0)
+			synchronize_irq(a->irq);
+		clk_disable_unprepare(a->clk);
+	}
+	mutex_unlock(&a->clk_lock);
+}
+
 static int y1_pcm_open(struct snd_pcm_substream *ss)
 {
 	struct y1_audio *a = snd_pcm_substream_chip(ss);
-	clk_prepare_enable(a->clk);
+	y1_audio_clk_get(a);
 	ss->runtime->hw = y1_pcm_hw;
 	a->substream = ss;
 	return 0;
@@ -341,7 +373,7 @@ static int y1_pcm_close(struct snd_pcm_substream *ss)
 		gpiod_set_value_cansleep(a->spk_gpio, 0);
 	y1_pmic_dac_disable(a);
 	a->substream = NULL;
-	clk_disable_unprepare(a->clk);
+	y1_audio_clk_put(a);
 	return 0;
 }
 
@@ -420,8 +452,16 @@ static int y1_pcm_trigger(struct snd_pcm_substream *ss, int cmd)
 static snd_pcm_uframes_t y1_pcm_pointer(struct snd_pcm_substream *ss)
 {
 	struct y1_audio *a = snd_pcm_substream_chip(ss);
-	u32 cur = readl(a->afe + AFE_DL1_CUR);
-	u32 off = (cur >= a->dma_addr) ? (cur - (u32)a->dma_addr) : 0;
+	u32 buf_bytes = frames_to_bytes(ss->runtime, ss->runtime->buffer_size);
+	u32 cur;
+	u32 off;
+
+	if (!READ_ONCE(a->clk_on) || !buf_bytes)
+		return 0;
+	cur = readl(a->afe + AFE_DL1_CUR);
+	if (cur < (u32)a->dma_addr || cur >= (u32)a->dma_addr + buf_bytes)
+		return 0;
+	off = cur - (u32)a->dma_addr;
 	return bytes_to_frames(ss->runtime, off);
 }
 
@@ -469,7 +509,8 @@ static enum hrtimer_restart y1_cap_timer_cb(struct hrtimer *t)
 static int y1_cap_open(struct snd_pcm_substream *ss)
 {
 	struct y1_audio *a = snd_pcm_substream_chip(ss);
-	clk_prepare_enable(a->clk);
+	y1_audio_clk_get(a);
+	a->cap_irq_seen = false;
 	ss->runtime->hw = y1_cap_hw;
 	a->cap_substream = ss;
 	return 0;
@@ -487,7 +528,7 @@ static int y1_cap_close(struct snd_pcm_substream *ss)
 		writel(readl(a->afe + AFE_ADDA_UL_SRC_CON0) & ~1U, a->afe + AFE_ADDA_UL_SRC_CON0);
 	y1_pmic_ul_disable(a);
 	a->cap_substream = NULL;
-	clk_disable_unprepare(a->clk);
+	y1_audio_clk_put(a);
 	return 0;
 }
 
@@ -567,8 +608,16 @@ static int y1_cap_trigger(struct snd_pcm_substream *ss, int cmd)
 static snd_pcm_uframes_t y1_cap_pointer(struct snd_pcm_substream *ss)
 {
 	struct y1_audio *a = snd_pcm_substream_chip(ss);
-	u32 cur = readl(a->afe + AFE_VUL_CUR);
-	u32 off = (cur >= a->cap_dma_addr) ? (cur - (u32)a->cap_dma_addr) : 0;
+	u32 buf_bytes = frames_to_bytes(ss->runtime, ss->runtime->buffer_size);
+	u32 cur;
+	u32 off;
+
+	if (!READ_ONCE(a->clk_on) || !buf_bytes)
+		return 0;
+	cur = readl(a->afe + AFE_VUL_CUR);
+	if (cur < (u32)a->cap_dma_addr || cur >= (u32)a->cap_dma_addr + buf_bytes)
+		return 0;
+	off = cur - (u32)a->cap_dma_addr;
 	return bytes_to_frames(ss->runtime, off);
 }
 
@@ -584,7 +633,11 @@ static const struct snd_pcm_ops y1_cap_ops = {
 static irqreturn_t y1_afe_irq(int irq, void *dev_id)
 {
 	struct y1_audio *a = dev_id;
-	u32 st = readl(a->afe + AFE_IRQ_MCU_STATUS);
+	u32 st;
+
+	if (!READ_ONCE(a->clk_on))
+		return IRQ_NONE;
+	st = readl(a->afe + AFE_IRQ_MCU_STATUS);
 	writel(st & 0xfU, a->afe + AFE_IRQ_CLR);
 	if ((st & 1U) && a->substream) {
 		a->irq_seen = true;
@@ -700,7 +753,7 @@ static int y1_trans_sw_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *u
 	a->transparency_on = on;
 	if (on) {
 		unsigned int rate = a->active_rate ? a->active_rate : 48000;
-		clk_prepare_enable(a->clk);
+		y1_audio_clk_get(a);
 		writel(0x60004000U, a->afe + AFE_TOP_CON0);
 		writel(readl(a->afe + AFE_DAC_CON0) | 1U, a->afe + AFE_DAC_CON0);
 		writel(0xf74f0000U, a->afe + AFE_ADDA_DL_SRC2_CON1);
@@ -726,7 +779,7 @@ static int y1_trans_sw_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *u
 		}
 		if (!a->running && !a->substream)
 			y1_pmic_dac_disable(a);
-		clk_disable_unprepare(a->clk);
+		y1_audio_clk_put(a);
 	}
 	return 1;
 }
@@ -906,6 +959,7 @@ static int y1_audio_proc_show(struct seq_file *m, void *v)
 	if (!a)
 		return 0;
 
+	y1_audio_clk_get(a);
 	seq_printf(m, "running=%d irq_seen=%d dma=%pad bytes=%zu vol=%d spk=%d\n",
 		   a->running, a->irq_seen, &a->dma_addr, a->dma_bytes, a->volume, a->speaker_on);
 	seq_printf(m, "AFE TOP=%08x DAC0=%08x DAC1=%08x CONN1=%08x CONN2=%08x I2S1=%08x\n",
@@ -919,6 +973,7 @@ static int y1_audio_proc_show(struct seq_file *m, void *v)
 	seq_printf(m, "AFE IRQ CON=%08x STA=%08x CNT1=%08x PBUF=%08x\n",
 		   readl(a->afe + AFE_IRQ_MCU_CON), readl(a->afe + AFE_IRQ_MCU_STATUS),
 		   readl(a->afe + AFE_IRQ_CNT1), readl(a->afe + AFE_MEMIF_PBUF_SIZE));
+	y1_audio_clk_put(a);
 
 	if (a->pmic) {
 		static const unsigned int regs[] = {
@@ -1018,10 +1073,11 @@ static int y1_audio_probe(struct platform_device *pdev)
 	if (IS_ERR(a->afe))
 		return PTR_ERR(a->afe);
 
+	mutex_init(&a->clk_lock);
 	a->clk = devm_clk_get_optional(dev, "audio");
 	if (IS_ERR(a->clk))
 		return PTR_ERR(a->clk);
-	clk_prepare_enable(a->clk);
+	y1_audio_clk_get(a);
 
 	a->dma_bytes = 64 * 1024;
 	a->dma_area = dmam_alloc_coherent(dev, a->dma_bytes, &a->dma_addr, GFP_KERNEL);
@@ -1080,7 +1136,7 @@ static int y1_audio_probe(struct platform_device *pdev)
 	/* Power down preloader-leftover MT6323 analog DAC/HP rails and gate AFE clock
 	 * at boot so idle and BT-only sessions don't waste power on unused audio hardware. */
 	y1_pmic_dac_disable(a);
-	clk_disable_unprepare(a->clk);
+	y1_audio_clk_put(a);
 	proc_create("y1_audio", 0644, NULL, &y1_audio_proc_ops);
 	dev_info(dev, "MT6572 AFE + MT6323 DAC ALSA card ready (pmic=%p, dma=%pad, irq=%d)\n",
 		 a->pmic, &a->dma_addr, a->irq);

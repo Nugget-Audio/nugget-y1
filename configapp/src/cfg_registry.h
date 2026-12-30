@@ -53,6 +53,7 @@ struct cfg_page {
     bool             is_settings_hub;/* Settings hub: displays list of all settings pages */
     bool             in_settings_list;/* Appears inside Settings list instead of top-level Home */
     bool             is_debug_page; /* Live scrollable debug info lines */
+    bool             is_favorites_page; /* Pinned favorite items/apps/pages */
 };
 
 #endif /* CONFIGAPP_CFG_REGISTRY_H */

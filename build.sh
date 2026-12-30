@@ -1520,6 +1520,7 @@ if [[ "$BUILD_BOOTIMG" -eq 1 ]]; then
         CROSS_COMPILE="$CROSS_COMPILE" JOBS="$JOBS" \
             bash "$SCRIPT_DIR/kernels/build_kernel.sh" \
             --device "$DEVICE" \
+            --nugget-trim \
             --initramfs "$SCRIPT_DIR/ramdisk_nugget.img"
 
         NUGGET_BOOT_OUT="$SCRIPT_DIR/kernels/out/${DEVICE}/${BOOT_IMG}"

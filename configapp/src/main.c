@@ -1165,36 +1165,68 @@ static void act_return_bootmenu(void) { g_should_exit = true; }
 static void act_reboot(void) { save_settings_conf(); inni_sys_reboot(); }
 static void act_poweroff(void) { save_settings_conf(); inni_sys_poweroff(); }
 
+static void scan_launch_apps(void);
+static void rebuild_default_boot_choices(void);
+
+#define MAX_BOOT_CHOICES 25
+static char        g_boot_choice_names[MAX_BOOT_CHOICES][64];
+static char        g_boot_choice_names_ko[MAX_BOOT_CHOICES][64];
+static char        g_boot_choice_vals[MAX_BOOT_CHOICES][256];
+static char        g_boot_choice_ids[MAX_BOOT_CHOICES][64];
+static const char *g_boot_choice_ptrs[MAX_BOOT_CHOICES];
+static const char *g_boot_choice_ptrs_ko[MAX_BOOT_CHOICES];
+static int         g_boot_choice_count = 0;
+
 static int get_default_player(void)
 {
+    if (g_boot_choice_count == 0)
+        scan_launch_apps();
+    if (g_boot_choice_count == 0)
+        rebuild_default_boot_choices();
+
     FILE *f = fopen("/mnt/sdcard/.system/default_player", "r");
-    if (!f) return 2; /* Default to ConfigApp */
-    char buf[64] = "";
+    if (!f) return 0; /* Default to ConfigApp (index 0) */
+    char buf[256] = "";
     if (fgets(buf, sizeof(buf), f)) {
         for (char *p = buf; *p; p++) {
-            if (*p == '\r' || *p == '\n' || *p == ' ' || *p == '\t') { *p = '\0'; break; }
+            if (*p == '\r' || *p == '\n') { *p = '\0'; break; }
         }
+        int len = (int)strlen(buf);
+        while (len > 0 && (buf[len - 1] == ' ' || buf[len - 1] == '\t'))
+            buf[--len] = '\0';
     }
     fclose(f);
-    if (strcasecmp(buf, "rockbox") == 0) return 0;
-    if (strcasecmp(buf, "meui") == 0) return 1;
-    if (strcasecmp(buf, "configapp") == 0) return 2;
-    return 2;
+    if (!buf[0]) return 0;
+
+    for (int i = 0; i < g_boot_choice_count; i++) {
+        if (strcmp(buf, g_boot_choice_vals[i]) == 0 ||
+            strcasecmp(buf, g_boot_choice_ids[i]) == 0 ||
+            strcasecmp(buf, g_boot_choice_names[i]) == 0)
+            return i;
+    }
+    return 0;
 }
 
 static void set_default_player(int v)
 {
+    if (g_boot_choice_count == 0)
+        scan_launch_apps();
+    if (g_boot_choice_count == 0)
+        rebuild_default_boot_choices();
+    if (v < 0 || v >= g_boot_choice_count)
+        v = 0;
+
     mkdir("/mnt/sdcard/.system", 0777);
-    const char *val = (v == 1) ? "meui" : (v == 2) ? "configapp" : "rockbox";
     FILE *f = fopen("/mnt/sdcard/.system/default_player", "w");
     if (f) {
-        fprintf(f, "%s\n", val);
+        fprintf(f, "%s\n", g_boot_choice_vals[v]);
         fclose(f);
         sync();
     }
-    show_toast(v == 1 ? TR_ID(STR_DEFAULT_MEUI)
-                      : (v == 2 ? TR_ID(STR_DEFAULT_CONFIGAPP)
-                                : TR_ID(STR_DEFAULT_ROCKBOX)), 1200);
+    char msg[96];
+    const char *label = (g_cfg.lang == 1) ? g_boot_choice_names_ko[v] : g_boot_choice_names[v];
+    snprintf(msg, sizeof(msg), TR("Default boot: %s", "기본 부팅 앱: %s"), label);
+    show_toast(msg, 1200);
 }
 
 static void act_reset_settings(void)
@@ -1443,6 +1475,7 @@ static void scan_launch_apps(void)
     }
     if (g_launch_count > 1)
         qsort(g_launch_apps, (size_t)g_launch_count, sizeof(g_launch_apps[0]), cmp_launch_entry);
+    rebuild_default_boot_choices();
 }
 
 static void scan_applets(void)
@@ -2515,10 +2548,43 @@ static struct cfg_item power_items[] = {
 static void act_quit_running_app(void);
 
 static struct cfg_item launch_items[] = {
-    { NULL, STR_DEFAULT_LAUNCH_APP_EN, STR_DEFAULT_LAUNCH_APP_KO, NULL, NULL, "play",       CFG_TYPE_CHOICE, 0, 2, 1, NULL, default_player_choices, default_player_choices, 3, get_default_player, set_default_player, NULL, NULL },
-    { NULL, STR_RESCAN_SOFTWARE_EN,    STR_RESCAN_SOFTWARE_KO,    NULL, NULL, "refresh-cw", CFG_TYPE_ACTION, 0, 0, 0, NULL, NULL,                   NULL,                   0, NULL,               NULL,               NULL, scan_launch_apps },
-    { NULL, "Quit Running App",        "실행 중인 앱 종료",        NULL, NULL, "x",          CFG_TYPE_ACTION, 0, 0, 0, NULL, NULL,                   NULL,                   0, NULL,               NULL,               NULL, act_quit_running_app },
+    { NULL, STR_DEFAULT_LAUNCH_APP_EN, STR_DEFAULT_LAUNCH_APP_KO, NULL, NULL, "play",       CFG_TYPE_CHOICE, 0, 0, 1, NULL, g_boot_choice_ptrs, g_boot_choice_ptrs_ko, 0, get_default_player, set_default_player, NULL, NULL },
+    { NULL, STR_RESCAN_SOFTWARE_EN,    STR_RESCAN_SOFTWARE_KO,    NULL, NULL, "refresh-cw", CFG_TYPE_ACTION, 0, 0, 0, NULL, NULL,               NULL,                  0, NULL,               NULL,               NULL, scan_launch_apps },
+    { NULL, "Quit Running App",        "실행 중인 앱 종료",        NULL, NULL, "x",          CFG_TYPE_ACTION, 0, 0, 0, NULL, NULL,               NULL,                  0, NULL,               NULL,               NULL, act_quit_running_app },
 };
+
+static void rebuild_default_boot_choices(void)
+{
+    g_boot_choice_count = 0;
+    snprintf(g_boot_choice_names[0],    sizeof(g_boot_choice_names[0]),    "ConfigApp");
+    snprintf(g_boot_choice_names_ko[0], sizeof(g_boot_choice_names_ko[0]), "ConfigApp");
+    snprintf(g_boot_choice_vals[0],     sizeof(g_boot_choice_vals[0]),     "configapp");
+    snprintf(g_boot_choice_ids[0],      sizeof(g_boot_choice_ids[0]),      "configapp");
+    g_boot_choice_ptrs[0]    = g_boot_choice_names[0];
+    g_boot_choice_ptrs_ko[0] = g_boot_choice_names_ko[0];
+    g_boot_choice_count = 1;
+
+    for (int i = 0; i < g_launch_count && g_boot_choice_count < MAX_BOOT_CHOICES; i++) {
+        const struct launch_entry *le = &g_launch_apps[i];
+        if (!le->exec_path[0] || strcmp(le->exec_path, "__ANDROID__") == 0)
+            continue;
+        int n = g_boot_choice_count;
+        snprintf(g_boot_choice_names[n],    sizeof(g_boot_choice_names[n]),    "%s", le->name);
+        snprintf(g_boot_choice_names_ko[n], sizeof(g_boot_choice_names_ko[n]), "%s",
+                 le->name_ko[0] ? le->name_ko : le->name);
+        snprintf(g_boot_choice_vals[n],     sizeof(g_boot_choice_vals[n]),     "%s", le->exec_path);
+        const char *id_src = le->id[0] ? le->id : (le->folder[0] == '.' ? le->folder + 1 : le->folder);
+        snprintf(g_boot_choice_ids[n],      sizeof(g_boot_choice_ids[n]),      "%s", id_src);
+        g_boot_choice_ptrs[n]    = g_boot_choice_names[n];
+        g_boot_choice_ptrs_ko[n] = g_boot_choice_names_ko[n];
+        g_boot_choice_count++;
+    }
+
+    launch_items[0].choices     = g_boot_choice_ptrs;
+    launch_items[0].choices_ko  = g_boot_choice_ptrs_ko;
+    launch_items[0].num_choices = g_boot_choice_count;
+    launch_items[0].max_val     = (g_boot_choice_count > 0) ? (g_boot_choice_count - 1) : 0;
+}
 
 static struct cfg_item serial_items[] = {
     { NULL, STR_SERIAL_CONSOLE_EN, STR_SERIAL_CONSOLE_KO, STR_ENABLE_DUAL_USB_ACM_SHELL_EN, STR_ENABLE_DUAL_USB_ACM_SHELL_KO, "terminal", CFG_TYPE_TOGGLE, 0, 1, 1, NULL, NULL, NULL, 0, get_serial_active, set_serial_active, NULL, NULL },
@@ -2657,25 +2723,26 @@ static struct cfg_item module_items[] = {
 
 static struct cfg_page g_pages[] = {
     /* Top-level Main Menu cards (Lucide SVG icons) */
-    { "software",   "Software",               "소프트웨어",                STR_START_INSTALLED_SOFTWARE_EN,   STR_START_INSTALLED_SOFTWARE_KO,     "play",                0xFF10B981U, launch_items,     (int)(sizeof(launch_items) / sizeof(launch_items[0])),     false, false, true,  false, false, false, false, false },
-    { "applets",    "Applets",                "애플릿",                    "Run alongside Software",          "소프트웨어와 함께 실행",             "layout-grid-circles", 0xFF0EA5E9U, applet_items,     (int)(sizeof(applet_items) / sizeof(applet_items[0])),     false, false, false, true,  false, false, false, false },
-    { "modules",    "Modules",                "모듈",                      "Background plugins & scripts",    "백그라운드 플러그인 및 스크립트",    "blocks",              0xFF8B5CF6U, module_items,     (int)(sizeof(module_items) / sizeof(module_items[0])),     false, false, false, false, true,  false, false, false },
-    { "settings",   STR_SETTINGS_EN,          STR_SETTINGS_KO,            "System & hardware settings",      "시스템 및 하드웨어 설정",            "settings",            0xFF64748BU, NULL,             0,                                                         false, false, false, false, false, true,  false, false },
-    { "exit",       STR_EXIT_SHUT_DOWN_EN,    STR_EXIT_SHUT_DOWN_KO,      STR_EXIT_APP_OR_POWER_OFF_EN,      STR_EXIT_APP_OR_POWER_OFF_KO,        "power",               0xFFDC2626U, exit_power_items, (int)(sizeof(exit_power_items) / sizeof(exit_power_items[0])), false, false, false, false, false, false, false, false },
+    { "favorites",  "Favorites",              "즐겨찾기",                  "Hold Center on any item to pin",  "항목을 길게 눌러 즐겨찾기 추가",     "star",                0xFFF59E0BU, NULL,             0,                                                         false, false, false, false, false, false, false, false, true  },
+    { "software",   "Software",               "소프트웨어",                STR_START_INSTALLED_SOFTWARE_EN,   STR_START_INSTALLED_SOFTWARE_KO,     "play",                0xFF10B981U, launch_items,     (int)(sizeof(launch_items) / sizeof(launch_items[0])),     false, false, true,  false, false, false, false, false, false },
+    { "applets",    "Applets",                "애플릿",                    "Run alongside Software",          "소프트웨어와 함께 실행",             "layout-grid-circles", 0xFF0EA5E9U, applet_items,     (int)(sizeof(applet_items) / sizeof(applet_items[0])),     false, false, false, true,  false, false, false, false, false },
+    { "modules",    "Modules",                "모듈",                      "Background plugins & scripts",    "백그라운드 플러그인 및 스크립트",    "blocks",              0xFF8B5CF6U, module_items,     (int)(sizeof(module_items) / sizeof(module_items[0])),     false, false, false, false, true,  false, false, false, false },
+    { "settings",   STR_SETTINGS_EN,          STR_SETTINGS_KO,            "System & hardware settings",      "시스템 및 하드웨어 설정",            "settings",            0xFF64748BU, NULL,             0,                                                         false, false, false, false, false, true,  false, false, false },
+    { "exit",       STR_EXIT_SHUT_DOWN_EN,    STR_EXIT_SHUT_DOWN_KO,      STR_EXIT_APP_OR_POWER_OFF_EN,      STR_EXIT_APP_OR_POWER_OFF_KO,        "power",               0xFFDC2626U, exit_power_items, (int)(sizeof(exit_power_items) / sizeof(exit_power_items[0])), false, false, false, false, false, false, false, false, false },
     /* Settings List sub-pages (in_settings_list = true, Lucide SVG icons) */
-    { "status",     STR_SYSTEM_STATUS_EN,     STR_SYSTEM_STATUS_KO,       STR_BATTERY_CPU_RAM_DISK_EN,       STR_BATTERY_CPU_RAM_DISK_KO,         "activity",            0xFF16A34AU, status_items,     (int)(sizeof(status_items) / sizeof(status_items[0])),     false, false, false, false, false, false, true,  false },
-    { "display",    STR_DISPLAY_HAPTICS_EN,   STR_DISPLAY_HAPTICS_KO,     STR_BRIGHTNESS_WHEEL_MOTOR_EN,     STR_BRIGHTNESS_WHEEL_MOTOR_KO,       "sun",                 0xFFD97706U, display_items,    (int)(sizeof(display_items) / sizeof(display_items[0])),   false, false, false, false, false, false, true,  false },
-    { "a11y",       "Accessibility",          "손쉬운 사용",               "Contrast, motion, audio & hold",  "고대비, 동작, 오디오, 길게 누르기", "accessibility",       0xFF2563EBU, a11y_items,       (int)(sizeof(a11y_items) / sizeof(a11y_items[0])),         false, false, false, false, false, false, true,  false },
-    { "keyboard",   "Keyboard",               "키보드",                    "Layout & languages",            "배열 및 언어 설정",                 "keyboard",            0xFF0EA5E9U, keyboard_items,   (int)(sizeof(keyboard_items) / sizeof(keyboard_items[0])), false, false, false, false, false, false, true,  false },
-    { "clickwheel", "Clickwheel",             "클릭휠",                    "Touch, speed, accel & inertia",   "터치, 속도, 가속 및 관성",           "disc",                0xFFF59E0BU, clickwheel_items, (int)(sizeof(clickwheel_items) / sizeof(clickwheel_items[0])), false, false, false, false, false, false, true,  false },
-    { "cpu",        STR_CPU_POWER_EN,         STR_CPU_POWER_KO,           STR_GOVERNOR_CORE_HOTPLUG_EN,      STR_GOVERNOR_CORE_HOTPLUG_KO,        "cpu",                 0xFF2563EBU, cpu_items,        (int)(sizeof(cpu_items) / sizeof(cpu_items[0])),           false, false, false, false, false, false, true,  false },
-    { "datetime",   STR_DATE_TIME_EN,         STR_DATE_TIME_KO,           STR_S_12_HOUR_CLOCK_RTC_EN,        STR_S_12_HOUR_CLOCK_RTC_KO,          "clock",               0xFF0EA5E9U, datetime_items,   (int)(sizeof(datetime_items) / sizeof(datetime_items[0])), false, false, false, false, false, false, true,  false },
-    { "bt",         STR_BLUETOOTH_EN,         STR_BLUETOOTH_KO,           STR_SCAN_PAIR_A2DP_CODEC_EN,       STR_SCAN_PAIR_A2DP_CODEC_KO,         "bluetooth",           0xFF0284C7U, bt_items,         (int)(sizeof(bt_items) / sizeof(bt_items[0])),             true,  false, false, false, false, false, true,  false },
-    { "wifi",       STR_WI_FI_EN,             STR_WI_FI_KO,               STR_SCAN_CONNECT_WIRELESS_EN,      STR_SCAN_CONNECT_WIRELESS_KO,        "wifi",                0xFF0284C7U, wifi_items,       (int)(sizeof(wifi_items) / sizeof(wifi_items[0])),         false, true,  false, false, false, false, true,  false },
-    { "usb",        STR_USB_STORAGE_EN,       STR_USB_STORAGE_KO,         STR_IPOD_MODE_DISK_SYNC_EN,        STR_IPOD_MODE_DISK_SYNC_KO,          "usb",                 0xFF7C3AEDU, usb_items,        (int)(sizeof(usb_items) / sizeof(usb_items[0])),           false, false, false, false, false, false, true,  false },
-    { "serial",     STR_SERIAL_TERMINAL_EN,   STR_SERIAL_TERMINAL_KO,     STR_USB_ACM_ROOT_CONSOLE_EN,       STR_USB_ACM_ROOT_CONSOLE_KO,         "terminal",            0xFF0F766EU, serial_items,     (int)(sizeof(serial_items) / sizeof(serial_items[0])),     false, false, false, false, false, false, true,  false },
-    { "debug",      STR_DEBUG_INFO_EN,        STR_DEBUG_INFO_KO,          STR_HARDWARE_SYSTEM_DUMP_EN,       STR_HARDWARE_SYSTEM_DUMP_KO,         "bug",                 0xFF6366F1U, debug_items,      (int)(sizeof(debug_items) / sizeof(debug_items[0])),       false, false, false, false, false, false, true,  true  },
-    { "system",     "System",                 "시스템",                    STR_LANGUAGE_DEBUG_LOGS_EN,        STR_LANGUAGE_DEBUG_LOGS_KO,          "settings",            0xFF64748BU, power_items,      (int)(sizeof(power_items) / sizeof(power_items[0])),       false, false, false, false, false, false, true,  false },
+    { "status",     STR_SYSTEM_STATUS_EN,     STR_SYSTEM_STATUS_KO,       STR_BATTERY_CPU_RAM_DISK_EN,       STR_BATTERY_CPU_RAM_DISK_KO,         "activity",            0xFF16A34AU, status_items,     (int)(sizeof(status_items) / sizeof(status_items[0])),     false, false, false, false, false, false, true,  false, false },
+    { "display",    STR_DISPLAY_HAPTICS_EN,   STR_DISPLAY_HAPTICS_KO,     STR_BRIGHTNESS_WHEEL_MOTOR_EN,     STR_BRIGHTNESS_WHEEL_MOTOR_KO,       "sun",                 0xFFD97706U, display_items,    (int)(sizeof(display_items) / sizeof(display_items[0])),   false, false, false, false, false, false, true,  false, false },
+    { "a11y",       "Accessibility",          "손쉬운 사용",               "Contrast, motion, audio & hold",  "고대비, 동작, 오디오, 길게 누르기", "accessibility",       0xFF2563EBU, a11y_items,       (int)(sizeof(a11y_items) / sizeof(a11y_items[0])),         false, false, false, false, false, false, true,  false, false },
+    { "keyboard",   "Keyboard",               "키보드",                    "Layout & languages",            "배열 및 언어 설정",                 "keyboard",            0xFF0EA5E9U, keyboard_items,   (int)(sizeof(keyboard_items) / sizeof(keyboard_items[0])), false, false, false, false, false, false, true,  false, false },
+    { "clickwheel", "Clickwheel",             "클릭휠",                    "Touch, speed, accel & inertia",   "터치, 속도, 가속 및 관성",           "disc",                0xFFF59E0BU, clickwheel_items, (int)(sizeof(clickwheel_items) / sizeof(clickwheel_items[0])), false, false, false, false, false, false, true,  false, false },
+    { "cpu",        STR_CPU_POWER_EN,         STR_CPU_POWER_KO,           STR_GOVERNOR_CORE_HOTPLUG_EN,      STR_GOVERNOR_CORE_HOTPLUG_KO,        "cpu",                 0xFF2563EBU, cpu_items,        (int)(sizeof(cpu_items) / sizeof(cpu_items[0])),           false, false, false, false, false, false, true,  false, false },
+    { "datetime",   STR_DATE_TIME_EN,         STR_DATE_TIME_KO,           STR_S_12_HOUR_CLOCK_RTC_EN,        STR_S_12_HOUR_CLOCK_RTC_KO,          "clock",               0xFF0EA5E9U, datetime_items,   (int)(sizeof(datetime_items) / sizeof(datetime_items[0])), false, false, false, false, false, false, true,  false, false },
+    { "bt",         STR_BLUETOOTH_EN,         STR_BLUETOOTH_KO,           STR_SCAN_PAIR_A2DP_CODEC_EN,       STR_SCAN_PAIR_A2DP_CODEC_KO,         "bluetooth",           0xFF0284C7U, bt_items,         (int)(sizeof(bt_items) / sizeof(bt_items[0])),             true,  false, false, false, false, false, true,  false, false },
+    { "wifi",       STR_WI_FI_EN,             STR_WI_FI_KO,               STR_SCAN_CONNECT_WIRELESS_EN,      STR_SCAN_CONNECT_WIRELESS_KO,        "wifi",                0xFF0284C7U, wifi_items,       (int)(sizeof(wifi_items) / sizeof(wifi_items[0])),         false, true,  false, false, false, false, true,  false, false },
+    { "usb",        STR_USB_STORAGE_EN,       STR_USB_STORAGE_KO,         STR_IPOD_MODE_DISK_SYNC_EN,        STR_IPOD_MODE_DISK_SYNC_KO,          "usb",                 0xFF7C3AEDU, usb_items,        (int)(sizeof(usb_items) / sizeof(usb_items[0])),           false, false, false, false, false, false, true,  false, false },
+    { "serial",     STR_SERIAL_TERMINAL_EN,   STR_SERIAL_TERMINAL_KO,     STR_USB_ACM_ROOT_CONSOLE_EN,       STR_USB_ACM_ROOT_CONSOLE_KO,         "terminal",            0xFF0F766EU, serial_items,     (int)(sizeof(serial_items) / sizeof(serial_items[0])),     false, false, false, false, false, false, true,  false, false },
+    { "debug",      STR_DEBUG_INFO_EN,        STR_DEBUG_INFO_KO,          STR_HARDWARE_SYSTEM_DUMP_EN,       STR_HARDWARE_SYSTEM_DUMP_KO,         "bug",                 0xFF6366F1U, debug_items,      (int)(sizeof(debug_items) / sizeof(debug_items[0])),       false, false, false, false, false, false, true,  true,  false },
+    { "system",     "System",                 "시스템",                    STR_LANGUAGE_DEBUG_LOGS_EN,        STR_LANGUAGE_DEBUG_LOGS_KO,          "settings",            0xFF64748BU, power_items,      (int)(sizeof(power_items) / sizeof(power_items[0])),       false, false, false, false, false, false, true,  false, false },
 };
 
 #define NUM_PAGES ((int)(sizeof(g_pages) / sizeof(g_pages[0])))
@@ -2875,8 +2942,169 @@ static void refresh_wifi_list(void)
     g_wifi_net_count = inni_wifi_get_networks(g_wifi_nets, INNI_WIFI_MAX_NETWORKS);
 }
 
+/* =========================================================================
+ * Favorites Menu (Long-Press SELECT on any item/app/applet/page to pin)
+ * ========================================================================= */
+#define FAVORITES_CONF_PATH "/mnt/sdcard/.system/configapp/favorites.conf"
+#define MAX_FAVORITES 48
+
+enum fav_kind {
+    FAV_ITEM = 0,
+    FAV_APP,
+    FAV_APPLET,
+    FAV_PAGE
+};
+
+struct fav_entry {
+    enum fav_kind kind;
+    char          page_id[48];
+    char          key[256];
+};
+
+static struct fav_entry g_favs[MAX_FAVORITES];
+static int              g_fav_count = 0;
+
+static void save_favorites(void)
+{
+    mkdir("/mnt/sdcard/.system", 0777);
+    mkdir("/mnt/sdcard/.system/configapp", 0777);
+    FILE *f = fopen(FAVORITES_CONF_PATH, "w");
+    if (!f) return;
+    for (int i = 0; i < g_fav_count; i++) {
+        const struct fav_entry *fe = &g_favs[i];
+        if (fe->kind == FAV_ITEM)
+            fprintf(f, "item|%s|%s\n", fe->page_id, fe->key);
+        else if (fe->kind == FAV_APP)
+            fprintf(f, "app|%s\n", fe->key);
+        else if (fe->kind == FAV_APPLET)
+            fprintf(f, "applet|%s\n", fe->key);
+        else if (fe->kind == FAV_PAGE)
+            fprintf(f, "page|%s\n", fe->key);
+    }
+    fclose(f);
+    sync();
+}
+
+static void load_favorites(void)
+{
+    g_fav_count = 0;
+    FILE *f = fopen(FAVORITES_CONF_PATH, "r");
+    if (!f) return;
+    char line[384];
+    while (fgets(line, sizeof(line), f) && g_fav_count < MAX_FAVORITES) {
+        char *nl = strpbrk(line, "\r\n");
+        if (nl) *nl = '\0';
+        if (!line[0] || line[0] == '#') continue;
+
+        struct fav_entry fe;
+        memset(&fe, 0, sizeof(fe));
+        if (strncmp(line, "item|", 5) == 0) {
+            char *p1 = line + 5;
+            char *p2 = strchr(p1, '|');
+            if (!p2 || !p2[1]) continue;
+            *p2 = '\0';
+            fe.kind = FAV_ITEM;
+            snprintf(fe.page_id, sizeof(fe.page_id), "%s", p1);
+            snprintf(fe.key, sizeof(fe.key), "%s", p2 + 1);
+        } else if (strncmp(line, "app|", 4) == 0 && line[4]) {
+            fe.kind = FAV_APP;
+            snprintf(fe.key, sizeof(fe.key), "%s", line + 4);
+        } else if (strncmp(line, "applet|", 7) == 0 && line[7]) {
+            fe.kind = FAV_APPLET;
+            snprintf(fe.key, sizeof(fe.key), "%s", line + 7);
+        } else if (strncmp(line, "page|", 5) == 0 && line[5]) {
+            fe.kind = FAV_PAGE;
+            snprintf(fe.key, sizeof(fe.key), "%s", line + 5);
+        } else {
+            continue;
+        }
+        g_favs[g_fav_count++] = fe;
+    }
+    fclose(f);
+}
+
+static int fav_find(enum fav_kind kind, const char *page_id, const char *key)
+{
+    for (int i = 0; i < g_fav_count; i++) {
+        if (g_favs[i].kind != kind) continue;
+        if (kind == FAV_ITEM && strcmp(g_favs[i].page_id, page_id ? page_id : "") != 0)
+            continue;
+        if (strcmp(g_favs[i].key, key ? key : "") == 0)
+            return i;
+    }
+    return -1;
+}
+
+static bool fav_toggle(enum fav_kind kind, const char *page_id, const char *key)
+{
+    int idx = fav_find(kind, page_id, key);
+    if (idx >= 0) {
+        for (int i = idx; i + 1 < g_fav_count; i++)
+            g_favs[i] = g_favs[i + 1];
+        g_fav_count--;
+        save_favorites();
+        return false;
+    }
+    if (g_fav_count >= MAX_FAVORITES)
+        return false;
+    struct fav_entry *fe = &g_favs[g_fav_count++];
+    memset(fe, 0, sizeof(*fe));
+    fe->kind = kind;
+    if (page_id) snprintf(fe->page_id, sizeof(fe->page_id), "%s", page_id);
+    if (key) snprintf(fe->key, sizeof(fe->key), "%s", key);
+    save_favorites();
+    return true;
+}
+
+static const struct cfg_item *fav_resolve_item(const struct fav_entry *fe)
+{
+    if (!fe || fe->kind != FAV_ITEM) return NULL;
+    for (int p = 0; p < NUM_PAGES; p++) {
+        if (strcmp(g_pages[p].id, fe->page_id) != 0) continue;
+        for (int i = 0; i < g_pages[p].num_items; i++) {
+            const struct cfg_item *it = &g_pages[p].items[i];
+            if ((it->id && strcmp(it->id, fe->key) == 0) ||
+                (it->label && strcmp(it->label, fe->key) == 0))
+                return it;
+        }
+    }
+    return NULL;
+}
+
+static int fav_resolve_app(const struct fav_entry *fe)
+{
+    if (!fe || fe->kind != FAV_APP) return -1;
+    for (int i = 0; i < g_launch_count; i++) {
+        if (strcmp(g_launch_apps[i].exec_path, fe->key) == 0)
+            return i;
+    }
+    return -1;
+}
+
+static int fav_resolve_applet(const struct fav_entry *fe)
+{
+    if (!fe || fe->kind != FAV_APPLET) return -1;
+    for (int i = 0; i < g_applet_count; i++) {
+        if (strcmp(g_applets[i].folder, fe->key) == 0)
+            return i;
+    }
+    return -1;
+}
+
+static int fav_resolve_page(const struct fav_entry *fe)
+{
+    if (!fe || fe->kind != FAV_PAGE) return -1;
+    for (int p = 0; p < NUM_PAGES; p++) {
+        if (strcmp(g_pages[p].id, fe->key) == 0)
+            return p;
+    }
+    return -1;
+}
+
 static int cfg_item_index_for_row(const struct cfg_page *pg, int row)
 {
+    if (pg->is_favorites_page)
+        return -1;
     if (pg->is_launch_page)
         return (row >= g_launch_count && row < g_launch_count + pg->num_items) ? (row - g_launch_count) : -1;
     if (pg->is_applet_page)
@@ -2888,10 +3116,35 @@ static int cfg_item_index_for_row(const struct cfg_page *pg, int row)
     return (row >= 0 && row < pg->num_items) ? row : -1;
 }
 
+static const struct cfg_item *cfg_item_for_row(const struct cfg_page *pg, int row)
+{
+    if (pg->is_favorites_page) {
+        if (row >= 0 && row < g_fav_count && g_favs[row].kind == FAV_ITEM)
+            return fav_resolve_item(&g_favs[row]);
+        return NULL;
+    }
+    int idx = cfg_item_index_for_row(pg, row);
+    return (idx >= 0) ? &pg->items[idx] : NULL;
+}
+
 static const char *cfg_row_label(const struct cfg_page *pg, int idx)
 {
-    int it_idx = cfg_item_index_for_row(pg, idx);
-    if (it_idx >= 0) return TR(pg->items[it_idx].label, pg->items[it_idx].label_ko);
+    const struct cfg_item *it = cfg_item_for_row(pg, idx);
+    if (it) return TR(it->label, it->label_ko);
+    if (pg->is_favorites_page && idx >= 0 && idx < g_fav_count) {
+        const struct fav_entry *fe = &g_favs[idx];
+        if (fe->kind == FAV_APP) {
+            int ai = fav_resolve_app(fe);
+            if (ai >= 0) return TR(g_launch_apps[ai].name, g_launch_apps[ai].name_ko[0] ? g_launch_apps[ai].name_ko : g_launch_apps[ai].name);
+        } else if (fe->kind == FAV_APPLET) {
+            int ai = fav_resolve_applet(fe);
+            if (ai >= 0) return TR(g_applets[ai].name, g_applets[ai].name_ko[0] ? g_applets[ai].name_ko : g_applets[ai].name);
+        } else if (fe->kind == FAV_PAGE) {
+            int pi = fav_resolve_page(fe);
+            if (pi >= 0) return TR(g_pages[pi].title, g_pages[pi].title_ko);
+        }
+        return fe->key;
+    }
     if (pg->is_launch_page && idx >= 0 && idx < g_launch_count)
         return TR(g_launch_apps[idx].name, g_launch_apps[idx].name_ko[0] ? g_launch_apps[idx].name_ko : g_launch_apps[idx].name);
     if (pg->is_applet_page && idx >= 0 && idx < g_applet_count)
@@ -3453,7 +3706,8 @@ static void render_page(int ox)
         refresh_debug_info();
 
     int extra_rows = 0;
-    if (pg->is_bt_page && !page_locked) extra_rows = g_bt_dev_count + g_ble_dev_count;
+    if (pg->is_favorites_page) extra_rows = g_fav_count;
+    else if (pg->is_bt_page && !page_locked) extra_rows = g_bt_dev_count + g_ble_dev_count;
     else if (pg->is_wifi_page && !page_locked) extra_rows = g_wifi_net_count;
     else if (pg->is_launch_page) extra_rows = g_launch_count;
     else if (pg->is_applet_page) extra_rows = g_applet_count;
@@ -3461,6 +3715,16 @@ static void render_page(int ox)
     else if (pg->is_settings_hub) extra_rows = settings_list_count();
     else if (pg->is_debug_page) extra_rows = g_dbg_count;
     int total_rows = pg->num_items + extra_rows;
+    if (pg->is_favorites_page && total_rows == 0) {
+        const char *m1 = TR("No favorites yet", "즐겨찾기가 비어 있습니다");
+        const char *m2 = TR("Hold Center on any item to add", "아무 항목이나 길게 눌러 추가하세요");
+        int w1 = gfx_text_width(m1, 24.0f, UI_FONT_SEMIBOLD);
+        int w2 = gfx_text_width(m2, 19.0f, UI_FONT_REGULAR);
+        gfx_draw_icon("star", (UI_W - 44) / 2, 118, 44, COL_TEXT_MUTED);
+        gfx_draw_text((UI_W - w1) / 2, 174, m1, 24.0f, UI_FONT_SEMIBOLD, COL_TEXT);
+        gfx_draw_text((UI_W - w2) / 2, 208, m2, 19.0f, UI_FONT_REGULAR, COL_TEXT_MUTED);
+        return;
+    }
     int list_top = 60;
     int row_h = 68;
     int gap = 6;
@@ -3497,9 +3761,8 @@ static void render_page(int ox)
             gfx_stroke_round_rect(x, y, w, row_h, r, 1, COL_BORDER);
         gfx_set_marquee_active(sel);
 
-        int it_idx = cfg_item_index_for_row(pg, idx);
-        if (it_idx >= 0) {
-            const struct cfg_item *it = &pg->items[it_idx];
+        const struct cfg_item *it = cfg_item_for_row(pg, idx);
+        if (it) {
             bool item_disabled = page_locked && (it->type != CFG_TYPE_INFO);
             uint32_t title_col = item_disabled ? COL_TEXT_MUTED : COL_TEXT;
             gfx_draw_icon(it->icon ? it->icon : "sliders", x + 14, y + 20, 28, title_col);
@@ -3598,6 +3861,64 @@ static void render_page(int ox)
                                         19.5f, UI_FONT_SEMIBOLD, COL_TEXT_DIM);
             } else if (it->type == CFG_TYPE_ACTION) {
                 gfx_draw_icon("chevron-right", x + w - 36, y + 22, 24, COL_TEXT);
+            }
+        } else if (pg->is_favorites_page && idx >= 0 && idx < g_fav_count) {
+            const struct fav_entry *fe = &g_favs[idx];
+            if (fe->kind == FAV_APP) {
+                int l_idx = fav_resolve_app(fe);
+                if (l_idx >= 0) {
+                    const struct launch_entry *le = &g_launch_apps[l_idx];
+                    bool drew_png = le->icon_path[0] && gfx_draw_png_icon(le->icon_path, x + 10, y + 10, 48);
+                    if (!drew_png)
+                        gfx_draw_icon("play", x + 16, y + 20, 28, COL_TEXT);
+                    const char *lname = TR(le->name, le->name_ko[0] ? le->name_ko : le->name);
+                    const char *lsub = le->description[0]
+                        ? TR(le->description, le->description_ko[0] ? le->description_ko : le->description)
+                        : le->exec_path;
+                    gfx_draw_text_ellipsize(x + 66, y + 7, 224, lname, 24.0f, UI_FONT_SEMIBOLD, COL_TEXT);
+                    gfx_draw_text_ellipsize(x + 66, y + 38, 224, lsub, 18.5f, UI_FONT_REGULAR, COL_TEXT_MUTED);
+                    const char *badge = TR_ID(STR_LAUNCH);
+                    int bw = gfx_text_width(badge, 19.0f, UI_FONT_SEMIBOLD) + 26;
+                    gfx_fill_round_rect(x + w - 14 - bw, y + 15, bw, 38, 19, COL_ACCENT);
+                    gfx_draw_text(x + w - 14 - bw + 13, y + 21, badge, 19.0f, UI_FONT_SEMIBOLD, COL_ACCENT_TEXT);
+                } else {
+                    gfx_draw_icon("play", x + 14, y + 20, 28, COL_TEXT_MUTED);
+                    gfx_draw_text_ellipsize(x + 52, y + 20, w - 70, fe->key, 22.0f, UI_FONT_SEMIBOLD, COL_TEXT_MUTED);
+                }
+            } else if (fe->kind == FAV_APPLET) {
+                int a_idx = fav_resolve_applet(fe);
+                if (a_idx >= 0) {
+                    const struct launch_entry *ae = &g_applets[a_idx];
+                    bool drew_png = ae->icon_path[0] && gfx_draw_png_icon(ae->icon_path, x + 10, y + 10, 48);
+                    if (!drew_png)
+                        gfx_draw_icon("layout-grid-circles", x + 16, y + 20, 28, COL_TEXT);
+                    const char *aname = TR(ae->name, ae->name_ko[0] ? ae->name_ko : ae->name);
+                    const char *asub = ae->description[0]
+                        ? TR(ae->description, ae->description_ko[0] ? ae->description_ko : ae->description)
+                        : ae->exec_path;
+                    gfx_draw_text_ellipsize(x + 66, y + 7, 224, aname, 24.0f, UI_FONT_SEMIBOLD, COL_TEXT);
+                    gfx_draw_text_ellipsize(x + 66, y + 38, 224, asub, 18.5f, UI_FONT_REGULAR, COL_TEXT_MUTED);
+                    const char *badge = TR("Open", "열기");
+                    int bw = gfx_text_width(badge, 19.0f, UI_FONT_SEMIBOLD) + 26;
+                    gfx_fill_round_rect(x + w - 14 - bw, y + 15, bw, 38, 19, COL_ACCENT);
+                    gfx_draw_text(x + w - 14 - bw + 13, y + 21, badge, 19.0f, UI_FONT_SEMIBOLD, COL_ACCENT_TEXT);
+                } else {
+                    gfx_draw_icon("layout-grid-circles", x + 14, y + 20, 28, COL_TEXT_MUTED);
+                    gfx_draw_text_ellipsize(x + 52, y + 20, w - 70, fe->key, 22.0f, UI_FONT_SEMIBOLD, COL_TEXT_MUTED);
+                }
+            } else if (fe->kind == FAV_PAGE) {
+                int tp = fav_resolve_page(fe);
+                if (tp >= 0) {
+                    const struct cfg_page *sp = &g_pages[tp];
+                    gfx_draw_icon(sp->icon ? sp->icon : "settings", x + 14, y + 20, 28, COL_TEXT);
+                    gfx_draw_text_ellipsize(x + 52, y + 7, w - 96, TR(sp->title, sp->title_ko), 24.0f, UI_FONT_SEMIBOLD, COL_TEXT);
+                    if (sp->subtitle)
+                        gfx_draw_text_ellipsize(x + 52, y + 38, w - 96, TR(sp->subtitle, sp->subtitle_ko), 18.5f, UI_FONT_REGULAR, COL_TEXT_MUTED);
+                    gfx_draw_icon("chevron-right", x + w - 36, y + 22, 24, COL_TEXT);
+                }
+            } else {
+                gfx_draw_icon("star", x + 14, y + 20, 28, COL_TEXT_MUTED);
+                gfx_draw_text_ellipsize(x + 52, y + 20, w - 70, fe->key, 22.0f, UI_FONT_SEMIBOLD, COL_TEXT_MUTED);
             }
         } else if (pg->is_settings_hub) {
             int s_idx = idx - pg->num_items;
@@ -3755,13 +4076,13 @@ static void render_page(int ox)
     gfx_draw_scrollbar(UI_W - 12, list_top, visible_rows * step - gap,
                        g_item_scroll_anim, visible_rows, total_rows);
 
-    int modal_it = cfg_item_index_for_row(pg, g_item_sel);
-    if (g_editing_slider && modal_it >= 0) {
+    const struct cfg_item *modal_item = cfg_item_for_row(pg, g_item_sel);
+    if (g_editing_slider && modal_item) {
         g_last_modal_kind = 1;
-        g_last_modal_item = &pg->items[modal_it];
-    } else if (g_editing_choice && modal_it >= 0) {
+        g_last_modal_item = modal_item;
+    } else if (g_editing_choice && modal_item) {
         g_last_modal_kind = 2;
-        g_last_modal_item = &pg->items[modal_it];
+        g_last_modal_item = modal_item;
     } else if (g_switch_open) {
         g_last_modal_kind = 3;
         g_last_modal_item = NULL;
@@ -4761,6 +5082,11 @@ static void handle_button(uint32_t btn)
                 if (!g_wifi_ext_owner[0])
                     inni_wifi_init();
             }
+            if (g_pages[g_active_page].is_favorites_page) {
+                scan_launch_apps();
+                scan_applets();
+                load_favorites();
+            }
             if (g_pages[g_active_page].is_launch_page)
                 scan_launch_apps();
             if (g_pages[g_active_page].is_applet_page)
@@ -4815,9 +5141,9 @@ static void handle_button(uint32_t btn)
         return;
     }
 
-    int sel_it_idx = cfg_item_index_for_row(pg, g_item_sel);
-    if (g_editing_choice && sel_it_idx >= 0) {
-        const struct cfg_item *it = &pg->items[sel_it_idx];
+    const struct cfg_item *sel_it = cfg_item_for_row(pg, g_item_sel);
+    if (g_editing_choice && sel_it) {
+        const struct cfg_item *it = sel_it;
         int n = it->num_choices;
         if (n > 0) {
             if (btn == INNI_BTN_SCROLL_FWD) {
@@ -4836,8 +5162,8 @@ static void handle_button(uint32_t btn)
         return;
     }
 
-    if (g_editing_slider && sel_it_idx >= 0) {
-        const struct cfg_item *it = &pg->items[sel_it_idx];
+    if (g_editing_slider && sel_it) {
+        const struct cfg_item *it = sel_it;
         int val = it->get_int ? it->get_int() : it->min_val;
         if (btn == INNI_BTN_SCROLL_FWD) {
             val += it->step;
@@ -4866,7 +5192,8 @@ static void handle_button(uint32_t btn)
                        (pg->is_wifi_page && g_wifi_ext_owner[0]);
 
     int extra_rows = 0;
-    if (pg->is_bt_page && !page_locked) extra_rows = g_bt_dev_count + g_ble_dev_count;
+    if (pg->is_favorites_page) extra_rows = g_fav_count;
+    else if (pg->is_bt_page && !page_locked) extra_rows = g_bt_dev_count + g_ble_dev_count;
     else if (pg->is_wifi_page && !page_locked) extra_rows = g_wifi_net_count;
     else if (pg->is_launch_page) extra_rows = g_launch_count;
     else if (pg->is_applet_page) extra_rows = g_applet_count;
@@ -4976,8 +5303,8 @@ static void handle_button(uint32_t btn)
             show_toast(msg, 1600);
             return;
         }
-        if (sel_it_idx >= 0) {
-            const struct cfg_item *it = &pg->items[sel_it_idx];
+        if (sel_it) {
+            const struct cfg_item *it = sel_it;
             if (it->type == CFG_TYPE_TOGGLE && it->get_int && it->set_int) {
                 it->set_int(!it->get_int());
             } else if (it->type == CFG_TYPE_TRISTATE && it->get_int && it->set_int) {
@@ -4995,6 +5322,72 @@ static void handle_button(uint32_t btn)
                 g_editing_slider = true;
             } else if (it->type == CFG_TYPE_ACTION && it->on_action) {
                 it->on_action();
+            }
+        } else if (pg->is_favorites_page && g_item_sel >= 0 && g_item_sel < g_fav_count) {
+            const struct fav_entry *fe = &g_favs[g_item_sel];
+            if (fe->kind == FAV_APP) {
+                int l_idx = fav_resolve_app(fe);
+                if (l_idx >= 0) {
+                    pid_t run_pid = !g_boot_mode ? find_running_app_pid(g_switch_cur_name, sizeof(g_switch_cur_name)) : 0;
+                    if (run_pid > 0) {
+                        g_switch_pid = run_pid;
+                        g_switch_is_quit = false;
+                        g_switch_target_idx = l_idx;
+                        g_switch_sel = 1;
+                        g_switch_open = true;
+                    } else {
+                        FILE *lf = fopen("/tmp/configapp_launch", "w");
+                        if (lf) {
+                            fprintf(lf, "%s\n", g_launch_apps[l_idx].exec_path);
+                            fclose(lf);
+                        }
+                        if (g_boot_mode) {
+                            g_should_exit = true;
+                        } else if (strcmp(g_launch_apps[l_idx].exec_path, "__ANDROID__") == 0) {
+                            show_toast(TR_ID(STR_REBOOT_TO_ANDROID_FROM_BOOT), 1500);
+                        } else {
+                            FILE *sf = fopen("/tmp/configapp_switching", "w");
+                            if (sf) { fprintf(sf, "1\n"); fclose(sf); }
+                            sync();
+                            show_toast(TR_ID(STR_LAUNCHING), 1000);
+                            g_should_exit = true;
+                        }
+                    }
+                }
+            } else if (fe->kind == FAV_APPLET) {
+                int a_idx = fav_resolve_applet(fe);
+                if (a_idx >= 0)
+                    launch_applet(&g_applets[a_idx]);
+            } else if (fe->kind == FAV_PAGE) {
+                int target_pg = fav_resolve_page(fe);
+                if (target_pg >= 0) {
+                    g_return_page = g_active_page;
+                    g_return_sel = g_item_sel;
+                    g_return_scroll = g_item_scroll;
+                    g_active_page = target_pg;
+                    if (inni_a11y_reduce_motion()) { g_trans_x = 0.0f; gfx_crossfade_start(); }
+                    else g_trans_x = 90.0f;
+                    g_item_sel = 0;
+                    g_item_scroll = 0;
+                    g_item_scroll_anim = 0.0f;
+                    cfg_item_pill_clear_scope(g_active_page);
+                    g_editing_slider = false;
+                    g_editing_choice = false;
+                    g_switch_open = false;
+                    g_switch_is_quit = false;
+                    if (strcmp(g_pages[g_active_page].id, "datetime") == 0)
+                        load_datetime_from_sys();
+                    if (g_pages[g_active_page].is_bt_page) {
+                        refresh_ext_radio_owners();
+                        if (!g_bt_ext_owner[0]) inni_bt_init();
+                    }
+                    if (g_pages[g_active_page].is_wifi_page) {
+                        refresh_ext_radio_owners();
+                        if (!g_wifi_ext_owner[0]) inni_wifi_init();
+                    }
+                    if (g_pages[g_active_page].is_debug_page)
+                        refresh_debug_info();
+                }
             }
         } else if (pg->is_settings_hub) {
             int s_idx = g_item_sel - pg->num_items;
@@ -5119,6 +5512,57 @@ static void handle_button(uint32_t btn)
                 }
             }
         }
+    }
+}
+
+static void handle_long_press_favorite(void)
+{
+    if (g_active_page < 0 || g_active_page >= NUM_PAGES) return;
+    const struct cfg_page *pg = &g_pages[g_active_page];
+    bool added = false;
+    bool handled = false;
+
+    if (pg->is_favorites_page) {
+        if (g_item_sel >= 0 && g_item_sel < g_fav_count) {
+            for (int i = g_item_sel; i + 1 < g_fav_count; i++)
+                g_favs[i] = g_favs[i + 1];
+            g_fav_count--;
+            if (g_item_sel >= g_fav_count && g_item_sel > 0)
+                g_item_sel = g_fav_count - 1;
+            save_favorites();
+            added = false;
+            handled = true;
+        }
+    } else {
+        int it_idx = cfg_item_index_for_row(pg, g_item_sel);
+        if (it_idx >= 0) {
+            const struct cfg_item *it = &pg->items[it_idx];
+            const char *key = (it->id && it->id[0]) ? it->id : it->label;
+            if (key && key[0]) {
+                added = fav_toggle(FAV_ITEM, pg->id, key);
+                handled = true;
+            }
+        } else if (pg->is_settings_hub) {
+            int s_idx = g_item_sel - pg->num_items;
+            int tp = settings_list_page_at(s_idx);
+            if (tp >= 0) {
+                added = fav_toggle(FAV_PAGE, NULL, g_pages[tp].id);
+                handled = true;
+            }
+        } else if (pg->is_launch_page && g_item_sel >= 0 && g_item_sel < g_launch_count) {
+            added = fav_toggle(FAV_APP, NULL, g_launch_apps[g_item_sel].exec_path);
+            handled = true;
+        } else if (pg->is_applet_page && g_item_sel >= 0 && g_item_sel < g_applet_count) {
+            added = fav_toggle(FAV_APPLET, NULL, g_applets[g_item_sel].folder);
+            handled = true;
+        }
+    }
+
+    if (handled) {
+        if (g_cfg.vibrate_ms > 0)
+            inni_vibrate(g_cfg.vibrate_ms);
+        show_toast(added ? TR("Added to Favorites", "즐겨찾기에 추가됨")
+                         : TR("Removed from Favorites", "즐겨찾기에서 제거됨"), 1200);
     }
 }
 
@@ -5388,10 +5832,12 @@ static int run_configapp_cli(int argc, char **argv)
         info_storage(buf, sizeof(buf)); printf("Storage:  %s\n", buf);
         info_kernel(buf, sizeof(buf));  printf("Kernel:   %s\n", buf);
         info_uptime(buf, sizeof(buf));  printf("Uptime:   %s\n", buf);
-        printf("Default:  %s\n", default_player_choices[get_default_player()]);
+        scan_launch_apps();
+        printf("Default:  %s\n", g_boot_choice_ptrs[get_default_player()]);
         return 0;
     }
     if (strcmp(cmd, "list") == 0) {
+        scan_launch_apps();
         printf("Settings:\n");
         printf("  lang=%d dark_mode=%d brightness_pct=%d eco_mode=%d touch_scan=%d vibrate_ms=%d\n",
                g_cfg.lang, g_cfg.dark_mode, g_cfg.brightness_pct, g_cfg.eco_mode,
@@ -5401,8 +5847,7 @@ static int run_configapp_cli(int argc, char **argv)
                g_cfg.usb_ipod_mode, g_cfg.usb_perf_tune);
         printf("  debug_log=%d bt_codec=%d screenshot=%d default_player=%s\n",
                g_cfg.debug_log, g_cfg.bt_codec, g_cfg.screenshot,
-               default_player_choices[get_default_player()]);
-        scan_launch_apps();
+               g_boot_choice_ptrs[get_default_player()]);
         printf("Launchable apps (%d):\n", g_launch_count);
         for (int i = 0; i < g_launch_count; i++)
             printf("  %-14s -> %s\n", g_launch_apps[i].name, g_launch_apps[i].exec_path);
@@ -5410,7 +5855,7 @@ static int run_configapp_cli(int argc, char **argv)
     }
     if (strcmp(cmd, "get") == 0 && argc >= 3) {
         const char *k = argv[2];
-        if (strcmp(k, "default_player") == 0) printf("%s\n", default_player_choices[get_default_player()]);
+        if (strcmp(k, "default_player") == 0) { scan_launch_apps(); printf("%s\n", g_boot_choice_ptrs[get_default_player()]); }
         else if (strcmp(k, "lang") == 0) printf("%d\n", g_cfg.lang);
         else if (strcmp(k, "dark_mode") == 0) printf("%d\n", g_cfg.dark_mode);
         else if (strcmp(k, "brightness_pct") == 0) printf("%d\n", g_cfg.brightness_pct);
@@ -5433,8 +5878,23 @@ static int run_configapp_cli(int argc, char **argv)
         const char *vs = argv[3];
         int v = atoi(vs);
         if (strcmp(k, "default_player") == 0) {
-            int idx = (strcasecmp(vs, "meui") == 0) ? 1 : (strcasecmp(vs, "configapp") == 0) ? 2 : 0;
-            set_default_player(idx);
+            scan_launch_apps();
+            int found = -1;
+            for (int i = 0; i < g_boot_choice_count; i++) {
+                if (strcmp(vs, g_boot_choice_vals[i]) == 0 ||
+                    strcasecmp(vs, g_boot_choice_ids[i]) == 0 ||
+                    strcasecmp(vs, g_boot_choice_names[i]) == 0) {
+                    found = i;
+                    break;
+                }
+            }
+            if (found >= 0) {
+                set_default_player(found);
+            } else {
+                mkdir("/mnt/sdcard/.system", 0777);
+                FILE *df = fopen("/mnt/sdcard/.system/default_player", "w");
+                if (df) { fprintf(df, "%s\n", vs); fclose(df); sync(); }
+            }
             return 0;
         }
         if (strcmp(k, "lang") == 0) g_cfg.lang = (v == 1) ? 1 : 0;
@@ -5599,6 +6059,9 @@ int main(int argc, char **argv)
 
     load_settings_conf();
     apply_all_settings();
+    scan_launch_apps();
+    scan_applets();
+    load_favorites();
     if (g_cfg.smooth_wheel && inni_wheel_pads_available())
         inni_wheel_pads_set_enabled(true);
 
@@ -5693,17 +6156,53 @@ int main(int argc, char **argv)
         static uint64_t last_activity_ms = 0;
         static uint64_t last_chg_poll_ms = 0;
         static bool cfg_screen_sleeping = false;
+        static bool select_down = false;
+        static bool select_long_fired = false;
+        static uint64_t select_down_ms = 0;
         if (last_activity_ms == 0)
             last_activity_ms = tnow;
+        if (select_down && !select_long_fired && wait_ms > 50)
+            wait_ms = 50;
+
+        bool can_long_fav = (g_active_page >= 0 && !g_editing_slider && !g_editing_choice &&
+                             !g_switch_open && !g_osk_active && !g_wp_open && !mod_ui_is_open());
 
         struct inni_input_event ev;
         if (inni_input_poll(&ev, wait_ms) > 0) {
             do {
+                if ((ev.button == INNI_BTN_SELECT || ev.button == INNI_BTN_POWER) && ev.value == 0) {
+                    if (cfg_screen_sleeping) {
+                        cfg_screen_sleeping = false;
+                        select_down = false;
+                        select_long_fired = false;
+                        last_activity_ms = cfg_now_ms();
+                        inni_power_set_idle_sleep(false);
+                        inni_display_exit_early_suspend();
+                        inni_backlight_set_percent(g_cfg.brightness_pct);
+                        dirty = true;
+                        continue;
+                    }
+                    if (ev.button == INNI_BTN_SELECT && select_down) {
+                        bool was_long = select_long_fired;
+                        select_down = false;
+                        select_long_fired = false;
+                        if (!was_long && !cfg_screen_sleeping) {
+                            last_activity_ms = cfg_now_ms();
+                            g_abc_active = false;
+                            handle_button(INNI_BTN_SELECT);
+                            dirty = true;
+                        }
+                    }
+                    continue;
+                }
                 if ((ev.value == 1 || ev.value == 2) && ev.button != INNI_BTN_NONE) {
                     if (cfg_screen_sleeping) {
-                        if (ev.button == INNI_BTN_SELECT) {
+                        if (ev.button == INNI_BTN_SELECT || ev.button == INNI_BTN_POWER) {
                             cfg_screen_sleeping = false;
+                            select_down = false;
+                            select_long_fired = false;
                             last_activity_ms = cfg_now_ms();
+                            inni_power_set_idle_sleep(false);
                             inni_display_exit_early_suspend();
                             inni_backlight_set_percent(g_cfg.brightness_pct);
                             dirty = true;
@@ -5711,6 +6210,16 @@ int main(int argc, char **argv)
                         continue;
                     }
                     last_activity_ms = cfg_now_ms();
+                    if (ev.button == INNI_BTN_SELECT && ev.value == 1 && can_long_fav) {
+                        select_down = true;
+                        select_long_fired = false;
+                        select_down_ms = last_activity_ms;
+                        continue;
+                    }
+                    if (ev.button != INNI_BTN_SELECT) {
+                        select_down = false;
+                        select_long_fired = false;
+                    }
                     if (ev.button == INNI_BTN_SELECT || ev.button == INNI_BTN_MENU)
                         g_abc_active = false;
                     handle_button(ev.button);
@@ -5720,6 +6229,16 @@ int main(int argc, char **argv)
         }
 
         tnow = cfg_now_ms();
+        if (select_down && !select_long_fired) {
+            uint64_t lp_ms = (uint64_t)inni_a11y_long_press_ms();
+            if (lp_ms < 300) lp_ms = 600;
+            if (tnow >= select_down_ms && (tnow - select_down_ms) >= lp_ms) {
+                select_long_fired = true;
+                last_activity_ms = tnow;
+                handle_long_press_favorite();
+                dirty = true;
+            }
+        }
         if (last_chg_poll_ms == 0 || tnow - last_chg_poll_ms >= 15000ULL) {
             last_chg_poll_ms = tnow;
             inni_power_apply_charge_policy();
@@ -5728,6 +6247,11 @@ int main(int argc, char **argv)
             !inni_usb_is_storage_attached() && (tnow - last_activity_ms) >= 60000ULL) {
             cfg_screen_sleeping = true;
             inni_display_enter_early_suspend();
+            {
+                struct inni_input_event fl;
+                while (inni_input_poll(&fl, 0) > 0) {}
+            }
+            inni_power_set_idle_sleep(true);
         }
         if (g_abc_active) {
             if (inni_wheel_pads_is_enabled() && inni_wheel_pads_read_mask() > 0) {

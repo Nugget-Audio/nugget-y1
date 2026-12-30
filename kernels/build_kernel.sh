@@ -39,6 +39,7 @@ EXT_INITRAMFS=""
 OUT_DIR=""
 USE_GIT=0
 CLEAN=0
+NUGGET_TRIM=0
 
 usage() {
     sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
@@ -64,6 +65,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --clean)
             CLEAN=1
+            shift
+            ;;
+        --nugget-trim)
+            NUGGET_TRIM=1
             shift
             ;;
         -j|--jobs)
@@ -145,13 +150,20 @@ build_y1_kernel() {
 
     fetch_upstream_linux "$src_dir"
 
-    if [[ ! -f "$stamp" ]]; then
+    local patch_hash
+    patch_hash="$(cat "$kdir"/patches/*.patch 2>/dev/null | sha256sum | awk '{print $1}')"
+    if [[ ! -f "$stamp" ]] || [[ "$(cat "$stamp" 2>/dev/null)" != "$patch_hash" ]]; then
+        if [[ -d "$src_dir" ]]; then
+            echo "[*] Preparing clean Linux ${LINUX_VER} tree for patching..."
+            rm -rf "$src_dir"
+            fetch_upstream_linux "$src_dir"
+        fi
         echo "[*] Applying Nugget Y1 kernel patches..."
         for p in "$kdir"/patches/*.patch; do
             echo "    - $(basename "$p")"
             patch -d "$src_dir" -p1 < "$p"
         done
-        touch "$stamp"
+        echo "$patch_hash" > "$stamp"
     fi
 
     echo "[*] Syncing Nugget Y1 platform drivers & DTS..."
@@ -174,6 +186,23 @@ build_y1_kernel() {
 
     local cfg_frag="$bld_dir/nugget-y1.allconfig"
     cp -f "$kdir/config/nugget-y1.config" "$cfg_frag"
+    if [[ "$NUGGET_TRIM" -eq 1 ]]; then
+        echo "[*] Applying Nugget battery trim profile (strip DRM/Lima, unused gadgets/FS, disable mmc0 eMMC)..."
+        if [[ -f "$SCRIPT_DIR/common/nugget-battery.config" ]]; then
+            cat "$SCRIPT_DIR/common/nugget-battery.config" >> "$cfg_frag"
+        fi
+        # Disable internal eMMC (mmc0) & Mali GPU node in staged DTS only (base DTS stays untouched)
+        cat >> "$src_dir/arch/arm/boot/dts/mediatek/innioasis-y1.dts" <<'EOF_Y1TRIM'
+
+&mmc0 {
+	status = "disabled";
+};
+
+&gpu {
+	status = "disabled";
+};
+EOF_Y1TRIM
+    fi
     if [[ -n "$EXT_INITRAMFS" ]]; then
         local cpio_path="$bld_dir/initramfs.cpio"
         extract_initramfs_cpio "$EXT_INITRAMFS" "$cpio_path"
