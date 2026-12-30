@@ -11,6 +11,11 @@
 
 **Nugget OS 3.0.0** is an open-source, pure-C custom Linux firmware and developer platform for **Innioasis** digital audio players (**Y1**, **Y2**, and future models). It replaces stock Android with dedicated **Nugget Kernels (Linux 6.18.56)** tuned for **stability and battery life**, unified behind **InniLib 2.0** — a single C hardware abstraction layer so apps run across Y1, Y2, and future hardware with minimal developer changes.
 
+❤️ Support Developer 🌼
+I am a solo developer which works on all software in the free time.
+Don't donate much; $5 is lots!
+https://ko-fi.com/cyw12
+
 ---
 
 ## Platform Overview

@@ -1669,18 +1669,24 @@ static void *pwr_sleep_worker_fn(void *arg)
             continue;
 
         pthread_mutex_lock(&disp_pwr_mtx);
-        if (!g_idle_sleep_wanted || !early_suspended ||
-            inni_usb_is_storage_attached() || inni_bt_is_receiver_mode() ||
-            inni_power_usb_online()) {
-            g_idle_sleep_wanted = false;
+        if (!g_idle_sleep_wanted || !early_suspended) {
             pthread_mutex_unlock(&disp_pwr_mtx);
+            continue;
+        }
+        if (inni_usb_is_storage_attached() || inni_bt_is_receiver_mode() ||
+            inni_power_usb_online()) {
+            /* Stay awake while USB/ADB or BT RX is active, but keep watching so
+             * unplugging USB while screen is already off enters sleep automatically. */
+            inni_cpu_set_screen_off_clamp(true);
+            pthread_mutex_unlock(&disp_pwr_mtx);
+            sleep(2);
             continue;
         }
 
         uint64_t now = pwr_boottime_ms();
         if (last_suspend_fail_ms != 0 && (now - last_suspend_fail_ms) < 60000ULL) {
-            g_idle_sleep_wanted = false;
             pthread_mutex_unlock(&disp_pwr_mtx);
+            sleep(5);
             continue;
         }
 
@@ -1695,13 +1701,6 @@ static void *pwr_sleep_worker_fn(void *arg)
             ok = inni_sysfs_write("/sys/power/state", "freeze\n");
         uint64_t elapsed = pwr_boottime_ms() - t0;
 
-        /* Clear g_idle_sleep_wanted on resume so the application's input loop
-         * can process the wake button and call exit_early_suspend() without
-         * racing an immediate re-suspend. Spurious non-key wakes re-arm sleep. */
-        pthread_mutex_lock(&g_pwr_sleep_mtx);
-        g_idle_sleep_wanted = false;
-        pthread_mutex_unlock(&g_pwr_sleep_mtx);
-
         if (!ok || elapsed < 100ULL) {
             last_suspend_fail_ms = pwr_boottime_ms();
         } else {
@@ -1710,6 +1709,12 @@ static void *pwr_sleep_worker_fn(void *arg)
         mem_suspend_entered = false;
         inni_logf("[innilib-pwr] Woke from real Linux sleep (slept %llu ms, ok=%d)\n",
                   (unsigned long long)elapsed, ok ? 1 : 0);
+
+        /* Give the foreground app 1.5s to read the wake key and call
+         * inni_display_exit_early_suspend() / inni_power_set_idle_sleep(false).
+         * If neither happens (e.g. spurious IRQ wake), loop back into sleep. */
+        for (int i = 0; i < 15 && g_idle_sleep_wanted && early_suspended; i++)
+            usleep(100000);
     }
     return NULL;
 }
@@ -1856,23 +1861,12 @@ void inni_power_set_idle_sleep(bool allow_suspend)
     }
     inni_audio_mark_suspended(true);
     if (inni_kernel_is_nugget()) {
-        /* Stay awake (screen-off + low-power idle only) while USB/ADB is connected
-         * so ADB sessions and USB transfers never drop; enter deep sleep on battery only. */
-        if (inni_power_usb_online()) {
-            inni_cpu_set_screen_off_clamp(true);
-            pthread_mutex_unlock(&disp_pwr_mtx);
-            return;
-        }
-        /* Back off for 60s if kernel suspend recently failed (e.g. -EBUSY). */
-        uint64_t now = pwr_boottime_ms();
-        if (last_suspend_fail_ms != 0 && (now - last_suspend_fail_ms) < 60000ULL) {
-            pthread_mutex_unlock(&disp_pwr_mtx);
-            return;
-        }
+        /* Always arm the dedicated sleep worker (even if USB is currently online
+         * or backoff is active); the worker stays awake while USB/ADB is connected
+         * and enters real Linux sleep automatically as soon as USB is unplugged. */
         inni_cpu_set_screen_off_clamp(true);
         pthread_mutex_unlock(&disp_pwr_mtx);
 
-        /* Signal dedicated sleep worker so callers never block inside /sys/power/state */
         pthread_mutex_lock(&g_pwr_sleep_mtx);
         if (!g_pwr_sleep_thread_started) {
             if (pthread_create(&g_pwr_sleep_thread, NULL, pwr_sleep_worker_fn, NULL) == 0) {

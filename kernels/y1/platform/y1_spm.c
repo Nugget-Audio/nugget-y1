@@ -21,9 +21,17 @@
 #define MT6572_SPM_BASE         0x10006000UL
 #define MT6572_INFRACFG_BASE    0x10001000UL
 #define MT6572_TOPCKGEN_BASE    0x10000000UL
+#define INFRA_TOP_CKDIV1        0x0008
 #define INFRA_TOPCKGEN_DCMCTL   0x0010
 #define INFRA_GLOBALCON_DCMCTL  0x0050
 #define TOPCK_DCM_CFG           0x0004
+#define TOPCK_CG1_STA           0x0024
+#define TOPCK_CG1_SET           0x0054
+#define TOPCK_CG1_CLR           0x0084
+#define CKDIV1_DIV6             0x0dU
+/* Safe peripheral clocks to gate during PM_SUSPEND_MEM:
+ * I2C0(3), I2C1(4), UART0(10), MSDC0(17), MSDC1(18), AUDIO(25). */
+#define Y1_DEEP_SLEEP_CG1_MASK  (BIT(3) | BIT(4) | BIT(10) | BIT(17) | BIT(18) | BIT(25))
 #define SPM_POWERON_CONFIG_SET  0x0000
 #define SPM_PROJECT_CODE        (0x0b16U << 16)
 #define SPM_REGWR_CFG_KEY       (SPM_PROJECT_CODE | BIT(0))
@@ -45,11 +53,13 @@
 #define STA_CPU1                BIT(10)
 
 static void __iomem *g_spm;
+static void __iomem *g_infracfg;
+static void __iomem *g_topckgen;
 static DEFINE_SPINLOCK(g_spm_lock);
 static bool y1_cpu_hotplug_en = true;
 static bool y1_mfg_off_en = true;
 static bool y1_dcm_en = true;
-static bool y1_spm_mem_en = false;
+static bool y1_spm_mem_en = true;
 
 module_param_named(cpu_hotplug, y1_cpu_hotplug_en, bool, 0644);
 module_param_named(mfg_off, y1_mfg_off_en, bool, 0644);
@@ -155,6 +165,58 @@ int y1_spm_cpu_boot(unsigned int cpu, phys_addr_t entry_pa)
 	return 0;
 }
 
+static int y1_spm_suspend_valid(suspend_state_t state)
+{
+	return y1_spm_mem_en && suspend_valid_only_mem(state);
+}
+
+static int y1_spm_suspend_enter(suspend_state_t state)
+{
+	u32 saved_ckdiv = 0;
+	u32 gated_cg1 = 0;
+
+	if (state != PM_SUSPEND_MEM)
+		return -EINVAL;
+
+	/* Drop CPU0 synchronous divider to /6 (~166 MHz) before WFI */
+	if (g_infracfg) {
+		saved_ckdiv = readl(g_infracfg + INFRA_TOP_CKDIV1);
+		writel((saved_ckdiv & ~0x1fU) | CKDIV1_DIV6,
+		       g_infracfg + INFRA_TOP_CKDIV1);
+	}
+
+	/* Gate active peripheral clocks during deep sleep (keep PWRAP/EINT/APDMA/USB0) */
+	if (g_topckgen) {
+		u32 cur_cg1 = readl(g_topckgen + TOPCK_CG1_STA);
+		/* CG1 bit == 0 means clock is currently UNGATED (enabled) */
+		gated_cg1 = (~cur_cg1) & Y1_DEEP_SLEEP_CG1_MASK;
+		if (gated_cg1)
+			writel(gated_cg1, g_topckgen + TOPCK_CG1_SET);
+	}
+
+	/* Halt CPU0 in WFI with all timers stopped by syscore_suspend(),
+	 * CPU1 and Mali-400 MFG MTCMOS-powered off, and INFRA/TOPCKGEN DCM
+	 * active. Any armed wakeup IRQ (EINT16 MT6323 PWRKEY Center button
+	 * or CHRDET USB plug-in) wakes CPU0 out of WFI immediately. */
+	dsb();
+	isb();
+	wfi();
+	isb();
+
+	/* Restore peripheral clocks and CPU0 divider immediately on wake */
+	if (g_topckgen && gated_cg1)
+		writel(gated_cg1, g_topckgen + TOPCK_CG1_CLR);
+	if (g_infracfg)
+		writel(saved_ckdiv, g_infracfg + INFRA_TOP_CKDIV1);
+
+	return 0;
+}
+
+static const struct platform_suspend_ops y1_spm_suspend_ops = {
+	.valid = y1_spm_suspend_valid,
+	.enter = y1_spm_suspend_enter,
+};
+
 static int __init y1_spm_init(void)
 {
 	void __iomem *spm;
@@ -167,6 +229,9 @@ static int __init y1_spm_init(void)
 	spm = y1_spm_map();
 	if (!spm)
 		return -ENOMEM;
+
+	g_infracfg = ioremap(MT6572_INFRACFG_BASE, 0x100);
+	g_topckgen = ioremap(MT6572_TOPCKGEN_BASE, 0x100);
 
 	/* Power-gate unused Mali-400 MFG domain to eliminate idle GPU leakage */
 	if (y1_mfg_off_en && (readl(spm + SPM_PWR_STATUS) & STA_MFG)) {
@@ -185,24 +250,24 @@ static int __init y1_spm_init(void)
 	/* Enable MT6572 INFRA/TOPCKGEN hardware DCM (Dynamic Clock Management) so
 	 * AXI/AHB/EMI buses automatically throttle down when the CPUs enter WFI. */
 	if (y1_dcm_en) {
-		void __iomem *infra = ioremap(MT6572_INFRACFG_BASE, 0x100);
-		void __iomem *topck = ioremap(MT6572_TOPCKGEN_BASE, 0x100);
-		if (infra) {
-			writel(readl(infra + INFRA_TOPCKGEN_DCMCTL) | BIT(0),
-			       infra + INFRA_TOPCKGEN_DCMCTL);
-			writel(readl(infra + INFRA_GLOBALCON_DCMCTL) | BIT(0) | BIT(8),
-			       infra + INFRA_GLOBALCON_DCMCTL);
-			iounmap(infra);
+		if (g_infracfg) {
+			writel(readl(g_infracfg + INFRA_TOPCKGEN_DCMCTL) | BIT(0),
+			       g_infracfg + INFRA_TOPCKGEN_DCMCTL);
+			writel(readl(g_infracfg + INFRA_GLOBALCON_DCMCTL) | BIT(0) | BIT(8),
+			       g_infracfg + INFRA_GLOBALCON_DCMCTL);
 		}
-		if (topck) {
-			writel(readl(topck + TOPCK_DCM_CFG) | BIT(0),
-			       topck + TOPCK_DCM_CFG);
-			iounmap(topck);
+		if (g_topckgen) {
+			writel(readl(g_topckgen + TOPCK_DCM_CFG) | BIT(0),
+			       g_topckgen + TOPCK_DCM_CFG);
 		}
 		pr_info("Y1SPM: MT6572 INFRA/TOPCKGEN bus DCM enabled\n");
 	}
 
-	pr_info("Y1SPM: MT6572 SPM ready (cpu_hotplug=%d mfg_off=%d dcm=%d spm_mem=%d)\n",
+	/* Register real Linux PM_SUSPEND_MEM (deep) ops so /sys/power/mem_sleep
+	 * defaults to [deep] instead of s2idle. */
+	suspend_set_ops(&y1_spm_suspend_ops);
+
+	pr_info("Y1SPM: MT6572 SPM ready (cpu_hotplug=%d mfg_off=%d dcm=%d spm_mem=%d, mem_sleep=deep)\n",
 		y1_cpu_hotplug_en, y1_mfg_off_en, y1_dcm_en, y1_spm_mem_en);
 	return 0;
 }
