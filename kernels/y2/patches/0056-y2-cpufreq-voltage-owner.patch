@@ -5,7 +5,7 @@
  
  #include "cpufreq-dt.h"
 +#if IS_ENABLED(CONFIG_Y2_POWER)
-+#include "/project/kernel/platform/cpu-dvfs.h"
++#include "y2/cpu-dvfs.h"
 +#endif
  
  struct private_data {

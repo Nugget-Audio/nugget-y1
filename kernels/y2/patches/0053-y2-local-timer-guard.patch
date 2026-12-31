@@ -4,7 +4,7 @@
  #define pr_fmt(fmt) 	"arch_timer: " fmt
  
  #include <linux/init.h>
-+#include "/project/kernel/platform/local-timer.h"
++#include "y2/local-timer.h"
  #include <linux/kernel.h>
  #include <linux/device.h>
  #include <linux/smp.h>

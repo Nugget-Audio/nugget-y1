@@ -179,8 +179,8 @@ static const struct file_operations y2_fops = {
 #include <linux/platform_device.h>
 #include <linux/of_irq.h>
 #include <linux/usb/phy.h>
-#include "/src/drivers/usb/musb/musb_core.h"
-#include "/src/drivers/usb/musb/musb_dma.h"
+#include "../usb/musb/musb_core.h"
+#include "../usb/musb/musb_dma.h"
 #include "usb/session.h"
 #include "usb/savecurrent.h"
 #include "usb/role.h"

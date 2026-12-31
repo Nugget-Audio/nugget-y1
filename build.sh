@@ -1689,10 +1689,27 @@ if [[ "${BUILD_DIST:-0}" -eq 1 ]]; then
                         rm -rf "$Y2_STAGE"
                         echo "[+] Created Y2 Rockbox package: $SCRIPT_DIR/dist/y2/rockbox_pkg.zip"
                     fi
+                    Y2_BOOT_IMG="$SCRIPT_DIR/kernels/out/y2/boot_nugget_y2.img"
+                    if [[ -f "$Y2_BOOT_IMG" ]]; then
+                        cp -f "$Y2_BOOT_IMG" "$SCRIPT_DIR/dist/y2/boot_nugget_y2.img"
+                    else
+                        echo "[!] Y2 boot image not found: $Y2_BOOT_IMG"
+                    fi
                     if [[ "${BUILD_DIST_IUCE:-0}" -eq 1 && -d "$Y2_REPACK_DIR" ]]; then
-                        (cd "$Y2_REPACK_DIR" && zip -q -r "$SCRIPT_DIR/dist/y2/rom_y2.zip" \
-                            BOOTIMG.img RECOVERY.img Y2ROOT.img Y2DATA.img \
-                            2>/dev/null || true)
+                        if [[ -f "$Y2_BOOT_IMG" ]]; then
+                            Y2_PKG_STAGE="$(mktemp -d)"
+                            cp -f "$Y2_BOOT_IMG" "$Y2_PKG_STAGE/BOOTIMG.img"
+                            for _img in RECOVERY.img Y2ROOT.img Y2DATA.img; do
+                                cp -f "$Y2_REPACK_DIR/$_img" "$Y2_PKG_STAGE/$_img"
+                            done
+                            rm -f "$SCRIPT_DIR/dist/y2/rom_y2.zip"
+                            (cd "$Y2_PKG_STAGE" && zip -q -r "$SCRIPT_DIR/dist/y2/rom_y2.zip" \
+                                BOOTIMG.img RECOVERY.img Y2ROOT.img Y2DATA.img)
+                            rm -rf "$Y2_PKG_STAGE"
+                            echo "[+] Created Y2 ROM archive with new boot image: $SCRIPT_DIR/dist/y2/rom_y2.zip"
+                        else
+                            echo "[!] Refusing to pack rom_y2.zip without a built Y2 boot image."
+                        fi
                     fi
                     ;;
                 *)

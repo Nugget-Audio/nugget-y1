@@ -10,8 +10,8 @@
 #include <dt-bindings/input/input.h>
 #include <dt-bindings/thermal/thermal.h>
 #include "initrd-size.h"
-#include "/project/kernel/platform/clocks.h"
-#include "/project/kernel/platform/mt6582-clk.h"
+#include "y2/clocks.h"
+#include "y2/mt6582-clk.h"
 
 /memreserve/ 0x80000000 0x00004000;
 

@@ -5,7 +5,7 @@
  #include "cs43130.h"
  #include "cirrus_legacy.h"
 +#include <linux/suspend.h>
-+#include "/project/kernel/platform/pm-journal.h"
++#include "y2/pm-journal.h"
  
  static const struct reg_default cs43130_reg_defaults[] = {
  	{CS43130_SYS_CLK_CTL_1, 0x06},

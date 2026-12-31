@@ -4,7 +4,7 @@
  #include <linux/slab.h>
  #include <linux/export.h>
  #include <linux/suspend.h>
-+#include "/project/kernel/platform/pm-journal.h"
++#include "y2/pm-journal.h"
  #include <linux/syscore_ops.h>
  #include <linux/swait.h>
  #include <linux/ftrace.h>

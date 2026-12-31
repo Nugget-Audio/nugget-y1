@@ -256,7 +256,14 @@ build_y2_kernel() {
 
     fetch_upstream_linux "$src_dir"
 
-    if [[ ! -f "$stamp" ]]; then
+    local patch_hash
+    patch_hash="$(cat "$kdir"/patches/*.patch "$kdir/patches/manifest.json" 2>/dev/null | sha256sum | awk '{print $1}')"
+    if [[ ! -f "$stamp" ]] || [[ "$(cat "$stamp" 2>/dev/null)" != "$patch_hash" ]]; then
+        if [[ -d "$src_dir" ]]; then
+            echo "[*] Preparing clean Linux ${LINUX_VER} tree for Y2 patching..."
+            rm -rf "$src_dir"
+            fetch_upstream_linux "$src_dir"
+        fi
         echo "[*] Applying Nugget Y2 kernel patches from manifest..."
         python3 - "$kdir/patches/manifest.json" "$kdir/patches" "$src_dir" <<'EOF_Y2PATCH'
 import json, subprocess, sys
@@ -282,7 +289,7 @@ EOF_Y2PATCH
                 patch -d "$src_dir" -p1 -N < "$p" || true
             fi
         done
-        touch "$stamp"
+        echo "$patch_hash" > "$stamp"
     fi
 
     echo "[*] Syncing Nugget Y2 platform, audio, gpio & usb drivers..."
@@ -310,17 +317,103 @@ EOF_Y2PATCH
             cat "$SCRIPT_DIR/common/nugget-battery.config" >> "$cfg_frag"
         fi
     fi
-    if [[ -n "$EXT_INITRAMFS" ]]; then
-        local cpio_path="$bld_dir/initramfs.cpio"
-        extract_initramfs_cpio "$EXT_INITRAMFS" "$cpio_path"
-        echo "CONFIG_INITRAMFS_SOURCE=\"${cpio_path}\"" >> "$cfg_frag"
-    fi
-
     echo "[*] Configuring & compiling Nugget Y2 Kernel (${LINUX_VER})..."
     make -C "$src_dir" O="$bld_dir" ARCH=arm CROSS_COMPILE="$CROSS_COMPILE" \
         KCONFIG_ALLCONFIG="$cfg_frag" allnoconfig
     make -C "$src_dir" O="$bld_dir" ARCH=arm CROSS_COMPILE="$CROSS_COMPILE" \
+        KCFLAGS="-I$src_dir/drivers" \
         -j"$JOBS" zImage modules scripts_dtc
+
+    local mod_path="$bld_dir/drivers/gpu/drm/mediatek/mediatek-drm.ko"
+    if [[ ! -f "$mod_path" ]]; then
+        echo "[!] Y2 display module was not built: $mod_path" >&2
+        exit 1
+    fi
+
+    echo "[*] Preparing Y2 initramfs with display module and DTB initrd size..."
+    local y2_ramdisk="$bld_dir/initramfs-y2.img"
+    local initrd_hdr="$bld_dir/initrd-size.h"
+    python3 - "$EXT_INITRAMFS" "$mod_path" "$y2_ramdisk" "$initrd_hdr" <<'EOF_Y2INITRD'
+import gzip, io, struct, sys
+from pathlib import Path
+
+src, module_path, img_out, header_out = sys.argv[1:5]
+MTK_MAGIC = 0x58881688
+INITRD_START = 0x84000000
+
+def align4(n):
+    return (n + 3) & ~3
+
+def parse_cpio(data):
+    entries = []
+    i = 0
+    while i + 110 <= len(data):
+        hdr = data[i:i + 110]
+        if hdr[:6] not in (b"070701", b"070702"):
+            raise SystemExit(f"bad cpio header at offset {i}")
+        fields = [int(hdr[6 + j * 8:14 + j * 8], 16) for j in range(13)]
+        mode, filesize, namesize = fields[1], fields[6], fields[11]
+        name_start = i + 110
+        name = data[name_start:name_start + namesize - 1].decode("utf-8")
+        data_start = align4(name_start + namesize)
+        content = data[data_start:data_start + filesize]
+        i = align4(data_start + filesize)
+        if name == "TRAILER!!!":
+            break
+        entries.append((name, mode, content))
+    return entries
+
+def make_entry(name, mode, content, ino):
+    name_b = name.encode("utf-8") + b"\0"
+    values = (ino, mode, 0, 0, 1, 0, len(content), 0, 0, 0, 0, len(name_b), 0)
+    hdr = b"070701" + b"".join(f"{v:08x}".encode("ascii") for v in values)
+    out = hdr + name_b
+    out += b"\0" * (-len(out) % 4)
+    out += content
+    out += b"\0" * (-len(out) % 4)
+    return out
+
+if src:
+    data = Path(src).read_bytes()
+    if len(data) >= 512 and struct.unpack_from("<I", data, 0)[0] == MTK_MAGIC:
+        data = data[512:]
+    if data[:2] == b"\x1f\x8b":
+        data = gzip.decompress(data)
+    if data[:6] not in (b"070701", b"070702"):
+        raise SystemExit("initramfs is neither gzip nor newc cpio")
+    entries = parse_cpio(data)
+else:
+    entries = [(".", 0o040755, b""), ("lib", 0o040755, b""), ("lib/modules", 0o040755, b"")]
+
+names = {e[0] for e in entries}
+missing_dirs = []
+for d in ("lib", "lib/modules"):
+    if d not in names:
+        missing_dirs.append((d, 0o040755, b""))
+if missing_dirs:
+    if entries and entries[0][0] == ".":
+        entries = entries[:1] + missing_dirs + entries[1:]
+    else:
+        entries = missing_dirs + entries
+entries = [e for e in entries if e[0] != "lib/modules/mediatek-drm.ko"]
+module = Path(module_path).read_bytes()
+entries.append(("lib/modules/mediatek-drm.ko", 0o100644, module))
+
+raw = bytearray()
+for ino, (name, mode, content) in enumerate(entries, 1):
+    raw += make_entry(name, mode, content, ino)
+raw += make_entry("TRAILER!!!", 0, b"", len(entries) + 1)
+raw += b"\0" * (-len(raw) % 512)
+
+buf = io.BytesIO()
+with gzip.GzipFile(fileobj=buf, mode="wb", compresslevel=9, mtime=0) as gz:
+    gz.write(raw)
+packed = buf.getvalue()
+mtk_header = struct.pack("<II32s", MTK_MAGIC, len(packed), b"ROOTFS".ljust(32, b"\0")) + b"\xff" * 472
+Path(img_out).write_bytes(mtk_header + packed)
+Path(header_out).write_text(f"#define Y2_INITRD_END 0x{INITRD_START + len(packed):08x}\n")
+print(f"[+] Y2 initramfs: {len(raw)} bytes cpio, {len(packed)} bytes gzip, module {len(module)} bytes")
+EOF_Y2INITRD
 
     echo "[*] Compiling Nugget Y2 Device Tree..."
     local dts_in="$kdir/dts/innioasis-y2-production.dts"
@@ -337,7 +430,7 @@ EOF_Y2PATCH
 EOF_Y2TRIM
     fi
     "${CROSS_COMPILE}gcc" -E -nostdinc -undef -D__DTS__ -x assembler-with-cpp \
-        -I "$src_dir/include" -I "$kdir/dts" -I "$bld_dir" \
+        -I "$src_dir/include" -I "$kdir/dts" -I "$src_dir/drivers" -I "$bld_dir" \
         "$dts_staged" -o "$dts_pp"
     "$bld_dir/scripts/dtc/dtc" -I dts -O dtb -o "$dtb" "$dts_pp"
 
@@ -347,11 +440,9 @@ EOF_Y2TRIM
     cat "$zimage" "$dtb" > "$zimage_dtb"
 
     if [[ -f "$REPO_ROOT/tools/mkbootimg_mtk.py" ]]; then
-        local rd_arg="$bld_dir/dummy_rd.cpio.gz"
-        printf '' | gzip -9 > "$rd_arg"
         python3 "$REPO_ROOT/tools/mkbootimg_mtk.py" pack \
             -k "$zimage_dtb" \
-            -r "$rd_arg" \
+            -r "$y2_ramdisk" \
             -o "$out_dir/boot_nugget_y2.img"
         echo "[+] Built Nugget Y2 boot image: $out_dir/boot_nugget_y2.img"
     fi

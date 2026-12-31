@@ -48,7 +48,7 @@
 
 #define Y1_CS_SEL_450MA        0x000c
 #define Y1_CS_SEL_800MA        0x0008
-#define Y1_VBAT_FULL_MV        4195
+#define Y1_VBAT_FULL_MV        4180
 #define Y1_OCV_FULL_MV         4110
 #define Y1_VBAT_RECHARGE_MV    4020
 #define Y1_VBAT_SAFETY_MV      4260
@@ -59,6 +59,7 @@
 extern void y1_usb_set_vbus_state(bool online) __weak;
 #define Y1_IR_COMP_800MA_MV    280
 #define Y1_SOC_STEP_MS         60000ULL
+#define Y1_FULL_PROBE_MS       30000ULL
 
 struct y1_battery {
 	struct device *dev;
@@ -78,6 +79,7 @@ struct y1_battery {
 	int smooth_ocv_mv;
 	int soc_pct;
 	u64 last_soc_step_ms;
+	u64 last_full_probe_ms;
 };
 
 static int y1_read_vbat_once_locked(struct y1_battery *b)
@@ -124,7 +126,9 @@ static int y1_read_vbat_mv_locked(struct y1_battery *b)
 static int y1_vbat_to_pct(int mv)
 {
 	static const struct { int mv; int pct; } lut[] = {
-		{ 4160, 100 }, { 4090, 92 }, { 4010, 82 }, { 3940, 72 },
+		/* Full pack rests near 4.07-4.09 V after charge termination,
+		 * so keep the top plateau at 100% across a reboot. */
+		{ 4070, 100 }, { 4010, 82 }, { 3940, 72 },
 		{ 3870, 60 },  { 3810, 48 }, { 3760, 35 }, { 3710, 22 },
 		{ 3650, 12 },  { 3570, 5 },  { 3400, 0 },
 	};
@@ -272,6 +276,7 @@ static void y1_charger_step_locked(struct y1_battery *b)
 	int vbat = y1_read_vbat_mv_locked(b);
 	int new_status;
 	int prev_soc = b->soc_pct;
+	bool full_probe = false;
 
 	/* Sample SOC BEFORE toggling charger on/off so plug-in baseline is clean OCV */
 	y1_update_soc_locked(b, vbat, online);
@@ -303,12 +308,28 @@ static void y1_charger_step_locked(struct y1_battery *b)
 	if (b->full_latched) {
 		if (vbat < Y1_VBAT_RECHARGE_MV)
 			b->full_latched = false;
-	} else if (vbat >= Y1_VBAT_FULL_MV && b->smooth_ocv_mv >= Y1_OCV_FULL_MV) {
-		b->full_latched = true;
-		if (b->active)
+	} else if (b->active && vbat >= Y1_VBAT_FULL_MV) {
+		u64 now_ms = ktime_to_ms(ktime_get_boottime());
+
+		if (now_ms - b->last_full_probe_ms >= Y1_FULL_PROBE_MS) {
+			int rest_mv;
+
+			b->last_full_probe_ms = now_ms;
 			y1_charger_stop_locked(b);
-		new_status = POWER_SUPPLY_STATUS_FULL;
-		goto done;
+			usleep_range(90000, 110000);
+			rest_mv = y1_read_vbat_mv_locked(b);
+			full_probe = true;
+			if (rest_mv >= Y1_OCV_FULL_MV) {
+				b->full_latched = true;
+				b->soc_pct = 100;
+				b->last_soc_step_ms = now_ms;
+				new_status = POWER_SUPPLY_STATUS_FULL;
+				dev_info(b->dev,
+					 "battery full (rest %d mV, soc=100%%)\n",
+					 rest_mv);
+				goto done;
+			}
+		}
 	}
 
 	if (b->full_latched) {
@@ -318,8 +339,9 @@ static void y1_charger_step_locked(struct y1_battery *b)
 
 	if (!b->active) {
 		y1_charger_start_locked(b);
-		dev_info(b->dev, "charging started (%s, %d mV, soc=%d%%)\n",
-			 b->fast_charge ? "800mA" : "450mA", vbat, b->soc_pct);
+		if (!full_probe)
+			dev_info(b->dev, "charging started (%s, %d mV, soc=%d%%)\n",
+				 b->fast_charge ? "800mA" : "450mA", vbat, b->soc_pct);
 	} else {
 		unsigned int con0 = 0;
 		if (!regmap_read(b->map, MT6323_CHR_CON0, &con0) &&

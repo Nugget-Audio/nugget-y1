@@ -4,8 +4,8 @@
   * Author: Xudong Chen <xudong.chen@mediatek.com>
   */
  
-+#include "/project/kernel/platform/boot.h"
-+#include "/project/kernel/platform/pm-replay-trace.h"
++#include "y2/boot.h"
++#include "y2/pm-replay-trace.h"
  #include <linux/clk.h>
  #include <linux/completion.h>
  #include <linux/delay.h>

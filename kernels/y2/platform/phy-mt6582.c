@@ -5,8 +5,8 @@
  */
 
 /* MT6582 sequence adapted from Chris Hendrickson, donor 53fb57bb99c9. */
-#include "/src/drivers/phy/mediatek/phy-mtk-io.h"
-#include "/src/drivers/phy/mediatek/phy-mtk-mipi-dsi.h"
+#include "../phy/mediatek/phy-mtk-io.h"
+#include "../phy/mediatek/phy-mtk-mipi-dsi.h"
 #include <linux/bitfield.h>
 #include <linux/delay.h>
 

@@ -1,11 +1,11 @@
 --- a/drivers/mmc/host/mtk-sd.c
 +++ b/drivers/mmc/host/mtk-sd.c
 @@ -1,3 +1,8 @@
-+#include "/project/kernel/platform/boot.h"
-+#include "/project/kernel/platform/storage-policy.h"
-+#include "/project/kernel/platform/msdc-rpm-policy.h"
-+#include "/project/kernel/platform/storage-modes.h"
-+#include "/project/kernel/platform/storage-tuning.h"
++#include "y2/boot.h"
++#include "y2/storage-policy.h"
++#include "y2/msdc-rpm-policy.h"
++#include "y2/storage-modes.h"
++#include "y2/storage-tuning.h"
  // SPDX-License-Identifier: GPL-2.0-only
  /*
   * Copyright (c) 2014-2015, 2022 MediaTek Inc.

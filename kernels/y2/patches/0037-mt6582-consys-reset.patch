@@ -39,7 +39,7 @@
  }
  
 +#if IS_ENABLED(CONFIG_Y2_POWER)
-+#include "/project/kernel/platform/pm-journal.h"
++#include "y2/pm-journal.h"
 +/* F56: the RGU runs (31 s) from probe on and the core's watchdogd feeds it
 + * every 15.5 s while no one has /dev/watchdog open, so a hard freeze (no
 + * interrupts, no scheduling) ends in a warm reset that keeps pstore instead

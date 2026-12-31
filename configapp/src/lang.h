@@ -23,6 +23,8 @@ static const char *ampm_choices_ko[] = { "오전", "오후" };
 #define STR_CHARGING_KO "충전 중"
 #define STR_DISCHARGING_EN "Discharging"
 #define STR_DISCHARGING_KO "방전 중"
+#define STR_FULL_EN "Full"
+#define STR_FULL_KO "충전 완료"
 #define STR_ONLINE_EN "Online"
 #define STR_ONLINE_KO "연결됨"
 #define STR_OFFLINE_EN "Offline"

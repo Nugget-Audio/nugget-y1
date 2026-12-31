@@ -757,6 +757,21 @@ static int is_mmcblk1p1_in_proc_partitions(void)
     return found;
 }
 
+static void load_y2_display_module(void)
+{
+    if (access("/lib/modules/mediatek-drm.ko", F_OK) != 0)
+        return;
+
+    (void)!system("/bin/insmod /lib/modules/mediatek-drm.ko");
+
+    /* Wait up to 1 s for the DRM driver to bind and create fb0. */
+    for (int i = 0; i < 100; i++) {
+        if (access("/dev/fb0", F_OK) == 0 || access("/dev/graphics/fb0", F_OK) == 0)
+            break;
+        usleep(10000);
+    }
+}
+
 static void make_device_nodes(void)
 {
     mkdir("/dev/graphics", 0755);
@@ -5328,7 +5343,8 @@ int main(int argc, char *argv[])
         mknod("/dev/ptmx", S_IFCHR | 0666, makedev(5, 2));
     chmod("/dev/ptmx", 0666);
 
-    /* 2. Create device nodes & enable touch keys early */
+    /* 2. Load Y2 display module, then create device nodes & enable touch keys early */
+    load_y2_display_module();
     make_device_nodes();
     chmod("/dev/Vcodec", 0666);
     chmod("/dev/M4U_device", 0666);

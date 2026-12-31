@@ -4,7 +4,7 @@
  #include <linux/usb/of.h>
  
  #include "musb_core.h"
-+#include "/project/kernel/platform/usb-pm.h"
++#include "y2/usb-pm.h"
  #include "musb_trace.h"
  
  #define TA_WAIT_BCON(m) max_t(int, (m)->a_wait_bcon, OTG_TIME_A_WAIT_BCON)

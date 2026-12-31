@@ -21,8 +21,8 @@
 #include "clocks.h"
 #include "spm.h"
 
-#include "/src/drivers/clk/mediatek/clk-gate.h"
-#include "/src/drivers/clk/mediatek/clk-mtk.h"
+#include "../clk/mediatek/clk-gate.h"
+#include "../clk/mediatek/clk-mtk.h"
 
 #include "mt6582-clk.h"
 #include "dcm-policy.h"

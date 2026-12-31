@@ -6,7 +6,7 @@
  #include "timer-of.h"
 -
 -#define TIMER_CLK_EVT           (1)
-+#include "/project/kernel/platform/local-timer.h"
++#include "y2/local-timer.h"
 +
 +/* Y2: GPT4 owns broadcast; GPT1 remains the legacy fallback. */
 +static u8 y2_event_timer = 1;

@@ -390,9 +390,13 @@ static void apply_datetime_to_rtc(void)
  * ========================================================================= */
 static void info_battery(char *buf, size_t len)
 {
+    char status[32] = "";
+    const char *state = inni_battery_is_charging() ? TR_ID(STR_CHARGING) : TR_ID(STR_DISCHARGING);
+    if (inni_sysfs_read("/sys/class/power_supply/battery/status", status, sizeof(status)) &&
+        strncmp(status, "Full", 4) == 0)
+        state = TR_ID(STR_FULL);
     snprintf(buf, len, "%d%% (%d mV, %s)",
-             inni_battery_percent(), inni_battery_voltage_mv(),
-             inni_battery_is_charging() ? TR_ID(STR_CHARGING) : TR_ID(STR_DISCHARGING));
+             inni_battery_percent(), inni_battery_voltage_mv(), state);
 }
 
 static void info_current(char *buf, size_t len)

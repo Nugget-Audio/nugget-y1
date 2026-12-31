@@ -4,7 +4,7 @@
  #include <trace/events/power.h>
  #include <linux/cpufreq.h>
  #include <linux/devfreq.h>
-+#include "/project/kernel/platform/pm-journal.h"
++#include "y2/pm-journal.h"
  #include <linux/timer.h>
  
  #include "../base.h"

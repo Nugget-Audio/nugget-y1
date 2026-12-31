@@ -4,7 +4,7 @@
  
  #include "trace.h"
  #include "internal.h"
-+#include "/project/kernel/platform/pm-replay-trace.h"
++#include "y2/pm-replay-trace.h"
  
  static const struct regcache_ops *cache_types[] = {
  	&regcache_rbtree_ops,

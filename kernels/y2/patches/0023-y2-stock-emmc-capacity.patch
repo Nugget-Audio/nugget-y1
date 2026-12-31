@@ -6,7 +6,7 @@
  #include <linux/rpmb.h>
 +#include <linux/of.h>
 +
-+#include "/project/kernel/platform/storage-layout.h"
++#include "y2/storage-layout.h"
  
  #include <linux/mmc/ioctl.h>
  #include <linux/mmc/card.h>

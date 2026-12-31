@@ -4,7 +4,7 @@
   */
  
  #include <linux/clk.h>
-+#include "/project/kernel/platform/clocks.h"
++#include "y2/clocks.h"
  #include <linux/iopoll.h>
  #include <linux/module.h>
  #include <linux/of.h>
