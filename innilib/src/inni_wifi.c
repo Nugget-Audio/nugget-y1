@@ -930,7 +930,7 @@ static void *wifi_worker_thread(void *arg)
         if (wifi_target_enabled && !wifi_req_scan && !wifi_req_connect && !wifi_req_disconnect) {
             struct timespec ts;
             clock_gettime(CLOCK_MONOTONIC, &ts);
-            ts.tv_sec += inni_display_is_early_suspended() ? 30 : 2;
+            ts.tv_sec += inni_display_is_early_suspended() ? 60 : 5;
             pthread_cond_timedwait(&wifi_cond, &wifi_mtx, &ts);
         }
         pthread_mutex_unlock(&wifi_mtx);
@@ -1129,4 +1129,23 @@ void inni_wifi_forget(const char *ssid)
     save_wifi_db_locked();
     pthread_cond_broadcast(&wifi_cond);
     pthread_mutex_unlock(&wifi_mtx);
+}
+
+void inni_wifi_set_power_save(bool aggressive)
+{
+    if (!wifi_target_enabled && wifi_state == INNI_WIFI_STATE_OFF)
+        return;
+
+    int sock = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (sock < 0)
+        return;
+
+    struct iwreq wrq;
+    memset(&wrq, 0, sizeof(wrq));
+    strncpy(wrq.ifr_name, WIFI_IFNAME, IFNAMSIZ - 1);
+    wrq.u.power.disabled = 0;
+    wrq.u.power.flags = IW_POWER_ALL_R | IW_POWER_TIMEOUT;
+    wrq.u.power.value = aggressive ? 50000 : 200000; /* 50 ms screen-off vs 200 ms awake */
+    (void)ioctl(sock, SIOCSIWPOWER, &wrq);
+    close(sock);
 }

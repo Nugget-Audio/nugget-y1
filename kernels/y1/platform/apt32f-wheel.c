@@ -215,8 +215,15 @@ static void apt32f_poll_work(struct work_struct *work)
 	 * smooth-wheel raw-pad mode (reg5=2) is active. */
 	apt32f_read_frame(w);
 
-	if (w->enabled)
-		queue_delayed_work(system_highpri_wq, &w->poll_work, 1);
+	if (w->enabled) {
+		/* Poll at ~33 Hz in raw-pad mode (so mechanical nav buttons stay
+		 * responsive while cutting idle 100 Hz I2C wakeups by 3x), or
+		 * ~20 Hz fallback when EINT2 IRQ is handling normal mode. */
+		unsigned long delay = msecs_to_jiffies(w->pad_mode ? 30 : 50);
+
+		queue_delayed_work(system_highpri_wq, &w->poll_work,
+				   delay ? delay : 1);
+	}
 }
 
 static irqreturn_t apt32f_eint_hardirq(int irq, void *dev_id)

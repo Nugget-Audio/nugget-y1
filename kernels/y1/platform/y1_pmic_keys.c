@@ -210,13 +210,25 @@ static void y1_pmic_keys_poll(struct work_struct *work)
 		}
 	}
 
-	/* Always sample CHRSTATUS in poll_work: MT6323_IRQ_STATUS_PWRKEY (BIT 5) is
-	 * press-only, so release MUST be sampled via CHRSTATUS or pk->pressed would
-	 * stay stuck true after the first press. Poll fast (20ms) while held. */
-	y1_pmic_keys_sample(pk, false);
+	/* When PWRKEY IRQ (EINT16) is active and button is not held, press events
+	 * arrive via IRQ with zero polling needed; only sample CHRSTATUS when held
+	 * (to detect release) or if IRQ is unavailable. */
+	if (pk->pressed || pk->irq <= 0)
+		y1_pmic_keys_sample(pk, false);
 	y1_pmic_accdet_sample(pk);
-	schedule_delayed_work(&pk->poll_work,
-			      msecs_to_jiffies(pk->pressed ? 20 : 60));
+	{
+		unsigned int next_ms;
+
+		if (pk->pressed)
+			next_ms = 20;
+		else if (pk->irq <= 0)
+			next_ms = 60;
+		else if (pk->headset_mic_present)
+			next_ms = 120;
+		else
+			next_ms = 1000;
+		schedule_delayed_work(&pk->poll_work, msecs_to_jiffies(next_ms));
+	}
 }
 
 static irqreturn_t y1_pmic_eint_hardirq(int irq, void *dev_id)
@@ -271,6 +283,9 @@ static irqreturn_t y1_pmic_eint_thread(int irq, void *dev_id)
 	y1_pmic_keys_sample(pk, !(st0 & MT6323_INT0_CHRDET) ||
 				(st0 & MT6323_INT0_PWRKEY) ||
 				(st1 & MT6323_INT1_FCHRKEY));
+	/* Kick fast 20ms release poll immediately while button is held */
+	if (pk->pressed && !pk->in_suspend)
+		mod_delayed_work(system_wq, &pk->poll_work, msecs_to_jiffies(20));
 
 	if (pk->eint_base) {
 		writel(pk->eint_bit, pk->eint_base + MT6572_EINT_INTACK);

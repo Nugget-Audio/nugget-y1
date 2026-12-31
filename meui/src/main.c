@@ -959,8 +959,10 @@ static int cf_album_at(int pos)
 
 static const char *list_item_sort_name(int idx)
 {
-    if (g_screen == SCR_SONGS && idx >= 0 && idx < g_db.track_count)
+    if (g_screen == SCR_SONGS && idx >= 0 && idx < g_db.track_count) {
+        if (g_db.tracks[idx].is_compilation) return "Various Artists";
         return g_db.tracks[idx].artist[0] ? g_db.tracks[idx].artist : g_db.tracks[idx].title;
+    }
     if (g_screen == SCR_FILTERED_SONGS && idx >= 0 && idx < g_filter_count)
         return g_db.tracks[g_filter_indices[idx]].title;
     if (g_screen == SCR_ARTISTS && idx >= 0 && idx < g_db.artist_count)
@@ -4796,18 +4798,18 @@ static void handle_non_select_button(uint32_t btn, int ev_value)
         static int s_abc_div = 0;
         static uint64_t s_abc_ignore_until_ms = 0;
         if (!g_abc_active || !same_dir) s_abc_div = 0;
-        int abc_thresh = 16;
+        int abc_thresh = 12;
         if (screen_is_abc_sortable(g_screen) && total >= 20 &&
             (g_abc_active ||
              (smooth ? fast_by_velocity : g_scroll_fast_streak >= abc_thresh))) {
             bool was_active = g_abc_active;
             g_abc_active = true;
-            g_abc_until_ms = tnow + 500;
+            g_abc_until_ms = tnow + 800;
             if (!was_active) {
                 /* On activation: show current letter and ignore leftover activation spin inputs */
                 meui_abc_bucket(list_item_sort_name(g_list_sel), g_abc_label, sizeof(g_abc_label));
                 s_abc_div = 0;
-                s_abc_ignore_until_ms = tnow + 180;
+                s_abc_ignore_until_ms = tnow + 80;
                 inni_wheel_pads_flush_pending();
                 return;
             }
@@ -4840,6 +4842,10 @@ static void handle_non_select_button(uint32_t btn, int ev_value)
                 }
             }
             g_list_sel = next_idx;
+            if (g_screen == SCR_COVERFLOW) {
+                g_list_scroll = g_list_sel;
+                g_list_scroll_anim = (float)g_list_sel;
+            }
             if (!g_abc_label[0])
                 meui_abc_bucket(list_item_sort_name(g_list_sel), g_abc_label, sizeof(g_abc_label));
         } else {
@@ -5625,10 +5631,10 @@ int main(void)
         if (g_screen_off)
             continue;
 
-        /* Keep ABC badge visible while finger is on pad; clear 0.5s after release */
+        /* Keep ABC badge visible while finger is on pad; clear 0.8s after release */
         if (g_abc_active) {
             if (inni_wheel_pads_is_enabled() && inni_wheel_pads_read_mask() > 0) {
-                g_abc_until_ms = tnow + 500;
+                g_abc_until_ms = tnow + 800;
             } else if (tnow >= g_abc_until_ms) {
                 g_abc_active = false;
                 dirty = true;

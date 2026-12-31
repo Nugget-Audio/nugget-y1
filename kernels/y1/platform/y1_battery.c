@@ -48,16 +48,17 @@
 
 #define Y1_CS_SEL_450MA        0x000c
 #define Y1_CS_SEL_800MA        0x0008
-#define Y1_VBAT_FULL_MV        4180
-#define Y1_VBAT_RECHARGE_MV    4050
-#define Y1_VBAT_SAFETY_MV      4220
+#define Y1_VBAT_FULL_MV        4195
+#define Y1_OCV_FULL_MV         4110
+#define Y1_VBAT_RECHARGE_MV    4020
+#define Y1_VBAT_SAFETY_MV      4260
 #define Y1_POLL_MS             2000
-#define Y1_POLL_IDLE_MS        2000
+#define Y1_POLL_IDLE_MS        20000
 #define Y1_IR_COMP_450MA_MV    180
 
 extern void y1_usb_set_vbus_state(bool online) __weak;
 #define Y1_IR_COMP_800MA_MV    280
-#define Y1_SOC_STEP_MS         20000ULL
+#define Y1_SOC_STEP_MS         60000ULL
 
 struct y1_battery {
 	struct device *dev;
@@ -302,7 +303,7 @@ static void y1_charger_step_locked(struct y1_battery *b)
 	if (b->full_latched) {
 		if (vbat < Y1_VBAT_RECHARGE_MV)
 			b->full_latched = false;
-	} else if (vbat >= Y1_VBAT_FULL_MV) {
+	} else if (vbat >= Y1_VBAT_FULL_MV && b->smooth_ocv_mv >= Y1_OCV_FULL_MV) {
 		b->full_latched = true;
 		if (b->active)
 			y1_charger_stop_locked(b);
@@ -527,6 +528,26 @@ static void y1_battery_shutdown(struct platform_device *pdev)
 	mutex_unlock(&b->lock);
 }
 
+static int y1_battery_suspend(struct device *dev)
+{
+	struct y1_battery *b = dev_get_drvdata(dev);
+
+	cancel_delayed_work_sync(&b->work);
+	return 0;
+}
+
+static int y1_battery_resume(struct device *dev)
+{
+	struct y1_battery *b = dev_get_drvdata(dev);
+
+	schedule_delayed_work(&b->work, msecs_to_jiffies(200));
+	return 0;
+}
+
+static const struct dev_pm_ops y1_battery_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(y1_battery_suspend, y1_battery_resume)
+};
+
 static const struct of_device_id y1_battery_match[] = {
 	{ .compatible = "innioasis,y1-battery" },
 	{}
@@ -538,6 +559,7 @@ static struct platform_driver y1_battery_driver = {
 	.driver = {
 		.name = "y1-battery",
 		.of_match_table = y1_battery_match,
+		.pm = pm_sleep_ptr(&y1_battery_pm_ops),
 	},
 };
 builtin_platform_driver(y1_battery_driver);

@@ -1573,16 +1573,27 @@ void inni_display_enter_early_suspend(void)
      * audio playback. Blank display via FBIOBLANK here and leave full suspend
      * to inni_power_set_idle_sleep(true) when playback is truly idle. */
     if (inni_kernel_is_nugget()) {
+        static bool y2_spm_armed = false;
+        if (!y2_spm_armed) {
+            y2_spm_armed = true;
+            /* Arm Y2 MT6582 SPM deep-idle & power-domain gating after first frame */
+            inni_sysfs_write("/sys/module/spm/parameters/dis_pdn", "1\n");
+            inni_sysfs_write("/sys/module/spm/parameters/md1_gate", "1\n");
+            inni_sysfs_write("/sys/module/spm/parameters/pwrap_gate", "1\n");
+            inni_sysfs_write("/sys/module/spm/parameters/dormant_budget", "-1\n");
+        }
         inni_input_set_touch_scanning(false);
+        inni_sysfs_write("/proc/y1_keypad_enable", "0\n");
+        inni_wifi_set_power_save(true);
         inni_cpu_set_screen_off_clamp(true);
         if (fb_fd >= 0)
             (void)ioctl(fb_fd, FBIOBLANK, FB_BLANK_POWERDOWN);
-        /* Drop MIPI DSI / OVL / RDMA scanout to ~5 Hz while backlight is off
-         * to slash DRAM + display engine power without resetting panel GRAM. */
+        /* Enter hardware DSI panel sleep (OVL/RDMA stop, SLPIN, MIPI PHY off) */
         if (inni_backend_get()->refresh_proc)
             inni_sysfs_write(inni_backend_get()->refresh_proc, "sleep\n");
         /* Auto-sleep idle Bluetooth/CONSYS when screen turns off with no active
          * BT connection/stream/scan so MT6627 radio rails power down completely. */
+        inni_bt_ble_stop_scan();
         if (inni_bt_is_enabled() && !inni_bt_is_connected() &&
             !inni_bt_a2dp_is_streaming() && !inni_bt_is_scanning() &&
             !inni_bt_is_receiver_mode()) {
@@ -1649,9 +1660,44 @@ static uint64_t pwr_boottime_ms(void)
  * (holding sim_irq_mtx), backlight_thread, or MeUI/ConfigApp main input loops. */
 static pthread_mutex_t g_pwr_sleep_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_pwr_sleep_cond = PTHREAD_COND_INITIALIZER;
+static bool            g_pwr_sleep_cond_inited = false;
 static pthread_t       g_pwr_sleep_thread;
 static bool            g_pwr_sleep_thread_started = false;
 static volatile bool   g_idle_sleep_wanted = false;
+
+static void pwr_sleep_wait_ms(unsigned int ms)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    ts.tv_sec += ms / 1000U;
+    ts.tv_nsec += (long)(ms % 1000U) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000L;
+    }
+    pthread_mutex_lock(&g_pwr_sleep_mtx);
+    if (g_idle_sleep_wanted && early_suspended)
+        pthread_cond_timedwait(&g_pwr_sleep_cond, &g_pwr_sleep_mtx, &ts);
+    pthread_mutex_unlock(&g_pwr_sleep_mtx);
+}
+
+static void pwr_sleep_signal_cancel(void)
+{
+    pthread_mutex_lock(&g_pwr_sleep_mtx);
+    g_idle_sleep_wanted = false;
+    pthread_cond_broadcast(&g_pwr_sleep_cond);
+    pthread_mutex_unlock(&g_pwr_sleep_mtx);
+}
+
+static bool pwr_sleep_blocked_by_active_audio(void)
+{
+    return inni_usb_is_storage_attached() ||
+           inni_bt_is_receiver_mode() ||
+           inni_bt_a2dp_is_streaming() ||
+           inni_fm_is_powered() ||
+           inni_audio_rec_is_active() ||
+           inni_audio_get_transparency();
+}
 
 static void *pwr_sleep_worker_fn(void *arg)
 {
@@ -1664,7 +1710,7 @@ static void *pwr_sleep_worker_fn(void *arg)
 
         /* Brief settle window so rapid wake/cancel clears g_idle_sleep_wanted
          * before we freeze userspace. */
-        usleep(120000);
+        pwr_sleep_wait_ms(120);
         if (!g_idle_sleep_wanted || !early_suspended)
             continue;
 
@@ -1673,20 +1719,20 @@ static void *pwr_sleep_worker_fn(void *arg)
             pthread_mutex_unlock(&disp_pwr_mtx);
             continue;
         }
-        if (inni_usb_is_storage_attached() || inni_bt_is_receiver_mode() ||
-            inni_power_usb_online()) {
-            /* Stay awake while USB/ADB or BT RX is active, but keep watching so
-             * unplugging USB while screen is already off enters sleep automatically. */
-            inni_cpu_set_screen_off_clamp(true);
+        if (pwr_sleep_blocked_by_active_audio() || inni_power_usb_online()) {
+            /* Stay awake while USB/ADB or active audio/BT/FM is running, but keep
+             * watching calmly (every 5s via cond_timedwait) so unplugging USB while
+             * screen is off enters real sleep automatically with minimal wakeups. */
             pthread_mutex_unlock(&disp_pwr_mtx);
-            sleep(2);
+            pwr_sleep_wait_ms(5000);
             continue;
         }
 
         uint64_t now = pwr_boottime_ms();
         if (last_suspend_fail_ms != 0 && (now - last_suspend_fail_ms) < 60000ULL) {
+            uint64_t rem = 60000ULL - (now - last_suspend_fail_ms);
             pthread_mutex_unlock(&disp_pwr_mtx);
-            sleep(5);
+            pwr_sleep_wait_ms((unsigned int)(rem > 15000ULL ? 15000ULL : rem));
             continue;
         }
 
@@ -1696,9 +1742,23 @@ static void *pwr_sleep_worker_fn(void *arg)
         pthread_mutex_unlock(&disp_pwr_mtx);
 
         uint64_t t0 = pwr_boottime_ms();
-        bool ok = inni_sysfs_write("/sys/power/state", "mem\n");
-        if (!ok)
-            ok = inni_sysfs_write("/sys/power/state", "freeze\n");
+        int mem_fd = open("/sys/power/state", O_WRONLY | O_CLOEXEC);
+        bool ok = false;
+        int mem_err = 0;
+        if (mem_fd >= 0) {
+            if (write(mem_fd, "mem\n", 4) == 4) {
+                ok = true;
+            } else {
+                mem_err = errno;
+                /* Only fall back to s2idle ("freeze") if "mem" is genuinely
+                 * unsupported (EINVAL/ENODEV), never on transient EBUSY wakeups. */
+                if (mem_err == EINVAL || mem_err == ENODEV) {
+                    if (write(mem_fd, "freeze\n", 7) == 7)
+                        ok = true;
+                }
+            }
+            close(mem_fd);
+        }
         uint64_t elapsed = pwr_boottime_ms() - t0;
 
         if (!ok || elapsed < 100ULL) {
@@ -1707,21 +1767,20 @@ static void *pwr_sleep_worker_fn(void *arg)
             last_suspend_fail_ms = 0;
         }
         mem_suspend_entered = false;
-        inni_logf("[innilib-pwr] Woke from real Linux sleep (slept %llu ms, ok=%d)\n",
-                  (unsigned long long)elapsed, ok ? 1 : 0);
+        inni_logf("[innilib-pwr] Woke from real Linux sleep (slept %llu ms, ok=%d, err=%d)\n",
+                  (unsigned long long)elapsed, ok ? 1 : 0, mem_err);
 
         /* Give the foreground app 1.5s to read the wake key and call
          * inni_display_exit_early_suspend() / inni_power_set_idle_sleep(false).
          * If neither happens (e.g. spurious IRQ wake), loop back into sleep. */
-        for (int i = 0; i < 15 && g_idle_sleep_wanted && early_suspended; i++)
-            usleep(100000);
+        pwr_sleep_wait_ms(1500);
     }
     return NULL;
 }
 
 void inni_display_exit_early_suspend(void)
 {
-    g_idle_sleep_wanted = false;
+    pwr_sleep_signal_cancel();
     pthread_mutex_lock(&disp_pwr_mtx);
     bool was_suspended = early_suspended;
     bool was_mem_suspend = mem_suspend_entered;
@@ -1739,9 +1798,11 @@ void inni_display_exit_early_suspend(void)
             last_bl_hw_val = -1;
             pthread_mutex_unlock(&bl_mutex);
         }
-        /* Restore native DSI refresh rate immediately before unblanking */
+        /* Restore native DSI refresh / wake panel immediately before unblanking */
         if (inni_backend_get()->refresh_proc)
             inni_sysfs_write(inni_backend_get()->refresh_proc, "default\n");
+        inni_sysfs_write("/proc/y1_keypad_enable", "1\n");
+        inni_wifi_set_power_save(false);
         inni_input_set_touch_scanning(true);
         if (fb_fd >= 0)
             (void)ioctl(fb_fd, FBIOBLANK, FB_BLANK_UNBLANK);
@@ -1753,6 +1814,8 @@ void inni_display_exit_early_suspend(void)
             g_bt_idle_suspended = false;
             inni_bt_set_enabled(true);
         }
+        if (g_dyn_refresh)
+            inni_display_notify_activity();
         pthread_mutex_unlock(&disp_pwr_mtx);
         return;
     }
@@ -1827,7 +1890,7 @@ void inni_power_set_idle_sleep(bool allow_suspend)
     if (!allow_suspend) {
         /* Never block on disp_pwr_mtx when waking (may be called from tick_worker
          * IRQ context while backlight_thread holds disp_pwr_mtx in early_suspend). */
-        g_idle_sleep_wanted = false;
+        pwr_sleep_signal_cancel();
         inni_sysfs_write("/sys/power/autosleep", "off\n");
         inni_sysfs_write("/sys/power/wake_lock", "nugget_active\n");
         if (pthread_mutex_trylock(&disp_pwr_mtx) == 0) {
@@ -1855,7 +1918,7 @@ void inni_power_set_idle_sleep(bool allow_suspend)
     }
 
     pthread_mutex_lock(&disp_pwr_mtx);
-    if (inni_usb_is_storage_attached() || inni_bt_is_receiver_mode() || !early_suspended) {
+    if (pwr_sleep_blocked_by_active_audio() || !early_suspended) {
         pthread_mutex_unlock(&disp_pwr_mtx);
         return;
     }
@@ -1868,6 +1931,14 @@ void inni_power_set_idle_sleep(bool allow_suspend)
         pthread_mutex_unlock(&disp_pwr_mtx);
 
         pthread_mutex_lock(&g_pwr_sleep_mtx);
+        if (!g_pwr_sleep_cond_inited) {
+            pthread_condattr_t cattr;
+            pthread_condattr_init(&cattr);
+            pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+            pthread_cond_init(&g_pwr_sleep_cond, &cattr);
+            pthread_condattr_destroy(&cattr);
+            g_pwr_sleep_cond_inited = true;
+        }
         if (!g_pwr_sleep_thread_started) {
             if (pthread_create(&g_pwr_sleep_thread, NULL, pwr_sleep_worker_fn, NULL) == 0) {
                 pthread_detach(g_pwr_sleep_thread);

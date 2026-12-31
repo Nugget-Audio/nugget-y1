@@ -11,8 +11,12 @@
 #include <linux/input.h>
 #include <linux/io.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
+#include <linux/proc_fs.h>
+#include <linux/uaccess.h>
 #include <linux/workqueue.h>
 
 #define MT6572_KP_MEM1  0x04
@@ -22,11 +26,15 @@ struct y1_keypad {
 	void __iomem *base;
 	struct input_dev *input;
 	struct delayed_work poll_work;
+	struct mutex lock;
 	u16 idle_state[5];
 	bool vdn_down;
 	bool vup_down;
 	bool enter_down;
+	bool enabled;
 };
+
+static struct y1_keypad *g_y1_kp;
 
 static void y1_keypad_read_all(struct y1_keypad *kp, u16 out[5])
 {
@@ -43,6 +51,9 @@ static void y1_keypad_poll(struct work_struct *work)
 	u16 cur[5], pressed[5];
 	bool vdn, vup, other = false, sync = false;
 	int i;
+
+	if (!READ_ONCE(kp->enabled))
+		return;
 
 	y1_keypad_read_all(kp, cur);
 	for (i = 0; i < 5; i++)
@@ -74,8 +85,65 @@ static void y1_keypad_poll(struct work_struct *work)
 	if (sync)
 		input_sync(kp->input);
 
-	schedule_delayed_work(&kp->poll_work, msecs_to_jiffies(50));
+	if (READ_ONCE(kp->enabled))
+		schedule_delayed_work(&kp->poll_work, msecs_to_jiffies(50));
 }
+
+static ssize_t y1_keypad_enable_read(struct file *f, char __user *buf, size_t count, loff_t *ppos)
+{
+	char tmp[4];
+	int len = scnprintf(tmp, sizeof(tmp), "%d\n", (g_y1_kp && READ_ONCE(g_y1_kp->enabled)) ? 1 : 0);
+	return simple_read_from_buffer(buf, count, ppos, tmp, len);
+}
+
+static ssize_t y1_keypad_enable_write(struct file *f, const char __user *buf, size_t count, loff_t *ppos)
+{
+	char kbuf[8];
+	size_t n = min(count, sizeof(kbuf) - 1);
+	bool en;
+
+	if (!g_y1_kp)
+		return -ENODEV;
+	if (copy_from_user(kbuf, buf, n))
+		return -EFAULT;
+	kbuf[n] = '\0';
+	en = (kbuf[0] != '0');
+
+	mutex_lock(&g_y1_kp->lock);
+	WRITE_ONCE(g_y1_kp->enabled, en);
+	if (en)
+		schedule_delayed_work(&g_y1_kp->poll_work, msecs_to_jiffies(50));
+	else
+		cancel_delayed_work_sync(&g_y1_kp->poll_work);
+	mutex_unlock(&g_y1_kp->lock);
+	return count;
+}
+
+static const struct proc_ops y1_keypad_enable_fops = {
+	.proc_read = y1_keypad_enable_read,
+	.proc_write = y1_keypad_enable_write,
+};
+
+static int y1_keypad_suspend(struct device *dev)
+{
+	struct y1_keypad *kp = dev_get_drvdata(dev);
+
+	cancel_delayed_work_sync(&kp->poll_work);
+	return 0;
+}
+
+static int y1_keypad_resume(struct device *dev)
+{
+	struct y1_keypad *kp = dev_get_drvdata(dev);
+
+	if (READ_ONCE(kp->enabled))
+		schedule_delayed_work(&kp->poll_work, msecs_to_jiffies(50));
+	return 0;
+}
+
+static const struct dev_pm_ops y1_keypad_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(y1_keypad_suspend, y1_keypad_resume)
+};
 
 static int y1_keypad_probe(struct platform_device *pdev)
 {
@@ -104,12 +172,16 @@ static int y1_keypad_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	mutex_init(&kp->lock);
+	kp->enabled = true;
 	writew(readw(kp->base + MT6572_KP_EN) | BIT(0), kp->base + MT6572_KP_EN);
 	y1_keypad_read_all(kp, kp->idle_state);
 
 	INIT_DELAYED_WORK(&kp->poll_work, y1_keypad_poll);
 	schedule_delayed_work(&kp->poll_work, msecs_to_jiffies(50));
 	platform_set_drvdata(pdev, kp);
+	g_y1_kp = kp;
+	proc_create("y1_keypad_enable", 0666, NULL, &y1_keypad_enable_fops);
 	dev_info(dev, "MT6572 keypad ready @ 0x10002000 (MEM1=0x%04x MEM2=0x%04x)\n",
 		 kp->idle_state[0], kp->idle_state[1]);
 	return 0;
@@ -119,6 +191,8 @@ static void y1_keypad_remove(struct platform_device *pdev)
 {
 	struct y1_keypad *kp = platform_get_drvdata(pdev);
 
+	g_y1_kp = NULL;
+	remove_proc_entry("y1_keypad_enable", NULL);
 	cancel_delayed_work_sync(&kp->poll_work);
 }
 
@@ -133,6 +207,7 @@ static struct platform_driver y1_keypad_driver = {
 	.driver = {
 		.name = "y1-keypad",
 		.of_match_table = y1_keypad_match,
+		.pm = pm_sleep_ptr(&y1_keypad_pm_ops),
 	},
 };
 builtin_platform_driver(y1_keypad_driver);

@@ -21,18 +21,6 @@
 		enable-method = "innioasis,y1-smp";
 	};
 
-	/* Cortex-A7 Generic Timer backed by GPT6 13MHz counter (enables NO_HZ_IDLE) */
-	arch_timer: arch-timer {
-		compatible = "arm,armv7-timer";
-		interrupt-parent = <&gic>;
-		interrupts = <GIC_PPI 13 (GIC_CPU_MASK_SIMPLE(2) | IRQ_TYPE_LEVEL_LOW)>,
-			     <GIC_PPI 14 (GIC_CPU_MASK_SIMPLE(2) | IRQ_TYPE_LEVEL_LOW)>,
-			     <GIC_PPI 11 (GIC_CPU_MASK_SIMPLE(2) | IRQ_TYPE_LEVEL_LOW)>,
-			     <GIC_PPI 10 (GIC_CPU_MASK_SIMPLE(2) | IRQ_TYPE_LEVEL_LOW)>;
-		clock-frequency = <13000000>;
-		arm,cpu-registers-not-fw-configured;
-	};
-
 	aliases {
 		serial0 = &uart1;
 		serial1 = &uart0;
@@ -41,8 +29,9 @@
 	};
 
 	chosen {
-		stdout-path = "serial0:921600n8";
-		bootargs = "rdinit=/init console=ttyS0,921600n8 loglevel=4 panic=0 log_buf_len=1M firmware_class.path=/mnt/sdcard/.system/firmware";
+		/* No active serial console by default so UART clocks gate during idle;
+		 * crash/boot logs are preserved via ramoops pstore, dmesg, and ADB. */
+		bootargs = "rdinit=/init loglevel=4 panic=5 log_buf_len=1M firmware_class.path=/mnt/sdcard/.system/firmware";
 	};
 
 	/* 512 MiB LPDDR2 at 0x80000000..0xa0000000; keep top 32 MiB reserved for LK FB/CONSYS */
@@ -453,12 +442,23 @@
 			status = "okay";
 		};
 
-		/* MT6572 CPUFreq DVFS (TOP_CKDIV1 + MT6323 buck_vproc voltage scaling) */
+		/* MT6572 CPUFreq DVFS (TOP_CKDIV1 + ARMPLL + MT6323 buck_vproc) */
 		y1_cpufreq: y1-cpufreq {
 			compatible = "innioasis,y1-cpufreq";
 			vproc-supply = <&buck_vproc>;
 			status = "okay";
 		};
+	};
+
+	/* Cortex-A7 Generic Timer backed by GPT6 13MHz counter (enables NO_HZ_IDLE).
+	 * Placed after /soc so timer@10008000 prepares GPT6 before arch_timer probes. */
+	local-timer {
+		compatible = "arm,armv7-timer";
+		interrupt-parent = <&gic>;
+		interrupts = <GIC_PPI 13 (GIC_CPU_MASK_SIMPLE(2) | IRQ_TYPE_LEVEL_HIGH)>;
+		clock-frequency = <13000000>;
+		arm,cpu-registers-not-fw-configured;
+		arm,no-tick-in-suspend;
 	};
 };
 

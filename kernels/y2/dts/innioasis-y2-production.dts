@@ -47,6 +47,10 @@
     };
 };
 
+&gpu {
+    status = "disabled";
+};
+
 / {
     /* Stock and Physical 01 diagnostic: secure physical timer is PPI29;
      * GPT6 supplies 13 MHz. LK leaves CNTFRQ=0, hence explicit frequency.

@@ -780,6 +780,7 @@ int  inni_wifi_get_networks(struct inni_wifi_network *out_nets, int max_nets);
 int  inni_wifi_connect(const char *ssid, const char *psk);
 void inni_wifi_disconnect(void);
 void inni_wifi_forget(const char *ssid);
+void inni_wifi_set_power_save(bool aggressive);
 
 /* =========================================================================
  * 11. Nugget Modules IPC Bus (Software <-> Background Lua Modules Daemon)

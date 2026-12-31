@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
+#include <time.h>
 #include <sys/stat.h>
 
 #include "innilib.h"
@@ -317,8 +318,11 @@ static void cpu_set_mode_locked(int mode)
                      "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_governor", cpu);
             if (!inni_sysfs_write(gov_path, "conservative\n")) {
                 write_cpu_node(cpu, "scaling_governor", "ondemand\n");
-                inni_sysfs_write("/sys/devices/system/cpu/cpufreq/ondemand/sampling_rate", "100000\n");
-                inni_sysfs_write("/sys/devices/system/cpu/cpufreq/ondemand/up_threshold", "90\n");
+                inni_sysfs_write("/sys/devices/system/cpu/cpufreq/ondemand/sampling_rate", "150000\n");
+                inni_sysfs_write("/sys/devices/system/cpu/cpufreq/ondemand/up_threshold", "95\n");
+                inni_sysfs_write("/sys/devices/system/cpu/cpufreq/ondemand/sampling_down_factor", "1\n");
+                inni_sysfs_write("/sys/devices/system/cpu/cpufreq/ondemand/io_is_busy", "0\n");
+                inni_sysfs_write("/sys/devices/system/cpu/cpufreq/ondemand/powersave_bias", "300\n");
             } else {
                 inni_sysfs_write("/sys/devices/system/cpu/cpufreq/conservative/sampling_rate", "100000\n");
                 inni_sysfs_write("/sys/devices/system/cpu/cpufreq/conservative/up_threshold", "85\n");
@@ -328,14 +332,6 @@ static void cpu_set_mode_locked(int mode)
             break;
         }
         }
-    }
-
-    if (mode == INNI_CPU_MODE_DYNAMIC) {
-        inni_sysfs_write("/sys/devices/system/cpu/cpufreq/ondemand/up_threshold", "98\n");
-        inni_sysfs_write("/sys/devices/system/cpu/cpufreq/ondemand/sampling_down_factor", "1\n");
-        inni_sysfs_write("/sys/devices/system/cpu/cpufreq/ondemand/sampling_rate", "150000\n");
-        inni_sysfs_write("/sys/devices/system/cpu/cpufreq/ondemand/io_is_busy", "0\n");
-        inni_sysfs_write("/sys/devices/system/cpu/cpufreq/ondemand/powersave_bias", "300\n");
     }
 }
 
@@ -371,30 +367,38 @@ void inni_cpu_set_workload_hint(bool ui_burst, bool bt_stream)
     static time_t last_conf_mtime = 0;
     static int cached_conf_mode = -2;
     static int cached_conf_dual = -1;
+    static uint64_t last_stat_ms = 0;
 
-    struct stat st;
-    if (stat("/mnt/sdcard/.system/configapp/settings.conf", &st) == 0) {
-        if (st.st_mtime != last_conf_mtime || cached_conf_mode == -2) {
-            last_conf_mtime = st.st_mtime;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t now_ms = (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+
+    if (cached_conf_mode == -2 || (now_ms - last_stat_ms) >= 1000ULL) {
+        last_stat_ms = now_ms;
+        struct stat st;
+        if (stat("/mnt/sdcard/.system/configapp/settings.conf", &st) == 0) {
+            if (st.st_mtime != last_conf_mtime || cached_conf_mode == -2) {
+                last_conf_mtime = st.st_mtime;
+                cached_conf_mode = -1;
+                cached_conf_dual = -1;
+                FILE *f = fopen("/mnt/sdcard/.system/configapp/settings.conf", "r");
+                if (f) {
+                    char line[128];
+                    while (fgets(line, sizeof(line), f)) {
+                        char k[64];
+                        int v = 0;
+                        if (sscanf(line, "%63[^=]=%d", k, &v) == 2) {
+                            if (strcmp(k, "cpu_mode") == 0) cached_conf_mode = v;
+                            else if (strcmp(k, "dual_core") == 0) cached_conf_dual = v;
+                        }
+                    }
+                    fclose(f);
+                }
+            }
+        } else if (cached_conf_mode == -2) {
             cached_conf_mode = -1;
             cached_conf_dual = -1;
-            FILE *f = fopen("/mnt/sdcard/.system/configapp/settings.conf", "r");
-            if (f) {
-                char line[128];
-                while (fgets(line, sizeof(line), f)) {
-                    char k[64];
-                    int v = 0;
-                    if (sscanf(line, "%63[^=]=%d", k, &v) == 2) {
-                        if (strcmp(k, "cpu_mode") == 0) cached_conf_mode = v;
-                        else if (strcmp(k, "dual_core") == 0) cached_conf_dual = v;
-                    }
-                }
-                fclose(f);
-            }
         }
-    } else if (cached_conf_mode == -2) {
-        cached_conf_mode = -1;
-        cached_conf_dual = -1;
     }
 
     pthread_mutex_lock(&cpu_mtx);
@@ -496,6 +500,10 @@ void inni_cpu_set_screen_off_clamp(bool screen_off)
 {
     pthread_mutex_lock(&cpu_mtx);
     if (screen_off) {
+        if (screen_off_clamped) {
+            pthread_mutex_unlock(&cpu_mtx);
+            return;
+        }
         if (inni_usb_is_storage_attached()) {
             inni_log("[liby1-cpu] screen-off clamp skipped: USB mass storage is active\n");
             pthread_mutex_unlock(&cpu_mtx);

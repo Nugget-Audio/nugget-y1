@@ -140,11 +140,13 @@ static int y1_clocks_probe(struct platform_device *pdev)
 		g->lock = lock;
 		init.name = y1_clk_defs[i].name;
 		init.ops = &y1_gate_ops;
-		/* Allow CCF to gate unused GPU, Audio, UART0, and I2C0 clocks;
-		 * keep USB0 & APDMA ungated so USB plug-in detection, I2C1 clickwheel,
-		 * and MMC DMA never stall. */
+		/* Allow CCF to gate unused GPU, Audio, UART0/1, I2C0, MSDC0 (when eMMC
+		 * is disabled by --nugget-trim), and BTIF clocks; keep USB0 & APDMA
+		 * ungated so USB plug-in detection, I2C1 clickwheel, and MMC1 DMA never stall. */
 		init.flags = (i == Y1_CLK_MFG || i == Y1_CLK_AUDIO ||
-			      i == Y1_CLK_UART0 || i == Y1_CLK_I2C0)
+			      i == Y1_CLK_UART0 || i == Y1_CLK_UART1 ||
+			      i == Y1_CLK_I2C0 || i == Y1_CLK_MSDC0 ||
+			      i == Y1_CLK_BTIF)
 			     ? 0 : CLK_IGNORE_UNUSED;
 		g->hw.init = &init;
 		ret = devm_clk_hw_register(dev, &g->hw);

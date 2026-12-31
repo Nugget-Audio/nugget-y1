@@ -543,14 +543,14 @@ int y1_wheel_pads_poll_delta(int *out_steps, int steps_per_rev)
 
         /* Track raw physical angular velocity (256 units/sec = 1 rev/sec),
          * completely independent of wheel_speed, wheel_accel, or total rotations. */
-        if (dir == g_pads_last_dir && g_pads_last_step_ms != 0 && dt <= 140ULL) {
+        if (dir == g_pads_last_dir && g_pads_last_step_ms != 0 && dt <= 200ULL) {
             int dt_eff = (dt < 8ULL) ? 8 : (int)dt;
             int inst_vel = (abs_d * 1000) / (dt_eff * 16);
             g_pads_raw_vel_u256_s = (g_pads_raw_vel_u256_s * 4 + inst_vel * 4) / 8;
             g_pads_raw_vel_streak++;
-            if (g_pads_raw_vel_u256_s >= 720)
+            if (g_pads_raw_vel_u256_s >= 420)
                 g_pads_fast_travel4096 += abs_d;
-            else
+            else if (g_pads_raw_vel_u256_s < 300)
                 g_pads_fast_travel4096 = 0;
         } else {
             g_pads_raw_vel_u256_s = 0;
@@ -658,13 +658,13 @@ bool y1_wheel_pads_is_fast_scroll(void)
 {
     if (!g_pads_enabled || g_tpd_state == 0)
         return false;
-    if (g_pads_raw_vel_streak < 5 || g_pads_last_step_ms == 0)
+    if (g_pads_raw_vel_streak < 4 || g_pads_last_step_ms == 0)
         return false;
-    if ((wheel_now_ms() - g_pads_last_step_ms) > 120ULL)
+    if ((wheel_now_ms() - g_pads_last_step_ms) > 180ULL)
         return false;
-    /* Require high physical angular velocity (>= 820 units/sec ~= 3.2 rev/sec)
-     * sustained over >= 1280 ring units (~112 deg) in the same direction. */
-    return g_pads_raw_vel_u256_s >= 820 && g_pads_fast_travel4096 >= 1280;
+    /* Require brisk physical angular velocity (>= 480 units/sec ~= 1.88 rev/sec)
+     * sustained over >= 1024 ring units (~90 deg) in the same direction. */
+    return g_pads_raw_vel_u256_s >= 480 && g_pads_fast_travel4096 >= 1024;
 }
 
 uint32_t y1_wheel_pads_get_touch_gen(void)
@@ -875,13 +875,13 @@ int y1_input_poll(struct y1_input_event *out_ev, int timeout_ms)
 
     if (g_pads_enabled && g_pads_pending_steps != 0) {
         uint64_t now = wheel_now_ms();
-        /* Immediately drop queued steps if finger lifted or stopped (unless inertia coasting). */
-        if (!g_pads_coasting &&
-            ((g_pads_last_step_ms != 0 && (now - g_pads_last_step_ms) >= 25ULL) ||
-             y1_wheel_pads_read_mask() == 0)) {
+        /* Only drop queued steps if the finger actually lifted (unless inertia coasting).
+         * Do NOT drop on frame render time >= 25ms, or heavy screens like Cover Flow
+         * silently discard accelerated wheel steps. */
+        if (!g_pads_coasting && timeout_ms != 0 && y1_wheel_pads_read_mask() == 0) {
             g_pads_pending_steps = 0;
             g_pads_accum_fp = 0;
-        } else if (timeout_ms != 0 || g_pads_last_emit_ms == 0 || (now - g_pads_last_emit_ms) >= 6ULL) {
+        } else {
             int step = (g_pads_pending_steps > 0) ? 1 : -1;
             g_pads_pending_steps -= step;
             g_pads_last_emit_ms = now;

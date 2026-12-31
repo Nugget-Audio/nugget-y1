@@ -187,10 +187,15 @@ build_y1_kernel() {
     local cfg_frag="$bld_dir/nugget-y1.allconfig"
     cp -f "$kdir/config/nugget-y1.config" "$cfg_frag"
     if [[ "$NUGGET_TRIM" -eq 1 ]]; then
-        echo "[*] Applying Nugget battery trim profile (strip DRM/Lima, unused gadgets/FS, disable mmc0 eMMC)..."
+        echo "[*] Applying Nugget Y1 battery trim profile (strip DRM/Lima, unused gadgets/FS, disable mmc0 eMMC)..."
         if [[ -f "$SCRIPT_DIR/common/nugget-battery.config" ]]; then
             cat "$SCRIPT_DIR/common/nugget-battery.config" >> "$cfg_frag"
         fi
+        {
+            echo "CONFIG_DRM=n"
+            echo "CONFIG_CPU_FREQ_DEFAULT_GOV_ONDEMAND=n"
+            echo "CONFIG_CPU_FREQ_DEFAULT_GOV_CONSERVATIVE=y"
+        } >> "$cfg_frag"
         # Disable internal eMMC (mmc0) & Mali GPU node in staged DTS only (base DTS stays untouched)
         cat >> "$src_dir/arch/arm/boot/dts/mediatek/innioasis-y1.dts" <<'EOF_Y1TRIM'
 
@@ -299,6 +304,12 @@ EOF_Y2PATCH
 
     local cfg_frag="$bld_dir/nugget-y2.allconfig"
     cp -f "$kdir/config/nugget-y2.config" "$cfg_frag"
+    if [[ "$NUGGET_TRIM" -eq 1 ]]; then
+        echo "[*] Applying Nugget Y2 battery trim profile (strip Lima GPU, unused gadgets/FS)..."
+        if [[ -f "$SCRIPT_DIR/common/nugget-battery.config" ]]; then
+            cat "$SCRIPT_DIR/common/nugget-battery.config" >> "$cfg_frag"
+        fi
+    fi
     if [[ -n "$EXT_INITRAMFS" ]]; then
         local cpio_path="$bld_dir/initramfs.cpio"
         extract_initramfs_cpio "$EXT_INITRAMFS" "$cpio_path"
@@ -313,11 +324,21 @@ EOF_Y2PATCH
 
     echo "[*] Compiling Nugget Y2 Device Tree..."
     local dts_in="$kdir/dts/innioasis-y2-production.dts"
+    local dts_staged="$bld_dir/innioasis-y2.staged.dts"
     local dts_pp="$bld_dir/innioasis-y2.preprocessed.dts"
     local dtb="$out_dir/innioasis-y2.dtb"
+    cp -f "$dts_in" "$dts_staged"
+    if [[ "$NUGGET_TRIM" -eq 1 ]]; then
+        cat >> "$dts_staged" <<'EOF_Y2TRIM'
+
+&gpu {
+	status = "disabled";
+};
+EOF_Y2TRIM
+    fi
     "${CROSS_COMPILE}gcc" -E -nostdinc -undef -D__DTS__ -x assembler-with-cpp \
         -I "$src_dir/include" -I "$kdir/dts" -I "$bld_dir" \
-        "$dts_in" -o "$dts_pp"
+        "$dts_staged" -o "$dts_pp"
     "$bld_dir/scripts/dtc/dtc" -I dts -O dtb -o "$dtb" "$dts_pp"
 
     local zimage="$bld_dir/arch/arm/boot/zImage"

@@ -377,6 +377,8 @@ bool inni_audio_poll_route_change(enum inni_audio_route *new_route_out, int *new
     return changed;
 }
 
+static int inni_audio_dma_buf_kb_cfg;
+
 static int alsa_open_locked(unsigned long sample_rate)
 {
     const struct inni_hal_backend *b = inni_backend_get();
@@ -395,10 +397,37 @@ static int alsa_open_locked(unsigned long sample_rate)
     /* Enable Y2 CS43131 DAC VGP2 rail idle power-off for maximum battery life */
     inni_sysfs_write("/sys/module/y2_cs43131/parameters/vgp2_idle_off", "Y\n");
 
+    /* Honor ConfigApp audio_dma_kb (default 64 KB -> 4096 frames ~93 ms wakeups) */
+    {
+        FILE *cf = fopen("/mnt/sdcard/.system/configapp/settings.conf", "r");
+        if (cf) {
+            char line[128];
+            while (fgets(line, sizeof(line), cf)) {
+                int v = 0;
+                if (sscanf(line, "audio_dma_kb=%d", &v) == 1 &&
+                    (v == 32 || v == 64 || v == 128 || v == 256)) {
+                    inni_audio_dma_buf_kb_cfg = v;
+                    break;
+                }
+            }
+            fclose(cf);
+        }
+    }
+    unsigned int min_period = 4096;
+    unsigned int max_period = 4096;
+    if (inni_audio_dma_buf_kb_cfg <= 32) {
+        min_period = 2048;
+        max_period = 4096;
+    } else if (inni_audio_dma_buf_kb_cfg >= 128) {
+        min_period = 4096;
+        max_period = 8192;
+    }
+
     /* Try requested rate, then 44100 (required by Y2 CS43131 22.5792 MHz XTAL), then 48000 */
     unsigned long try_rates[3] = { sample_rate, 44100, 48000 };
     struct snd_pcm_hw_params hw;
     bool hw_ok = false;
+    unsigned int chosen_avail = min_period;
     for (int ri = 0; ri < 3; ri++) {
         unsigned long r = try_rates[ri];
         if (ri > 0 && r == try_rates[0])
@@ -409,11 +438,26 @@ static int alsa_open_locked(unsigned long sample_rate)
         alsa_set_mask(&hw, SNDRV_PCM_HW_PARAM_SUBFORMAT, SNDRV_PCM_SUBFORMAT_STD);
         alsa_set_interval(&hw, SNDRV_PCM_HW_PARAM_CHANNELS, 2, 2);
         alsa_set_interval(&hw, SNDRV_PCM_HW_PARAM_RATE, (unsigned int)r, (unsigned int)r);
-        /* Flexible period bounds (1024..4096 frames, 2..8 periods) for both Y1 AFE and Y2 CS43131 */
+        alsa_set_interval(&hw, SNDRV_PCM_HW_PARAM_PERIOD_SIZE, min_period, max_period);
+        alsa_set_interval(&hw, SNDRV_PCM_HW_PARAM_PERIODS, 2, 8);
+        if (ioctl(alsa_fd, SNDRV_PCM_IOCTL_HW_PARAMS, &hw) == 0) {
+            sample_rate = r;
+            chosen_avail = min_period;
+            hw_ok = true;
+            break;
+        }
+        /* Fallback to flexible 1024..4096 if hardware rejects larger period */
+        alsa_hw_params_any(&hw);
+        alsa_set_mask(&hw, SNDRV_PCM_HW_PARAM_ACCESS, SNDRV_PCM_ACCESS_RW_INTERLEAVED);
+        alsa_set_mask(&hw, SNDRV_PCM_HW_PARAM_FORMAT, SNDRV_PCM_FORMAT_S16_LE);
+        alsa_set_mask(&hw, SNDRV_PCM_HW_PARAM_SUBFORMAT, SNDRV_PCM_SUBFORMAT_STD);
+        alsa_set_interval(&hw, SNDRV_PCM_HW_PARAM_CHANNELS, 2, 2);
+        alsa_set_interval(&hw, SNDRV_PCM_HW_PARAM_RATE, (unsigned int)r, (unsigned int)r);
         alsa_set_interval(&hw, SNDRV_PCM_HW_PARAM_PERIOD_SIZE, 1024, 4096);
         alsa_set_interval(&hw, SNDRV_PCM_HW_PARAM_PERIODS, 2, 8);
         if (ioctl(alsa_fd, SNDRV_PCM_IOCTL_HW_PARAMS, &hw) == 0) {
             sample_rate = r;
+            chosen_avail = 1024;
             hw_ok = true;
             break;
         }
@@ -430,8 +474,8 @@ static int alsa_open_locked(unsigned long sample_rate)
     memset(&sw, 0, sizeof(sw));
     sw.tstamp_mode = SNDRV_PCM_TSTAMP_NONE;
     sw.period_step = 1;
-    sw.avail_min = 1024;
-    sw.start_threshold = 1024;
+    sw.avail_min = chosen_avail;
+    sw.start_threshold = chosen_avail;
     sw.stop_threshold = 65536;
     sw.silence_threshold = 0;
     sw.silence_size = 0;
@@ -2226,7 +2270,7 @@ static void *sfx_worker_thread(void *arg)
         while (sfx_pending_id < 0) {
             if (sfx_owns_audio) {
                 struct timespec ts;
-                clock_gettime(CLOCK_REALTIME, &ts);
+                clock_gettime(CLOCK_MONOTONIC, &ts);
                 ts.tv_sec += 30;
                 int rc = pthread_cond_timedwait(&sfx_cond, &sfx_mtx, &ts);
                 if (rc == ETIMEDOUT && sfx_pending_id < 0) {
@@ -2308,6 +2352,11 @@ void inni_sfx_play(enum inni_sfx_id id)
         return;
     }
     if (!sfx_thread_started) {
+        pthread_condattr_t cattr;
+        pthread_condattr_init(&cattr);
+        pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+        pthread_cond_init(&sfx_cond, &cattr);
+        pthread_condattr_destroy(&cattr);
         pthread_t tid;
         if (pthread_create(&tid, NULL, sfx_worker_thread, NULL) == 0) {
             pthread_detach(tid);

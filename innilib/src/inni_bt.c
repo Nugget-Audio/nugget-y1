@@ -22,6 +22,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sys/stat.h>
+#include <sys/eventfd.h>
 #include <sys/types.h>
 #include <sys/resource.h>
 #include <sys/sysmacros.h>
@@ -201,6 +202,29 @@ static bool bt_is_target_enabled(void)
     return enabled;
 }
 
+static int bt_wake_fd = -1;
+
+static void bt_wake_worker(void)
+{
+    if (bt_wake_fd >= 0) {
+        uint64_t one = 1;
+        (void)!write(bt_wake_fd, &one, sizeof(one));
+    }
+}
+
+static void bt_rfkill_set_soft(bool blocked)
+{
+    const char *val = blocked ? "1\n" : "0\n";
+    for (int i = 0; i < 8; i++) {
+        char tpath[64], tbuf[32], spath[64];
+        snprintf(tpath, sizeof(tpath), "/sys/class/rfkill/rfkill%d/type", i);
+        if (inni_sysfs_read(tpath, tbuf, sizeof(tbuf)) && strstr(tbuf, "bluetooth")) {
+            snprintf(spath, sizeof(spath), "/sys/class/rfkill/rfkill%d/soft", i);
+            inni_sysfs_write(spath, val);
+        }
+    }
+}
+
 static void bt_set_target_enabled(bool enabled)
 {
     pthread_mutex_lock(&bt_enable_mtx);
@@ -212,6 +236,7 @@ static void bt_set_target_enabled(bool enabled)
     }
     pthread_cond_broadcast(&bt_enable_cond);
     pthread_mutex_unlock(&bt_enable_mtx);
+    bt_wake_worker();
 }
 
 static void bt_wait_until_enabled(void)
@@ -4104,14 +4129,7 @@ static int inni_bt_open_hci_user(int hci_idx)
     }
 
     /* Unblock Linux rfkill bluetooth switch if present */
-    for (int i = 0; i < 8; i++) {
-        char tpath[64], tbuf[32], spath[64];
-        snprintf(tpath, sizeof(tpath), "/sys/class/rfkill/rfkill%d/type", i);
-        if (inni_sysfs_read(tpath, tbuf, sizeof(tbuf)) && strstr(tbuf, "bluetooth")) {
-            snprintf(spath, sizeof(spath), "/sys/class/rfkill/rfkill%d/soft", i);
-            inni_sysfs_write(spath, "0\n");
-        }
-    }
+    bt_rfkill_set_soft(false);
 
     int fd = socket(AF_BLUETOOTH, SOCK_RAW | SOCK_CLOEXEC, BTPROTO_HCI);
     if (fd < 0) {
@@ -4511,6 +4529,8 @@ static void *bt_worker_thread(void *arg)
                 if (fd_to_close >= 0) {
                     close(fd_to_close);
                     bt_clear_owner_file();
+                    if (inni_kernel_is_nugget())
+                        bt_rfkill_set_soft(true);
                     usleep(150000); /* 150ms settle delay for MT6572 kernel WMT driver */
                 }
                 reset_bt_session();
@@ -4695,12 +4715,12 @@ static void *bt_worker_thread(void *arg)
             }
         }
 
-        if (bt_receiver_mode && cid_avctp_remote != 0) {
+        if (bt_receiver_mode && cid_avctp_remote != 0 && !inni_display_is_early_suspended()) {
             struct timespec now;
             clock_gettime(CLOCK_MONOTONIC, &now);
             uint32_t now_ms = (uint32_t)(now.tv_sec * 1000 +
                                          now.tv_nsec / 1000000);
-            uint32_t poll_iv_ms = inni_display_is_early_suspended() ? 3000U : 1000U;
+            uint32_t poll_iv_ms = 1000U;
             if (receiver_metadata_request_pending &&
                 now_ms - last_receiver_metadata_query_ms >= 1500)
                 receiver_metadata_request_pending = false;
@@ -4790,10 +4810,12 @@ static void *bt_worker_thread(void *arg)
             }
         }
 
-        /* Periodic L2CAP Echo keepalive when connected & idle so speakers like
-         * Echo Show 8 / Android/FireOS sinks do not drop idle ACL links. */
+        /* Periodic L2CAP Echo keepalive when connected & idle while awake so
+         * speakers like Echo Show 8 do not drop idle ACL links; skip while
+         * screen is off so the link can settle into Sniff Mode cleanly. */
         if (acl_handle != 0xFFFF && !bt_receiver_mode && !a2dp_streaming &&
-            !in_sniff_mode && !req_connect && !req_scan && !resolving_names) {
+            !in_sniff_mode && !req_connect && !req_scan && !resolving_names &&
+            !inni_display_is_early_suspended()) {
             uint32_t now_ms = bt_monotonic_ms();
             if (acl_connect_ms != 0 && (now_ms - acl_connect_ms) >= 15000 &&
                 (last_l2cap_echo_ms == 0 || (now_ms - last_l2cap_echo_ms) >= 20000)) {
@@ -4815,12 +4837,19 @@ static void *bt_worker_thread(void *arg)
         }
 
         /* Do not throttle receiver links, active media streams, or initial A2DP/AVRCP setup;
-         * rate-limit Sniff Mode requests and back off if the headset rejects/exits Sniff Mode. */
+         * rate-limit Sniff Mode requests and reset backoff after 60s of idle so a single
+         * transient sniff exit never locks out Sniff Mode for the entire session. */
         if (acl_handle != 0xFFFF && !bt_receiver_mode && !a2dp_streaming &&
-            avdtp_endpoint_configured && sniff_exit_count < 1 &&
+            avdtp_endpoint_configured &&
             !in_sniff_mode && !req_connect && !req_scan && !resolving_names) {
             uint32_t now_ms = bt_monotonic_ms();
-            if (acl_connect_ms != 0 && (now_ms - acl_connect_ms) >= 30000 &&
+            if (sniff_exit_count > 0 && last_sniff_req_ms != 0 &&
+                (now_ms - last_sniff_req_ms) >= 60000 &&
+                (now_ms - last_pcm_time_ms) >= 60000) {
+                sniff_exit_count = 0;
+            }
+            if (sniff_exit_count < 1 &&
+                acl_connect_ms != 0 && (now_ms - acl_connect_ms) >= 30000 &&
                 (now_ms - last_pcm_time_ms) >= 30000 &&
                 (last_sniff_req_ms == 0 || (now_ms - last_sniff_req_ms) >= 30000) &&
                 pcm_ring_r == pcm_ring_w) {
@@ -4865,11 +4894,22 @@ static void *bt_worker_thread(void *arg)
         else if (in_sniff_mode || acl_handle == 0xFFFF)
             timeout_ms = 5000;
         else
-            timeout_ms = 100;
+            timeout_ms = 500;
 
-        struct pollfd pfd = { .fd = stpbt_fd, .events = POLLIN };
-        int pr = poll(&pfd, 1, timeout_ms);
-        if (pr > 0 && (pfd.revents & POLLIN))
+        if (bt_wake_fd < 0)
+            bt_wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+
+        struct pollfd pfds[2] = {
+            { .fd = stpbt_fd, .events = POLLIN },
+            { .fd = bt_wake_fd, .events = POLLIN },
+        };
+        int nfds = (bt_wake_fd >= 0) ? 2 : 1;
+        int pr = poll(pfds, nfds, timeout_ms);
+        if (pr > 0 && nfds == 2 && (pfds[1].revents & POLLIN)) {
+            uint64_t drain = 0;
+            (void)!read(bt_wake_fd, &drain, sizeof(drain));
+        }
+        if (pr > 0 && (pfds[0].revents & POLLIN))
         {
             ssize_t r = read(stpbt_fd, &rx_buf[rx_len], sizeof(rx_buf) - rx_len);
             if (r > 0) {

@@ -47,7 +47,7 @@
     };
     thermal-zones {
         cpu-thermal {
-            polling-delay-passive = <1000>; polling-delay = <1000>;
+            polling-delay-passive = <1000>; polling-delay = <5000>;
             thermal-sensors = <&soc_thermal>;
             /* BSP default first trip and get_crit_temp; no guessed limits. */
             trips {
@@ -59,7 +59,7 @@
             };
         };
         pmic-thermal {
-            polling-delay = <1000>; polling-delay-passive = <1000>;
+            polling-delay = <10000>; polling-delay-passive = <2000>;
             thermal-sensors = <&pmic_adc>;
             trips { pmic-critical { temperature = <150000>; hysteresis = <0>; type = "critical"; }; };
         };
@@ -196,12 +196,14 @@
 
     aliases { serial0 = &uart0; };
     chosen {
-        stdout-path = "serial0";
 #ifdef Y2_RECOVERY
-        /* OTA-35 RECOVERY image: the only difference to BOOTIMG's tree. */
-        bootargs = "rdinit=/init earlycon console=ttyS0,921600n8 console=tty0 loglevel=3 panic=0 log_buf_len=1M user_debug=31 y2.recovery=1";
+        /* OTA-35 RECOVERY image: keep serial console for recovery debugging. */
+        stdout-path = "serial0";
+        bootargs = "rdinit=/init earlycon console=ttyS0,921600n8 console=tty0 loglevel=3 panic=5 log_buf_len=1M user_debug=31 y2.recovery=1";
 #else
-        bootargs = "rdinit=/init earlycon console=ttyS0,921600n8 console=tty0 loglevel=3 panic=0 log_buf_len=1M user_debug=31";
+        /* Production boot: omit always-on serial console so UART0 clocks/pins
+         * gate during idle/suspend; logs remain in ramoops pstore, dmesg & ADB. */
+        bootargs = "rdinit=/init loglevel=3 panic=5 log_buf_len=1M";
 #endif
         linux,initrd-start = <0x84000000>;
         linux,initrd-end = <Y2_INITRD_END>;

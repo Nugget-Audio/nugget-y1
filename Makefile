@@ -15,10 +15,10 @@ liby1: innilib
 	$(MAKE) -C liby1 -j$(JOBS) DEVICE=$(DEVICE) CROSS_COMPILE=$(CROSS_COMPILE)
 
 kernel-y1:
-	bash kernels/build_kernel.sh --device y1 -j $(JOBS)
+	bash kernels/build_kernel.sh --device y1 --nugget-trim -j $(JOBS)
 
 kernel-y2:
-	bash kernels/build_kernel.sh --device y2 -j $(JOBS)
+	bash kernels/build_kernel.sh --device y2 --nugget-trim -j $(JOBS)
 
 configapp: innilib
 	$(MAKE) -C configapp -j$(JOBS) CROSS_COMPILE=$(CROSS_COMPILE) STAGE_DIR=$(STAGE_DIR)
