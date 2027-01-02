@@ -3568,7 +3568,8 @@ static bool read_live_owner_file(const char *path, char *out_name, size_t out_sz
 
 static bool bt_external_owner(char *out_name, size_t out_sz)
 {
-    if (read_live_owner_file("/tmp/y1_bt_owner", out_name, out_sz))
+    if (read_live_owner_file("/tmp/inni_bt_owner", out_name, out_sz) ||
+        read_live_owner_file("/tmp/y1_bt_owner", out_name, out_sz))
         return true;
 
     DIR *d = opendir("/proc");
@@ -3618,7 +3619,8 @@ static bool bt_external_owner(char *out_name, size_t out_sz)
 
 static bool wifi_external_owner(char *out_name, size_t out_sz)
 {
-    if (read_live_owner_file("/tmp/y1_wifi_owner", out_name, out_sz))
+    if (read_live_owner_file("/tmp/inni_wifi_owner", out_name, out_sz) ||
+        read_live_owner_file("/tmp/y1_wifi_owner", out_name, out_sz))
         return true;
     if (!inni_wifi_is_enabled() && access("/sys/class/net/wlan0", F_OK) == 0 &&
         find_running_app_pid(out_name, out_sz) > 0)

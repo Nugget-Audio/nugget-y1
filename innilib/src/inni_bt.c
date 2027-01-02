@@ -196,6 +196,11 @@ static uint8_t pending_switch_bdaddr[6];
 static volatile bool req_connect_explicit = false;
 static bool acl_connect_pending = false;
 static uint8_t acl_connect_bdaddr[6];
+static bool acl_auth_pending = false;
+static bool acl_enc_pending = false;
+static bool acl_encrypted = false;
+static uint8_t acl_auth_retries = 0;
+static uint8_t resolving_name_bdaddr[6];
 static bool pending_override_connect = false;
 static uint8_t pending_override_bdaddr[6];
 static uint32_t pending_override_ms = 0;
@@ -746,6 +751,10 @@ static void reset_bt_session(void)
     avdtp_sig_conn_requested = false;
     acl_connect_ms = 0;
     acl_connect_pending = false;
+    acl_auth_pending = false;
+    acl_enc_pending = false;
+    acl_encrypted = false;
+    acl_auth_retries = 0;
     avdtp_sig_ready_ms = 0;
     avdtp_discover_ms = 0;
     avdtp_discover_retries = 0;
@@ -3381,6 +3390,7 @@ static void step_remote_name_resolution(void)
         if (!d->paired && is_placeholder_name(d->name)) {
             uint8_t cmd[10];
             memcpy(&cmd[0], d->bdaddr, 6);
+            memcpy(resolving_name_bdaddr, d->bdaddr, 6);
             cmd[6] = 0x01; /* Page Scan Repetition Mode R1 */
             cmd[7] = 0x00; /* Reserved */
             cmd[8] = 0x00; /* Clock offset lo */
@@ -3627,9 +3637,13 @@ static void handle_hci_event(const uint8_t *pkt, size_t len)
                     };
                     hci_send_cmd(0x0C37, lst, 4); /* HCI_Write_Link_Supervision_Timeout */
 
-                    /* If we initiated the connection, request authentication -> then open L2CAP AVDTP */
+                    /* If we initiated the connection, request authentication -> encryption -> L2CAP AVDTP */
                     if (avdtp_initiator || bt_receiver_mode) {
                         uint8_t auth[2] = { (uint8_t)(acl_handle & 0xFF), (uint8_t)(acl_handle >> 8) };
+                        acl_auth_pending = true;
+                        acl_enc_pending = false;
+                        acl_encrypted = false;
+                        acl_auth_retries = 0;
                         hci_send_cmd(0x0411, auth, 2); /* HCI_Authentication_Requested */
                     }
                 } else {
@@ -3813,21 +3827,86 @@ static void handle_hci_event(const uint8_t *pkt, size_t len)
         case 0x06: /* Authentication Complete */ {
             if (plen >= 3) {
                 uint8_t status = p[0];
+                acl_auth_pending = false;
                 if (status == 0x00 && acl_handle != 0xFFFF) {
-                    /* Enable link encryption, and if Initiator, open L2CAP AVDTP signaling */
+                    /* Enable link encryption first; open L2CAP AVDTP/AVCTP once
+                     * HCI_Encryption_Change (0x08) confirms encryption is active. */
                     uint8_t enc[3] = { (uint8_t)(acl_handle & 0xFF), (uint8_t)(acl_handle >> 8), 0x01 };
+                    acl_enc_pending = true;
                     hci_send_cmd(0x0413, enc, 3); /* HCI_Set_Connection_Encryption */
+                } else if ((status == 0x05 || status == 0x06) &&
+                           acl_handle != 0xFFFF && acl_auth_retries == 0) {
+                    /* Stale/missing link key on remote device: drop cached key and
+                     * re-authenticate immediately so fresh SSP pairing runs on this link. */
+                    acl_auth_retries = 1;
+                    pthread_mutex_lock(&bt_mtx);
+                    struct inni_bt_device *d = find_or_create_device(active_bdaddr);
+                    if (d && d->paired) {
+                        d->paired = false;
+                        memset(d->link_key, 0, sizeof(d->link_key));
+                        save_paired_devices();
+                    }
+                    pthread_mutex_unlock(&bt_mtx);
+                    uint8_t auth[2] = { (uint8_t)(acl_handle & 0xFF), (uint8_t)(acl_handle >> 8) };
+                    acl_auth_pending = true;
+                    bt_log("Auth failed (stale/missing key); retrying fresh pairing...\n");
+                    hci_send_cmd(0x0411, auth, 2); /* HCI_Authentication_Requested */
+                } else if (avdtp_initiator && acl_handle != 0xFFFF &&
+                           cid_avdtp_sig_remote == 0 && !avdtp_sig_conn_requested) {
+                    /* Even if headset didn't require auth, proceed to L2CAP AVDTP */
+                    avdtp_sig_conn_requested = true;
+                    l2cap_send_conn_req(PSM_AVDTP, CID_AVDTP_SIG_LOCAL);
+                }
+            }
+            break;
+        }
+
+        case 0x08: /* Encryption Change */ {
+            if (plen >= 4) {
+                uint8_t status = p[0];
+                uint16_t h = ((uint16_t)p[1] | ((uint16_t)p[2] << 8)) & 0x0FFF;
+                uint8_t enc_en = p[3];
+                if (h == acl_handle && acl_handle != 0xFFFF) {
+                    acl_enc_pending = false;
+                    acl_encrypted = (status == 0x00 && enc_en != 0x00);
                     if (bt_receiver_mode && cid_avctp_remote == 0) {
                         l2cap_send_conn_req(PSM_AVCTP, CID_AVCTP_LOCAL);
                     } else if (avdtp_initiator && cid_avdtp_sig_remote == 0 && !avdtp_sig_conn_requested) {
                         avdtp_sig_conn_requested = true;
                         l2cap_send_conn_req(PSM_AVDTP, CID_AVDTP_SIG_LOCAL);
                     }
-                } else if (avdtp_initiator && acl_handle != 0xFFFF &&
-                           cid_avdtp_sig_remote == 0 && !avdtp_sig_conn_requested) {
-                    /* Even if headset didn't require auth, proceed to L2CAP AVDTP */
-                    avdtp_sig_conn_requested = true;
-                    l2cap_send_conn_req(PSM_AVDTP, CID_AVDTP_SIG_LOCAL);
+                }
+            }
+            break;
+        }
+
+        case 0x0F: /* Command Status */ {
+            if (plen >= 4) {
+                uint8_t status = p[0];
+                uint16_t opcode = (uint16_t)p[2] | ((uint16_t)p[3] << 8);
+                if (opcode == 0x0405 && status != 0x00 && acl_handle == 0xFFFF) {
+                    /* HCI_Create_Connection rejected immediately (e.g. 0x0C Command Disallowed) */
+                    char msg[96];
+                    snprintf(msg, sizeof(msg), "HCI_Create_Connection cmd status=0x%02X\n", status);
+                    bt_log(msg);
+                    acl_connect_pending = false;
+                    if (avdtp_initiator && connect_retry_count < 2) {
+                        connect_retry_count++;
+                        memcpy(connect_retry_bdaddr, acl_connect_bdaddr, 6);
+                        connect_retry_at_ms = bt_monotonic_ms() + 450;
+                        bt_state = INNI_BT_STATE_CONNECTING;
+                    } else {
+                        bt_state = INNI_BT_STATE_IDLE;
+                    }
+                } else if (opcode == 0x0411 && status != 0x00) {
+                    acl_auth_pending = false;
+                } else if (opcode == 0x0413 && status != 0x00) {
+                    acl_enc_pending = false;
+                    if (avdtp_initiator && acl_handle != 0xFFFF &&
+                        cid_avdtp_sig_remote == 0 && !avdtp_sig_conn_requested) {
+                        avdtp_sig_conn_requested = true;
+                        l2cap_send_conn_req(PSM_AVDTP, CID_AVDTP_SIG_LOCAL);
+                    }
                 }
             }
             break;
@@ -4259,15 +4338,21 @@ static bool mt6572_bt_hw_open_and_init(void)
         fcntl(stpbt_fd, F_SETFL, flags | O_NONBLOCK);
         pthread_mutex_unlock(&stpbt_io_mtx);
         bt_write_owner_file();
+    }
 
-        /* 1. MT6572 Vendor GORM Init Script (legacy Android 3.4 /dev/stpbt only) */
+    /* 1. MT6572/MT6627 Vendor GORM Init Script.
+     * MUST run on both legacy /dev/stpbt AND Linux 6.18 HCI_CHANNEL_USER:
+     * Linux HCI_CHANNEL_USER bypasses hdev->setup(), and every HCIDEVDOWN
+     * powers off the BT function and loses volatile RF/TX-power registers
+     * (leaving TX power at uncalibrated minimum -> instant hand-cover cutout). */
+    {
         static const uint8_t bdaddr_y1[6]   = { 0x59, 0x31, 0x72, 0x65, 0x46, 0x00 }; /* 00:46:65:72:31:59 */
         static const uint8_t radio_6572[6]  = { 0x07, 0x80, 0x00, 0x06, 0x05, 0x07 };
         static const uint8_t txpwr_6572[3]  = { 0xFF, 0xFF, 0xFF };
         static const uint8_t sleep_6572[7]  = { 0x03, 0x40, 0x1F, 0x40, 0x1F, 0x00, 0x04 };
 
         run_cmd_sync(0xFC1A, bdaddr_y1,  6); /* GORMcmd_HCC_Set_Local_BD_Addr */
-        run_cmd_sync(0xFC79, radio_6572, 6); /* GORMcmd_HCC_Set_Radio */
+        run_cmd_sync(0xFC79, radio_6572, 6); /* GORMcmd_HCC_Set_Radio (+7 dBm TX power) */
         run_cmd_sync(0xFC93, txpwr_6572, 3); /* GORMcmd_HCC_Set_TX_Power_Offset */
         run_cmd_sync(0xFC7A, sleep_6572, 7); /* GORMcmd_HCC_Set_Sleep_Timeout */
     }
@@ -4725,7 +4810,7 @@ static void *bt_worker_thread(void *arg)
                     pending_override_connect = true;
                     if (pending_override_ms == 0) {
                         pending_override_ms = bt_monotonic_ms();
-                        hci_send_cmd(0x0408, NULL, 0); /* HCI_Create_Connection_Cancel */
+                        hci_send_cmd(0x0408, acl_connect_bdaddr, 6); /* HCI_Create_Connection_Cancel */
                         bt_log("Cancelling current connection attempt for selected Bluetooth device\n");
                     }
                 }
@@ -4742,7 +4827,11 @@ static void *bt_worker_thread(void *arg)
                 ble_scanning = false;
                 usleep(30000);
             }
-            resolving_names = false;
+            if (resolving_names) {
+                hci_send_cmd(0x041A, resolving_name_bdaddr, 6); /* HCI_Remote_Name_Request_Cancel */
+                resolving_names = false;
+                usleep(40000);
+            }
             bt_state = INNI_BT_STATE_CONNECTING;
             avdtp_initiator = !bt_receiver_mode;
 
@@ -4854,7 +4943,11 @@ static void *bt_worker_thread(void *arg)
             !req_connect && !req_scan && !resolving_names) {
             uint32_t now_ms = bt_monotonic_ms();
             if (cid_avdtp_sig_remote == 0 && !avdtp_sig_conn_requested &&
-                acl_connect_ms != 0 && now_ms - acl_connect_ms >= 600) {
+                acl_connect_ms != 0 &&
+                ((!acl_auth_pending && !acl_enc_pending && now_ms - acl_connect_ms >= 600) ||
+                 (now_ms - acl_connect_ms >= 5000))) {
+                acl_auth_pending = false;
+                acl_enc_pending = false;
                 avdtp_sig_conn_requested = true;
                 avdtp_initiator = true;
                 l2cap_send_conn_req(PSM_AVDTP, CID_AVDTP_SIG_LOCAL);

@@ -775,6 +775,8 @@ static void *audio_output_worker(void *arg)
         int vol = 70;
         size_t got = 0;
         bool rx_mode = false;
+        bool bt_hold = (inni_bt_get_state() == INNI_BT_STATE_CONNECTING ||
+                        (inni_bt_is_connected() && !inni_bt_a2dp_is_streaming()));
 
         pthread_mutex_lock(&g_out_mtx);
         rx_mode = g_rx_active;
@@ -782,7 +784,7 @@ static void *audio_output_worker(void *arg)
         drain_eof = g_out_drain_eof;
         sr = g_out_sr;
         vol = g_out_vol;
-        if (playing) {
+        if (playing && (!bt_hold || rx_mode)) {
             size_t avail = (g_out_wr - g_out_rd) & PCM_OUT_MASK;
             if (avail > 0) {
                 size_t want = avail < 4096 ? avail : 4096;
@@ -803,6 +805,21 @@ static void *audio_output_worker(void *arg)
             }
         }
         pthread_mutex_unlock(&g_out_mtx);
+
+        if (playing && bt_hold && !rx_mode) {
+            g_bt_pace_ns = 0;
+            if (inni_audio_is_open()) {
+                inni_audio_set_dma_running(false);
+                inni_audio_close();
+                wired_sr = 0;
+                pthread_mutex_lock(&g_out_mtx);
+                g_out_hw_open = false;
+                pthread_cond_broadcast(&g_out_cond);
+                pthread_mutex_unlock(&g_out_mtx);
+            }
+            usleep(20000);
+            continue;
+        }
 
         if (!playing || got == 0) {
             if (!playing) {
@@ -893,7 +910,10 @@ static void *audio_output_worker(void *arg)
                 inni_audio_set_sample_rate(sr);
                 wired_sr = sr;
             }
-            inni_audio_write_pcm(chunk, got * 4);
+            if (inni_audio_is_open())
+                inni_audio_write_pcm(chunk, got * 4);
+            else
+                usleep(20000);
         }
     }
 

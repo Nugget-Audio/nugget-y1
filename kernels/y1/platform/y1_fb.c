@@ -500,9 +500,14 @@ static void y1_dsi_set_pcw(u32 pcw)
 
 static void y1_dsi_restore_defaults(void)
 {
+	u32 orig_pcw = (g_orig_pll_con2 >> 24) & 0x7FU;
 	y1_dsi_set_vfp(g_orig_vfp);
 	y1_dsi_set_hfp(g_orig_hfp);
-	y1_dsi_set_pcw((g_orig_pll_con2 >> 24) & 0x7FU);
+	if (g_mipi_tx_base) {
+		u32 cur_pcw = (readl(g_mipi_tx_base + REG_PLL_CON2) >> 24) & 0x7FU;
+		if (cur_pcw != orig_pcw)
+			y1_dsi_set_pcw(orig_pcw);
+	}
 }
 
 static void y1_dsi_apply_target_hz(u32 target_hz)
@@ -522,23 +527,31 @@ static void y1_dsi_apply_target_hz(u32 target_hz)
 		target_hz = 60U;
 
 	if (target_hz == g_base_hz) {
-		y1_dsi_restore_defaults();
+		y1_dsi_set_vfp(g_orig_vfp);
+		y1_dsi_set_hfp(g_orig_hfp);
 		return;
 	}
 	if (target_hz > g_base_hz) {
-		u32 new_pcw = (orig_pcw * target_hz + (g_base_hz / 2U)) / g_base_hz;
-		if (new_pcw > 127U)
-			new_pcw = 127U;
-		y1_dsi_set_vfp(g_orig_vfp);
+		/* Never touch REG_PLL_CON2 (PCW) live while MIPI DSI video is
+		 * streaming: relocking the MIPI TX PLL blanks the panel for a
+		 * split second. Instead, raise refresh rate glitch-free by
+		 * trimming VFP down to a safe floor (16 lines). */
+		u32 fixed_lines = g_orig_vsa + g_orig_vbp + g_orig_vact;
+		u32 want_lines = (u32)div_u64((u64)orig_lines * g_base_hz, target_hz);
+		u32 min_vfp = min_t(u32, g_orig_vfp, 16U);
+		u32 new_vfp = (want_lines > fixed_lines) ? (want_lines - fixed_lines) : min_vfp;
+		if (new_vfp < min_vfp)
+			new_vfp = min_vfp;
+		if (new_vfp > g_orig_vfp)
+			new_vfp = g_orig_vfp;
 		y1_dsi_set_hfp(g_orig_hfp);
-		y1_dsi_set_pcw(new_pcw);
+		y1_dsi_set_vfp(new_vfp);
 		return;
 	}
 
 	/* Lower than baseline (30..42 Hz): keep native PLL & active line timing
 	 * intact by stretching VFP first (up to 127), then gentle HFP extension
 	 * (capped at orig_hfp + 512) so TFT scanlines never flicker or tear. */
-	y1_dsi_set_pcw(orig_pcw);
 	{
 		u32 want_lines = (u32)div_u64((u64)orig_lines * g_base_hz, target_hz);
 		u32 extra_v = (want_lines > orig_lines) ? (want_lines - orig_lines) : 0;

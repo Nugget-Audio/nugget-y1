@@ -710,6 +710,27 @@ static int probe(struct platform_device *pdev)
 	c->bt_factory[3] = 0x59;
 	c->bt_factory[4] = 0x31;
 	c->bt_factory[5] = 0x02;
+	/* MT6572/MT6627 stock GORM radio/sleep/TX-power-offset defaults:
+	 * +12 (0xFC79 Set_Radio): init_pwr=0x07 (+7 dBm), max_pwr=0x07 (+7 dBm)
+	 * +18 (0xFC7A Set_Sleep_Timeout): standard MT6572 sleep parameters
+	 * +27 (0xFC93 Set_TX_Power_Offset): {0xFF, 0xFF, 0xFF}
+	 * Leaving these zeroed programs 0 dBm max TX power into the BT radio! */
+	c->bt_factory[12] = 0x07;
+	c->bt_factory[13] = 0x80;
+	c->bt_factory[14] = 0x00;
+	c->bt_factory[15] = 0x06;
+	c->bt_factory[16] = 0x05;
+	c->bt_factory[17] = 0x07;
+	c->bt_factory[18] = 0x03;
+	c->bt_factory[19] = 0x40;
+	c->bt_factory[20] = 0x1F;
+	c->bt_factory[21] = 0x40;
+	c->bt_factory[22] = 0x1F;
+	c->bt_factory[23] = 0x00;
+	c->bt_factory[24] = 0x04;
+	c->bt_factory[27] = 0xFF;
+	c->bt_factory[28] = 0xFF;
+	c->bt_factory[29] = 0xFF;
 	c->factory_ready = true;
 	c->activated = false;
 
