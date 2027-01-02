@@ -69,6 +69,9 @@ struct y2_charger {
 	enum y2_source_type source;
 	int sense_drop_uv, sense_offset_uv, boot_ocv_uv;
 	bool sense_offset_valid;
+	int soc_pct, smooth_ocv_uv;
+	u64 last_soc_sample_ms, last_soc_step_ms;
+	bool soc_valid, soc_was_active;
 	int uv, baton_raw, isense_raw, die_mc, input_ua, sample_error, stop_error, last_error;
 	int status, behaviour;
 	bool active, paused, stopping, online, present, awake, irq_wake;
@@ -403,20 +406,120 @@ inhibit:
 		c->behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO ?
 		POWER_SUPPLY_STATUS_FULL : POWER_SUPPLY_STATUS_NOT_CHARGING;
 }
+/* Calibrated MT6323 25 C Li-Po OCV-to-SOC table (5% steps, 100% at 4100 mV rest) */
+static int y2_ocv_uv_to_pct(int uv)
+{
+	static const struct { int uv; int pct; } lut[] = {
+		{ 4100000, 100 }, { 4079000, 95 }, { 4032000, 90 }, { 3981000, 85 },
+		{ 3943000, 80 },  { 3905000, 75 }, { 3871000, 70 }, { 3842000, 65 },
+		{ 3820000, 60 },  { 3806000, 55 }, { 3779000, 50 }, { 3755000, 45 },
+		{ 3711000, 40 },  { 3674000, 35 }, { 3647000, 30 }, { 3622000, 25 },
+		{ 3590000, 20 },  { 3557000, 15 }, { 3514000, 10 }, { 3471000, 5 },
+		{ 3400000, 0 },
+	};
+	unsigned int i;
+
+	if (uv >= lut[0].uv)
+		return 100;
+	for (i = 0; i < ARRAY_SIZE(lut) - 1; i++) {
+		if (uv >= lut[i + 1].uv) {
+			int dv = lut[i].uv - lut[i + 1].uv;
+			int dp = lut[i].pct - lut[i + 1].pct;
+			return lut[i + 1].pct + ((uv - lut[i + 1].uv) * dp + dv / 2) / dv;
+		}
+	}
+	return 0;
+}
+
+static void y2_update_soc(struct y2_charger *c)
+{
+	u64 now_ms = ktime_to_ms(ktime_get_boottime());
+	int ir_comp_uv = 0;
+	int ocv_uv;
+	int target_pct;
+	bool full = c->cycle.hold && c->cycle.full && !c->fault;
+
+	if (c->sample_error || c->uv <= 0)
+		return;
+
+	if (c->active) {
+		int i_ua = c->sense_offset_valid ?
+			y2_isense_current_ua(c->sense_drop_uv, c->sense_offset_uv) :
+			(int)(c->charge_ua / 2);
+		/* R_bat ~ 200 mOhm: IR drop = I_chg * 0.2 Ohm = i_ua / 5 */
+		ir_comp_uv = clamp(i_ua / 5, 0, 200000);
+	}
+	ocv_uv = c->uv - ir_comp_uv;
+
+	if (!c->soc_valid) {
+		int init_uv = (c->boot_ocv_uv > 0 && abs(c->boot_ocv_uv - ocv_uv) <= 250000) ?
+			c->boot_ocv_uv : ocv_uv;
+		c->smooth_ocv_uv = init_uv;
+		c->soc_pct = full ? 100 : y2_ocv_uv_to_pct(init_uv);
+		c->last_soc_sample_ms = now_ms;
+		c->last_soc_step_ms = now_ms;
+		c->soc_was_active = c->active;
+		c->soc_valid = true;
+		return;
+	}
+
+	if (c->active != c->soc_was_active) {
+		c->smooth_ocv_uv = (c->smooth_ocv_uv + ocv_uv) / 2;
+		c->soc_was_active = c->active;
+	} else {
+		u32 dt_ms = (now_ms > c->last_soc_sample_ms)
+			    ? (u32)min_t(u64, now_ms - c->last_soc_sample_ms, 300000ULL)
+			    : 1000U;
+		int dt_s = clamp((int)((dt_ms + 500U) / 1000U), 1, 300);
+		int diff_mv = (ocv_uv - c->smooth_ocv_uv) / 1000;
+		c->smooth_ocv_uv += ((diff_mv * dt_s) / (30 + dt_s)) * 1000;
+	}
+	c->last_soc_sample_ms = now_ms;
+
+	if (full) {
+		c->soc_pct = 100;
+		c->last_soc_step_ms = now_ms;
+		return;
+	}
+
+	target_pct = y2_ocv_uv_to_pct(c->smooth_ocv_uv);
+	if (now_ms - c->last_soc_step_ms < 45000ULL)
+		return;
+
+	{
+		u32 elapsed = (u32)min_t(u64, now_ms - c->last_soc_step_ms, 45000ULL * 15ULL);
+		int max_steps = clamp((int)(elapsed / 45000U), 1, 15);
+		if (c->active) {
+			if (target_pct > c->soc_pct && c->soc_pct < 99) {
+				int delta = min(target_pct - c->soc_pct, max_steps);
+				c->soc_pct = min(99, c->soc_pct + delta);
+				c->last_soc_step_ms = now_ms;
+			}
+		} else if (!c->online) {
+			if (target_pct < c->soc_pct && c->soc_pct > 0) {
+				int delta = min(c->soc_pct - target_pct, max_steps);
+				c->soc_pct = max(0, c->soc_pct - delta);
+				c->last_soc_step_ms = now_ms;
+			}
+		}
+	}
+}
+
 static void y2_charger_poll(struct work_struct *work)
 {
 	struct y2_charger *c = container_of(to_delayed_work(work), struct y2_charger, work);
 	unsigned old_fault;
-	int old_status;
+	int old_status, old_soc;
 	bool old_online;
 	enum y2_source_type old_source;
 
 	mutex_lock(&c->lock);
 	if (c->paused || c->stopping) goto out;
-	old_fault = c->fault; old_status = c->status;
+	old_fault = c->fault; old_status = c->status; old_soc = c->soc_pct;
 	old_online = c->online; old_source = c->source;
 	y2_charger_run(c);
-	if (old_fault != c->fault || old_status != c->status ||
+	y2_update_soc(c);
+	if (old_fault != c->fault || old_status != c->status || old_soc != c->soc_pct ||
 	    ktime_get_boottime_seconds() >= c->report_at) {
 		/* Bounded production history survives offline-to-normal handover.
 		 * No console connection is needed to qualify the earlier charge trend. */
@@ -454,6 +557,7 @@ static int y2_charger_input_changed(struct notifier_block *nb, unsigned long eve
 
 static enum power_supply_property y2_bat_props[] = {
 	POWER_SUPPLY_PROP_PRESENT, POWER_SUPPLY_PROP_STATUS, POWER_SUPPLY_PROP_HEALTH,
+	POWER_SUPPLY_PROP_CAPACITY,
 	POWER_SUPPLY_PROP_VOLTAGE_NOW, POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX, POWER_SUPPLY_PROP_VOLTAGE_OCV,
@@ -486,6 +590,19 @@ static int y2_bat_get(struct power_supply *psy, enum power_supply_property p,
 			c->thermal_level >= Y2_THERMAL_LEVELS ? POWER_SUPPLY_HEALTH_OVERHEAT :
 			POWER_SUPPLY_HEALTH_UNKNOWN;
 		/* Unknown includes unmeasured pack temperature; never claim Good. */
+		break;
+	case POWER_SUPPLY_PROP_CAPACITY:
+		if (c->soc_valid) {
+			v->intval = c->soc_pct;
+		} else if (c->boot_ocv_uv > 0) {
+			v->intval = y2_ocv_uv_to_pct(c->boot_ocv_uv);
+		} else {
+			ret = iio_read_channel_raw(c->battery, &raw);
+			if (ret >= 0) {
+				v->intval = y2_ocv_uv_to_pct(y2_battery_uv(raw));
+				ret = 0;
+			}
+		}
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
 		ret = iio_read_channel_raw(c->battery, &raw);

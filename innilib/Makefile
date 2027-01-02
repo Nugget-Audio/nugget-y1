@@ -73,7 +73,7 @@ $(COMPAT_SO): $(SHARED_LIB)
 	cp -f $< $@
 
 examples: $(STATIC_LIB)
-	$(CC) $(CFLAGS) examples/hello_inni.c $(STATIC_LIB) -lm -o $(BUILD_DIR)/hello_inni
+	$(CC) $(CFLAGS) examples/hello_inni.c $(STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/hello_inni
 	$(STRIP) $(BUILD_DIR)/hello_inni
 
 clean:

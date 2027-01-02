@@ -86,7 +86,7 @@ Innioasis Y1 Modular Build System (liby1 Hardware Layer + Linux Boot + Rockbox)
 
 Options:
   --gui, --tui, --menu, menuconfig   Launch the interactive Terminal GUI configurator
-  --dist                             Build & assemble release distribution into dist/ (uses dist.conf)
+  --dist                             Build & assemble release distribution into dist/ (uses dist.conf, builds InniLib SDK)
   --dist-iuce                        Same as --dist, plus package dist/rom.zip for Innioasis Updater CE
   --dist-config                      Interactively configure & save dist.conf without building
   --dist-conf <path>                 Use a custom dist configuration file instead of dist.conf
@@ -122,7 +122,7 @@ Options:
   --no-modules                       Skip building/staging Nugget Modules
   --clean                            Force clean rebuild of C/C++ targets
   --no-sdcard                        Skip packaging SD card zip
-  --no-sdk                           Exclude liby1-sdk.zip from dist/
+  --no-sdk                           Exclude InniLib SDK archives (innilib-sdk.zip / liby1-sdk.zip) from dist/
   --no-logo                          Exclude logo.bin from dist/
   --no-sha256                        Skip generating dist/sha256sums.txt
   --default-player <name>            Set default_player (rockbox, meui, pear, mylunch, configapp)
@@ -663,7 +663,7 @@ configure_dist_interactive() {
     prompt_toggle "Package dist/rom.zip (Innioasis Updater CE)" BUILD_DIST_IUCE
     read -r -p "  Target devices (space-separated, e.g. 'y1' or 'y1 y2') [${DIST_DEVICES}]: " _devs
     [[ -n "$_devs" ]] && DIST_DEVICES="$_devs"
-    prompt_toggle "Include liby1-sdk.zip in dist/" DIST_INCLUDE_SDK
+    prompt_toggle "Include InniLib SDK archives (innilib-sdk.zip / liby1-sdk.zip) in dist/" DIST_INCLUDE_SDK
     prompt_toggle "Include logo.bin in dist/" DIST_INCLUDE_LOGO
     prompt_toggle "Generate dist/sha256sums.txt" DIST_SHA256
 
@@ -690,6 +690,10 @@ if [[ "$CONFIGURE_DIST_ONLY" -eq 1 ]]; then
 fi
 
 if [[ "${BUILD_DIST:-0}" -eq 1 ]]; then
+    if [[ "$DIST_INCLUDE_SDK" -eq 1 && "$BUILD_LIBY1" -eq 0 ]]; then
+        echo "[*] InniLib SDK is enabled for --dist; enabling BUILD_LIBY1."
+        BUILD_LIBY1=1
+    fi
     print_dist_summary
     if [[ -t 0 && "$DIST_AUTO_YES" -eq 0 ]]; then
         read -rp "Use this configuration? [Y/n/e(dit)]: " _dist_ans
@@ -790,6 +794,13 @@ if [[ "$BUILD_LIBY1" -eq 1 ]]; then
     make -C "$SCRIPT_DIR/liby1" \
         DEVICE="$DEVICE" \
         CROSS_COMPILE="$CROSS_COMPILE"
+    if [[ "${BUILD_DIST:-0}" -eq 1 && "${DIST_INCLUDE_SDK:-1}" -eq 1 ]]; then
+        echo "[1/6] Building InniLib SDK example (hello_inni)..."
+        make -C "$SCRIPT_DIR/innilib" \
+            DEVICE="$DEVICE" \
+            CROSS_COMPILE="$CROSS_COMPILE" \
+            examples
+    fi
 else
     echo "[1/6] Skipping InniLib build (BUILD_LIBY1=0)."
 fi
@@ -855,6 +866,7 @@ EOF_VER
         -DNUGGET_BUILD_DATE="\"$NUGGET_BUILD_DATE\"" \
         -DNUGGET_GIT_REV="\"$NUGGET_GIT_REV\"" \
         "$SCRIPT_DIR/initramfs/init.c" \
+        -lm \
         -o "$ROOTFS_DIR/init" &
     INIT_PID=$!
 
@@ -1037,8 +1049,10 @@ for c in candidates:
 
         mkdir -p "$ROOTFS_DIR/lib/modules" "$ROOTFS_DIR/etc/firmware"
 
+        # Legacy 3.4 kernel modules are not used by the Nugget 6.18 kernel,
+        # which has built-in connectivity and CONFIG_MODULES=n on Y1.
         for file in mtk_stp_wmt.ko mtk_stp_bt.ko; do
-            if [[ -f "$SCRIPT_DIR/bt_blobs/$file" ]]; then
+            if [[ "${USE_NUGGET_KERNEL:-1}" -eq 0 && -f "$SCRIPT_DIR/bt_blobs/$file" ]]; then
                 cp "$SCRIPT_DIR/bt_blobs/$file" "$ROOTFS_DIR/lib/modules/"
             fi
         done
@@ -1321,6 +1335,21 @@ EOF_SD_VER
         fi
     fi
 
+    # Stage CONN/FM firmware at the path used by the Nugget 6.18 kernel
+    # (firmware_class.path=/mnt/sdcard/.system/firmware -> mediatek/<soc>/).
+    if [[ "${USE_NUGGET_KERNEL:-1}" -eq 1 ]]; then
+        FW_SOC="$(printf '%s' "${SOC:-MT6572}" | tr 'A-Z' 'a-z')"
+        FW_STAGE="$SD_STAGE/.system/firmware/mediatek/$FW_SOC"
+        mkdir -p "$FW_STAGE"
+        for fw_dir in "$SCRIPT_DIR/bt_blobs" "$ROOTFS_DIR/etc/firmware"; do
+            [[ -d "$fw_dir" ]] || continue
+            while IFS= read -r -d '' fw_file; do
+                cp -f "$fw_file" "$FW_STAGE/" 2>/dev/null || true
+            done < <(find "$fw_dir" -maxdepth 2 -type f \
+                \( -name '*.bin' -o -name '*.cfg' -o -name '*.img' -o -name 'WIFI_RAM_CODE_*' \) -print0)
+        done
+    fi
+
     _j="${JOBS:-0}"
     if [[ "$_j" -le 0 ]] 2>/dev/null; then _j="$(nproc)"; fi
     _clean=""
@@ -1490,22 +1519,29 @@ fi
 if [[ "$BUILD_BOOTIMG" -eq 1 ]]; then
     echo "[6/6] Packaging boot image..."
 
-    if [[ -f "$SCRIPT_DIR/kernel_mods/ipod_vpd.c" ]]; then
-        mkdir -p "$ROOTFS_DIR/lib/modules"
-        "${CC[@]}" -O2 -Wall -Wextra -marm -march=armv7-a -mfloat-abi=soft \
-            -fno-stack-protector -fno-pic -mlong-calls -ffreestanding -nostdlib \
-            -c "$SCRIPT_DIR/kernel_mods/ipod_vpd.c" \
-            -o "$ROOTFS_DIR/lib/modules/ipod_vpd.ko"
-    fi
-    for kmod in nugget_wheel_fw nugget_wheel_pads nugget_cntvct nugget_raw_gadget nugget_refresh; do
-        if [[ -f "$SCRIPT_DIR/kernel_mods/${kmod}.c" ]]; then
+    if [[ "${USE_NUGGET_KERNEL:-1}" -eq 0 ]]; then
+        # Legacy stock Android 3.4 kernel modules (vermagic 3.4.5).
+        if [[ -f "$SCRIPT_DIR/kernel_mods/ipod_vpd.c" ]]; then
             mkdir -p "$ROOTFS_DIR/lib/modules"
             "${CC[@]}" -O2 -Wall -Wextra -marm -march=armv7-a -mfloat-abi=soft \
                 -fno-stack-protector -fno-pic -mlong-calls -ffreestanding -nostdlib \
-                -c "$SCRIPT_DIR/kernel_mods/${kmod}.c" \
-                -o "$ROOTFS_DIR/lib/modules/${kmod}.ko"
+                -c "$SCRIPT_DIR/kernel_mods/ipod_vpd.c" \
+                -o "$ROOTFS_DIR/lib/modules/ipod_vpd.ko"
         fi
-    done
+        for kmod in nugget_wheel_fw nugget_wheel_pads nugget_cntvct nugget_raw_gadget nugget_refresh; do
+            if [[ -f "$SCRIPT_DIR/kernel_mods/${kmod}.c" ]]; then
+                mkdir -p "$ROOTFS_DIR/lib/modules"
+                "${CC[@]}" -O2 -Wall -Wextra -marm -march=armv7-a -mfloat-abi=soft \
+                    -fno-stack-protector -fno-pic -mlong-calls -ffreestanding -nostdlib \
+                    -c "$SCRIPT_DIR/kernel_mods/${kmod}.c" \
+                    -o "$ROOTFS_DIR/lib/modules/${kmod}.ko"
+            fi
+        done
+    else
+        # Nugget 6.18 provides these interfaces built-in (Y1 has CONFIG_MODULES=n).
+        # Remove stale 3.4 modules so they are not packed into the 6.18 initramfs.
+        rm -f "$ROOTFS_DIR/lib/modules/"*.ko 2>/dev/null || true
+    fi
 
     python3 "$SCRIPT_DIR/tools/build_initramfs.py" \
         "$ROOTFS_DIR" \
@@ -1641,6 +1677,27 @@ echo "=========================================================="
 
 if [[ "${BUILD_DIST:-0}" -eq 1 ]]; then
     echo
+
+    # Build a device's Nugget 6.18 kernel with the current initramfs and set
+    # NUGGET_KERNEL_BOOT_IMG to the resulting boot image path.
+    build_nugget_kernel_for_device() {
+        local dev="$1"
+        local dev_conf="$SCRIPT_DIR/devices/${dev}/device.conf"
+        local dev_boot_img="boot_nugget_${dev}.img"
+        local dev_kernel_name="nugget-${dev}"
+        if [[ -f "$dev_conf" ]]; then
+            dev_boot_img="$(unset BOOT_IMG; source "$dev_conf" >/dev/null 2>&1; printf '%s' "${BOOT_IMG:-boot_nugget_${dev}.img}")"
+            dev_kernel_name="$(unset KERNEL_NAME; source "$dev_conf" >/dev/null 2>&1; printf '%s' "${KERNEL_NAME:-nugget-${dev}}")"
+        fi
+        echo "[*] Building Nugget kernel for ${dev} (${dev_kernel_name}) with embedded initramfs..."
+        CROSS_COMPILE="$CROSS_COMPILE" JOBS="$JOBS" \
+            bash "$SCRIPT_DIR/kernels/build_kernel.sh" \
+            --device "$dev" \
+            --nugget-trim \
+            --initramfs "$SCRIPT_DIR/ramdisk_nugget.img"
+        NUGGET_KERNEL_BOOT_IMG="$SCRIPT_DIR/kernels/out/${dev}/${dev_boot_img}"
+    }
+
     bash "$SCRIPT_DIR/tools/make_dist.sh"
     read -r -a _dist_dev_list <<< "${DIST_DEVICES:-y1}"
     if [[ "${#_dist_dev_list[@]}" -gt 1 || "${_dist_dev_list[0]}" != "y1" ]]; then
@@ -1659,6 +1716,21 @@ if [[ "${BUILD_DIST:-0}" -eq 1 ]]; then
             mkdir -p "$SCRIPT_DIR/dist/$dev"
             case "$dev" in
                 y1)
+                    if [[ "$DEVICE" != "y1" && "${BUILD_BOOTIMG:-1}" -eq 1 && "${USE_NUGGET_KERNEL:-1}" -eq 1 \
+                          && -f "$SCRIPT_DIR/kernels/build_kernel.sh" && -s "$SCRIPT_DIR/ramdisk_nugget.img" ]]; then
+                        build_nugget_kernel_for_device y1
+                        Y1_BOOT_IMG="$NUGGET_KERNEL_BOOT_IMG"
+                        cp -f "$Y1_BOOT_IMG" "$_y1_tmp/boot_nugget.img"
+                        cp -f "$Y1_BOOT_IMG" "$_y1_tmp/boot_nugget_y1.img"
+                        if [[ "${BUILD_DIST_IUCE:-0}" -eq 1 && -f "$_y1_tmp/rom.zip" ]]; then
+                            Y1_ROM_STAGE="$(mktemp -d)"
+                            (cd "$Y1_ROM_STAGE" && unzip -q "$_y1_tmp/rom.zip")
+                            cp -f "$Y1_BOOT_IMG" "$Y1_ROM_STAGE/boot.img"
+                            rm -f "$_y1_tmp/rom.zip"
+                            (cd "$Y1_ROM_STAGE" && zip -q -r "$_y1_tmp/rom.zip" .)
+                            rm -rf "$Y1_ROM_STAGE"
+                        fi
+                    fi
                     cp -a "$_y1_tmp"/. "$SCRIPT_DIR/dist/y1/" 2>/dev/null || true
                     echo "[+] Packaged Y1 distribution in dist/y1/"
                     ;;
@@ -1686,11 +1758,22 @@ if [[ "${BUILD_DIST:-0}" -eq 1 ]]; then
                         echo "[+] Created Y2 Rockbox package: $SCRIPT_DIR/dist/y2/rockbox_pkg.zip"
                     fi
                     Y2_BOOT_IMG="$SCRIPT_DIR/kernels/out/y2/boot_nugget_y2.img"
+                    if [[ "$DEVICE" != "y2" && "${BUILD_BOOTIMG:-1}" -eq 1 && "${USE_NUGGET_KERNEL:-1}" -eq 1 \
+                          && -f "$SCRIPT_DIR/kernels/build_kernel.sh" && -s "$SCRIPT_DIR/ramdisk_nugget.img" ]]; then
+                        build_nugget_kernel_for_device y2
+                        Y2_BOOT_IMG="$NUGGET_KERNEL_BOOT_IMG"
+                    fi
                     if [[ -f "$Y2_BOOT_IMG" ]]; then
                         cp -f "$Y2_BOOT_IMG" "$SCRIPT_DIR/dist/y2/boot_nugget_y2.img"
                     else
                         echo "[!] Y2 boot image not found: $Y2_BOOT_IMG"
                     fi
+                    # InniLib SDK is device-independent; ship it in dist/y2/ as well.
+                    for _sdk_zip in innilib-sdk.zip liby1-sdk.zip; do
+                        if [[ -f "$_y1_tmp/$_sdk_zip" ]]; then
+                            cp -f "$_y1_tmp/$_sdk_zip" "$SCRIPT_DIR/dist/y2/$_sdk_zip"
+                        fi
+                    done
                     if [[ "${BUILD_DIST_IUCE:-0}" -eq 1 && -d "$Y2_REPACK_DIR" ]]; then
                         if [[ -f "$Y2_BOOT_IMG" ]]; then
                             Y2_PKG_STAGE="$(mktemp -d)"

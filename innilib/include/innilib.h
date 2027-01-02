@@ -401,6 +401,9 @@ void inni_audio_set_hp_analog_gain(int idx_l, int idx_r);
 /** Pause or resume AFE DL1 DMA transfer without powering down the headphone amp. */
 void inni_audio_set_dma_running(bool running);
 
+/** Immediately flush/discard stale queued PCM in the hardware DMA buffer without closing the DAC. */
+void inni_audio_flush(void);
+
 /** Write 16-bit stereo interleaved PCM frames to /dev/eac with 4-byte frame alignment. */
 ssize_t inni_audio_write_pcm(const void *pcm_stereo_s16, size_t bytes);
 
@@ -662,6 +665,7 @@ void inni_bt_disconnect(void);
 void inni_bt_forget_device(const uint8_t bdaddr[6]);
 
 bool inni_bt_a2dp_is_streaming(void);
+void inni_bt_a2dp_request_resume(void);
 uint8_t inni_bt_receiver_get_play_status(void);
 uint32_t inni_bt_receiver_art_generation(void);
 void inni_bt_a2dp_write_pcm(const void *buf, size_t bytes, unsigned long sampr);

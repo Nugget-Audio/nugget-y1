@@ -171,6 +171,8 @@ static volatile bool bt_receiver_mode = false;
 static bool receiver_previous_bt_enabled;
 static volatile enum inni_bt_state bt_state = INNI_BT_STATE_OFF;
 static volatile bool a2dp_streaming = false;
+static volatile bool a2dp_idle_suspended = false;
+static volatile bool a2dp_req_resume = false;
 static int stpbt_fd = -1;
 static pthread_mutex_t stpbt_io_mtx = PTHREAD_MUTEX_INITIALIZER;
 
@@ -1440,6 +1442,8 @@ static void avdtp_reset_stream_state(bool reset_sig)
         l2cap_send_sig(L2CAP_DISCONN_REQ, l2cap_ident++, dreq, 4);
     }
     a2dp_streaming = false;
+    a2dp_idle_suspended = false;
+    a2dp_req_resume = false;
     avdtp_start_sent = false;
     avdtp_start_retries = 0;
     avdtp_start_ms = 0;
@@ -1575,6 +1579,8 @@ static void handle_avdtp_sig_pdu(const uint8_t *pdu, uint16_t len)
                 reinit_a2dp_encoder();
                 avdtp_send_accept(hdr, sig_id, NULL, 0);
                 a2dp_streaming = true;
+                a2dp_idle_suspended = false;
+                a2dp_req_resume = false;
                 avdtp_start_retries = 0;
                 bt_state = INNI_BT_STATE_STREAMING;
                 bt_log("A2DP STREAMING STARTED (remote initiated)\n");
@@ -1712,6 +1718,8 @@ static void handle_avdtp_sig_pdu(const uint8_t *pdu, uint16_t len)
                 }
                 reinit_a2dp_encoder();
                 a2dp_streaming = true;
+                a2dp_idle_suspended = false;
+                a2dp_req_resume = false;
                 avdtp_start_retries = 0;
                 bt_state = INNI_BT_STATE_STREAMING;
                 bt_log("A2DP STREAMING STARTED (local initiated)\n");
@@ -4597,7 +4605,7 @@ static void drain_a2dp_pcm_and_transmit(void)
     size_t framelen = sbc_get_frame_length(&a2dp_sbc);
     uint16_t sbc_mtu = (remote_med_mtu >= 64) ? remote_med_mtu : 672;
     int frames_per_pkt = (framelen > 0 && sbc_mtu > 13) ? (int)((sbc_mtu - 13) / framelen) : 5;
-    if (frames_per_pkt > 5) frames_per_pkt = 5;
+    if (frames_per_pkt > 7) frames_per_pkt = 7;
     if (frames_per_pkt < 1) frames_per_pkt = 1;
 
     size_t samples_per_pkt = samples_per_frame * frames_per_pkt;
@@ -5037,21 +5045,54 @@ static void *bt_worker_thread(void *arg)
                 bt_log("Opening A2DP media channel after remote AVDTP_OPEN\n");
             } else if (avdtp_endpoint_configured && cid_avdtp_med_remote != 0 &&
                        avdtp_med_local_conf_done && avdtp_med_remote_conf_done) {
-                uint32_t retry_interval = (avdtp_start_retries < 3) ? 2000U : 4000U;
-                if (avdtp_start_ms == 0 || now_ms - avdtp_start_ms >= retry_interval) {
-                    avdtp_start_retries++;
+                if (a2dp_req_resume) {
+                    a2dp_req_resume = false;
+                    a2dp_idle_suspended = false;
+                    avdtp_start_retries = 0;
                     avdtp_start_ms = now_ms;
-                    if (avdtp_start_retries >= 6) {
-                        /* Persistent failure to restart on existing media channel
-                         * (e.g. TWS primary/secondary handover): re-discover & re-open. */
-                        bt_log("AVDTP_START stalled after retries; resetting stream for re-negotiation\n");
-                        avdtp_reset_stream_state(false);
-                    } else {
-                        uint8_t start_param[1] = { (uint8_t)(remote_seid << 2) };
-                        avdtp_send_cmd(AVDTP_START, start_param, 1);
-                        bt_log("Retrying AVDTP_START on open media channel\n");
+                    if (in_sniff_mode && acl_handle != 0xFFFF) {
+                        in_sniff_mode = false;
+                        uint8_t exit_sniff[2] = { (uint8_t)(acl_handle & 0xFF), (uint8_t)(acl_handle >> 8) };
+                        hci_send_cmd(0x0804, exit_sniff, 2);
+                    }
+                    uint8_t start_param[1] = { (uint8_t)(remote_seid << 2) };
+                    avdtp_send_cmd(AVDTP_START, start_param, 1);
+                    bt_log("Resuming A2DP stream on demand (AVDTP_START)\n");
+                } else if (!a2dp_idle_suspended) {
+                    uint32_t retry_interval = (avdtp_start_retries < 3) ? 2000U : 4000U;
+                    if (avdtp_start_ms == 0 || now_ms - avdtp_start_ms >= retry_interval) {
+                        avdtp_start_retries++;
+                        avdtp_start_ms = now_ms;
+                        if (avdtp_start_retries >= 6) {
+                            /* Persistent failure to restart on existing media channel
+                             * (e.g. TWS primary/secondary handover): re-discover & re-open. */
+                            bt_log("AVDTP_START stalled after retries; resetting stream for re-negotiation\n");
+                            avdtp_reset_stream_state(false);
+                        } else {
+                            uint8_t start_param[1] = { (uint8_t)(remote_seid << 2) };
+                            avdtp_send_cmd(AVDTP_START, start_param, 1);
+                            bt_log("Retrying AVDTP_START on open media channel\n");
+                        }
                     }
                 }
+            }
+        }
+
+        /* Auto-suspend A2DP after 4s of idle silence in Source mode so the radio
+         * can enter Sniff Mode, STP-PSM can gate BTIF/AP_DMA, and the SoC can sleep. */
+        if (a2dp_streaming && !bt_receiver_mode &&
+            acl_handle != 0xFFFF && cid_avdtp_sig_remote != 0 &&
+            pcm_ring_r == pcm_ring_w) {
+            uint32_t now_ms = bt_monotonic_ms();
+            if (last_pcm_time_ms != 0 && (now_ms - last_pcm_time_ms) >= 4000U) {
+                uint8_t susp_param[1] = { (uint8_t)(remote_seid << 2) };
+                avdtp_send_cmd(AVDTP_SUSPEND, susp_param, 1);
+                a2dp_streaming = false;
+                a2dp_idle_suspended = true;
+                avdtp_start_sent = false;
+                avdtp_start_retries = 0;
+                bt_state = INNI_BT_STATE_CONNECTED;
+                bt_log("A2DP idle for 4s: sent AVDTP_SUSPEND for power saving\n");
             }
         }
 
@@ -5089,14 +5130,14 @@ static void *bt_worker_thread(void *arg)
             !in_sniff_mode && !req_connect && !req_scan && !resolving_names) {
             uint32_t now_ms = bt_monotonic_ms();
             if (sniff_exit_count > 0 && last_sniff_req_ms != 0 &&
-                (now_ms - last_sniff_req_ms) >= 60000 &&
-                (now_ms - last_pcm_time_ms) >= 60000) {
+                (now_ms - last_sniff_req_ms) >= 15000 &&
+                (now_ms - last_pcm_time_ms) >= 15000) {
                 sniff_exit_count = 0;
             }
-            if (sniff_exit_count < 1 &&
-                acl_connect_ms != 0 && (now_ms - acl_connect_ms) >= 30000 &&
-                (now_ms - last_pcm_time_ms) >= 30000 &&
-                (last_sniff_req_ms == 0 || (now_ms - last_sniff_req_ms) >= 30000) &&
+            if (sniff_exit_count < 3 &&
+                acl_connect_ms != 0 && (now_ms - acl_connect_ms) >= 7000 &&
+                (now_ms - last_pcm_time_ms) >= 7000 &&
+                (last_sniff_req_ms == 0 || (now_ms - last_sniff_req_ms) >= 10000) &&
                 pcm_ring_r == pcm_ring_w) {
                 last_sniff_req_ms = now_ms;
                 in_sniff_mode = true;
@@ -5130,10 +5171,9 @@ static void *bt_worker_thread(void *arg)
             } else if (acl_inflight >= acl_max_pkts) {
                 /* Controller credit window full: wake immediately on Number_Of_Completed_Packets POLLIN */
                 timeout_ms = 25;
-            } else if (pcm_ring_r == pcm_ring_w) {
-                timeout_ms = 20;
             } else {
-                timeout_ms = 4;
+                /* Ring empty or waiting for next chunk: inni_bt_a2dp_write_pcm() wakes bt_wake_fd */
+                timeout_ms = 20;
             }
         }
         else if (in_sniff_mode || acl_handle == 0xFFFF)
@@ -5614,11 +5654,27 @@ static int16_t bt_resample_linear(int16_t a, int16_t b, uint32_t fraction)
     return bt_soft_clamp((int16_t)(value / 65536));
 }
 
+void inni_bt_a2dp_request_resume(void)
+{
+    if (!a2dp_streaming && a2dp_idle_suspended &&
+        acl_handle != 0xFFFF && cid_avdtp_med_remote != 0) {
+        a2dp_req_resume = true;
+        bt_wake_worker();
+    }
+}
+
 /* Called from pcm-eac.c worker thread with 16-bit signed stereo PCM */
 void inni_bt_a2dp_write_pcm(const void *buf, size_t bytes, unsigned long sampr)
 {
-    if (!a2dp_streaming || !buf || bytes < 4)
+    if (!buf || bytes < 4)
         return;
+    if (!a2dp_streaming) {
+        if (a2dp_idle_suspended && acl_handle != 0xFFFF && cid_avdtp_med_remote != 0) {
+            a2dp_req_resume = true;
+            bt_wake_worker();
+        }
+        return;
+    }
 
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -5689,7 +5745,11 @@ void inni_bt_a2dp_write_pcm(const void *buf, size_t bytes, unsigned long sampr)
         pcm_resample_phase_fp = pos_fp >= block_end_fp ?
                                 pos_fp - block_end_fp : 0;
     }
+    size_t old_avail = (pcm_ring_w - r) & (PCM_RING_SAMPLES - 1);
+    size_t new_avail = (w - r) & (PCM_RING_SAMPLES - 1);
     pcm_ring_w = w;
+    if (old_avail < 1024 && new_avail >= 512)
+        bt_wake_worker();
 }
 
 size_t inni_bt_a2dp_get_ring_free(void)

@@ -44,22 +44,24 @@
 #define MT6323_CHR_ENGINES     (MT6323_RG_CSDAC_EN | MT6323_RG_CHR_EN)
 
 #define MT6323_AUXADC_BATSNS   0x0714
+#define MT6323_AUXADC_ISENSE   0x0716
+#define MT6323_AUXADC_HW_OCV   0x0724
 #define MT6323_AUXADC_CON11    0x0758
 #define MT6323_AUXADC_RQST0    0x076e
 
 #define Y1_CS_SEL_450MA        0x000c
 #define Y1_CS_SEL_800MA        0x0008
 #define Y1_VBAT_FULL_MV        4180
-#define Y1_OCV_FULL_MV         4110
-#define Y1_VBAT_RECHARGE_MV    4020
+#define Y1_OCV_FULL_MV         4070
+#define Y1_VBAT_RECHARGE_MV    4000
 #define Y1_VBAT_SAFETY_MV      4260
 #define Y1_POLL_MS             2000
 #define Y1_POLL_IDLE_MS        30000
-#define Y1_IR_COMP_450MA_MV    180
+#define Y1_IR_COMP_450MA_MV    90
 
 extern void y1_usb_set_vbus_state(bool online) __weak;
-#define Y1_IR_COMP_800MA_MV    280
-#define Y1_SOC_STEP_MS         60000ULL
+#define Y1_IR_COMP_800MA_MV    160
+#define Y1_SOC_STEP_MS         45000ULL
 #define Y1_FULL_PROBE_MS       30000ULL
 
 struct y1_battery {
@@ -75,15 +77,21 @@ struct y1_battery {
 	bool full_latched;
 	bool awake;
 	bool last_online;
+	bool was_active;
+	bool sense_offset_valid;
 	int last_status;
 	int last_vbat_mv;
+	int last_isense_mv;
+	int sense_offset_mv;
 	int smooth_ocv_mv;
 	int soc_pct;
+	u64 last_sample_ms;
 	u64 last_soc_step_ms;
 	u64 last_full_probe_ms;
 };
 
-static int y1_read_vbat_once_locked(struct y1_battery *b)
+static int y1_read_auxadc_mv_once_locked(struct y1_battery *b,
+					 unsigned int reg, unsigned int ch_bit)
 {
 	unsigned int saved = 0, val = 0;
 	int ret, tries;
@@ -92,11 +100,11 @@ static int y1_read_vbat_once_locked(struct y1_battery *b)
 	if (ret)
 		return -EIO;
 	regmap_update_bits(b->map, MT6323_AUXADC_CON11, BIT(4), BIT(4));
-	regmap_update_bits(b->map, MT6323_AUXADC_RQST0, BIT(7), 0);
-	regmap_update_bits(b->map, MT6323_AUXADC_RQST0, BIT(7), BIT(7));
+	regmap_update_bits(b->map, MT6323_AUXADC_RQST0, ch_bit, 0);
+	regmap_update_bits(b->map, MT6323_AUXADC_RQST0, ch_bit, ch_bit);
 	usleep_range(800, 1200);
 	for (tries = 0; tries < 20; tries++) {
-		ret = regmap_read(b->map, MT6323_AUXADC_BATSNS, &val);
+		ret = regmap_read(b->map, reg, &val);
 		if (!ret && (val & BIT(15)))
 			break;
 		usleep_range(500, 900);
@@ -107,12 +115,25 @@ static int y1_read_vbat_once_locked(struct y1_battery *b)
 	return (int)(((u64)(val & 0x7fff) * 7200ULL) >> 15);
 }
 
+static int y1_read_hw_ocv_mv_locked(struct y1_battery *b)
+{
+	unsigned int val = 0;
+	int mv;
+
+	if (regmap_read(b->map, MT6323_AUXADC_HW_OCV, &val))
+		return 0;
+	if (!(val & BIT(15)))
+		return 0;
+	mv = (int)(((u64)(val & 0x7fff) * 7200ULL) >> 15) + 8;
+	return (mv >= 3000 && mv <= 4400) ? mv : 0;
+}
+
 static int y1_read_vbat_mv_locked(struct y1_battery *b)
 {
 	int sum = 0, good = 0, i;
 
 	for (i = 0; i < 4; i++) {
-		int mv = y1_read_vbat_once_locked(b);
+		int mv = y1_read_auxadc_mv_once_locked(b, MT6323_AUXADC_BATSNS, BIT(7));
 		if (mv >= 2500 && mv <= 4600) {
 			sum += mv;
 			good++;
@@ -124,14 +145,33 @@ static int y1_read_vbat_mv_locked(struct y1_battery *b)
 	return b->last_vbat_mv;
 }
 
+static int y1_read_isense_mv_locked(struct y1_battery *b)
+{
+	int sum = 0, good = 0, i;
+
+	for (i = 0; i < 2; i++) {
+		int mv = y1_read_auxadc_mv_once_locked(b, MT6323_AUXADC_ISENSE, BIT(6));
+		if (mv >= 2500 && mv <= 4800) {
+			sum += mv;
+			good++;
+		}
+	}
+	if (!good)
+		return -EIO;
+	b->last_isense_mv = sum / good;
+	return b->last_isense_mv;
+}
+
+/* Calibrated MT6323 25 C Li-Po OCV-to-SOC table (5% steps, 100% at 4100 mV rest) */
 static int y1_vbat_to_pct(int mv)
 {
 	static const struct { int mv; int pct; } lut[] = {
-		/* Full pack rests near 4.07-4.09 V after charge termination,
-		 * so keep the top plateau at 100% across a reboot. */
-		{ 4070, 100 }, { 4010, 82 }, { 3940, 72 },
-		{ 3870, 60 },  { 3810, 48 }, { 3760, 35 }, { 3710, 22 },
-		{ 3650, 12 },  { 3570, 5 },  { 3400, 0 },
+		{ 4100, 100 }, { 4079, 95 }, { 4032, 90 }, { 3981, 85 },
+		{ 3943, 80 },  { 3905, 75 }, { 3871, 70 }, { 3842, 65 },
+		{ 3820, 60 },  { 3806, 55 }, { 3779, 50 }, { 3755, 45 },
+		{ 3711, 40 },  { 3674, 35 }, { 3647, 30 }, { 3622, 25 },
+		{ 3590, 20 },  { 3557, 15 }, { 3514, 10 }, { 3471, 5 },
+		{ 3400, 0 },
 	};
 	unsigned int i;
 
@@ -141,7 +181,7 @@ static int y1_vbat_to_pct(int mv)
 		if (mv >= lut[i + 1].mv) {
 			int dv = lut[i].mv - lut[i + 1].mv;
 			int dp = lut[i].pct - lut[i + 1].pct;
-			return lut[i + 1].pct + ((mv - lut[i + 1].mv) * dp) / dv;
+			return lut[i + 1].pct + ((mv - lut[i + 1].mv) * dp + dv / 2) / dv;
 		}
 	}
 	return 0;
@@ -149,44 +189,89 @@ static int y1_vbat_to_pct(int mv)
 
 static void y1_update_soc_locked(struct y1_battery *b, int vbat_mv, bool online)
 {
-	int ir_comp = b->active ? (b->fast_charge ? Y1_IR_COMP_800MA_MV : Y1_IR_COMP_450MA_MV) : 0;
-	int ocv_mv = vbat_mv - ir_comp;
+	int isense_mv = online ? y1_read_isense_mv_locked(b) : -EIO;
+	int ir_comp = 0;
+	int ocv_mv;
 	int target_pct;
 	u64 now_ms = ktime_to_ms(ktime_get_boottime());
+
+	if (!online) {
+		b->sense_offset_valid = false;
+	} else if (!b->active && isense_mv > 0) {
+		int drop = isense_mv - vbat_mv;
+		b->sense_offset_mv = b->sense_offset_valid ?
+			(b->sense_offset_mv * 3 + drop) / 4 : drop;
+		b->sense_offset_valid = true;
+	}
+
+	if (b->active) {
+		if (isense_mv > 0) {
+			/* R_sense (~200 mOhm) ~ R_bat (~200 mOhm): net ISENSE-BATSNS
+			 * drop tracks actual CC/CV taper IR drop dynamically. */
+			int net_drop = isense_mv - vbat_mv -
+				       (b->sense_offset_valid ? b->sense_offset_mv : 0);
+			ir_comp = clamp(net_drop, 0, 200);
+		} else {
+			ir_comp = b->fast_charge ? Y1_IR_COMP_800MA_MV : Y1_IR_COMP_450MA_MV;
+		}
+	}
+	ocv_mv = vbat_mv - ir_comp;
 
 	if (b->smooth_ocv_mv <= 0) {
 		b->smooth_ocv_mv = ocv_mv;
 		b->soc_pct = y1_vbat_to_pct(ocv_mv);
+		b->last_sample_ms = now_ms;
 		b->last_soc_step_ms = now_ms;
+		b->was_active = b->active;
 		return;
 	}
 
-	/* Gentle EMA to reject load spikes and plug/unplug transients */
-	b->smooth_ocv_mv = (b->smooth_ocv_mv * 7 + ocv_mv + 4) / 8;
+	/* On charger state transition, blend quickly so charging/discharging offset doesn't linger */
+	if (b->active != b->was_active) {
+		b->smooth_ocv_mv = (b->smooth_ocv_mv + ocv_mv) / 2;
+		b->was_active = b->active;
+	} else {
+		/* Time-aware EMA (tau = 30s) consistent across 2s USB poll, 30s idle poll, and resume */
+		u32 dt_ms = (now_ms > b->last_sample_ms)
+			    ? (u32)min_t(u64, now_ms - b->last_sample_ms, 300000ULL)
+			    : 1000U;
+		int dt_s = clamp((int)((dt_ms + 500U) / 1000U), 1, 300);
+		b->smooth_ocv_mv += ((ocv_mv - b->smooth_ocv_mv) * dt_s) / (30 + dt_s);
+	}
+	b->last_sample_ms = now_ms;
+
 	target_pct = b->full_latched ? 100 : y1_vbat_to_pct(b->smooth_ocv_mv);
 
 	if (now_ms - b->last_soc_step_ms < Y1_SOC_STEP_MS)
 		return;
 
-	if (b->full_latched) {
-		if (b->soc_pct < 100) {
-			b->soc_pct++;
-			b->last_soc_step_ms = now_ms;
-		}
-		return;
-	}
+	{
+		u32 elapsed = (u32)min_t(u64, now_ms - b->last_soc_step_ms,
+					 Y1_SOC_STEP_MS * 15ULL);
+		int max_steps = clamp((int)(elapsed / (u32)Y1_SOC_STEP_MS), 1, 15);
 
-	if (b->active) {
-		/* Monotonic upward only while actively charging */
-		if (target_pct > b->soc_pct && b->soc_pct < 99) {
-			b->soc_pct++;
-			b->last_soc_step_ms = now_ms;
+		if (b->full_latched) {
+			if (b->soc_pct < 100) {
+				b->soc_pct = min(100, b->soc_pct + max_steps);
+				b->last_soc_step_ms = now_ms;
+			}
+			return;
 		}
-	} else if (!online) {
-		/* Monotonic downward only while discharging on battery */
-		if (target_pct < b->soc_pct && b->soc_pct > 0) {
-			b->soc_pct--;
-			b->last_soc_step_ms = now_ms;
+
+		if (b->active) {
+			/* Monotonic upward only while actively charging */
+			if (target_pct > b->soc_pct && b->soc_pct < 99) {
+				int delta = min(target_pct - b->soc_pct, max_steps);
+				b->soc_pct = min(99, b->soc_pct + delta);
+				b->last_soc_step_ms = now_ms;
+			}
+		} else if (!online) {
+			/* Monotonic downward only while discharging on battery */
+			if (target_pct < b->soc_pct && b->soc_pct > 0) {
+				int delta = min(b->soc_pct - target_pct, max_steps);
+				b->soc_pct = max(0, b->soc_pct - delta);
+				b->last_soc_step_ms = now_ms;
+			}
 		}
 	}
 }
@@ -322,6 +407,7 @@ static void y1_charger_step_locked(struct y1_battery *b)
 			full_probe = true;
 			if (rest_mv >= Y1_OCV_FULL_MV) {
 				b->full_latched = true;
+				b->smooth_ocv_mv = rest_mv;
 				b->soc_pct = 100;
 				b->last_soc_step_ms = now_ms;
 				new_status = POWER_SUPPLY_STATUS_FULL;
@@ -329,6 +415,9 @@ static void y1_charger_step_locked(struct y1_battery *b)
 					 "battery full (rest %d mV, soc=100%%)\n",
 					 rest_mv);
 				goto done;
+			} else if (rest_mv > 3000) {
+				/* Feed true zero-charge-current rest reading into OCV filter */
+				b->smooth_ocv_mv = (b->smooth_ocv_mv + rest_mv) / 2;
 			}
 		}
 	}
@@ -530,9 +619,20 @@ static int y1_battery_probe(struct platform_device *pdev)
 		return PTR_ERR(b->usb_psy);
 
 	mutex_lock(&b->lock);
-	/* Ensure charger is off for 10ms on probe so initial OCV reading is unloaded & exact */
+	/* Ensure charger is off for 10ms on probe; prefer MT6323 pre-boot HW OCV latch
+	 * (0x0724) over loaded boot voltage so initial SOC isn't dragged down by boot sag. */
 	y1_charger_stop_locked(b);
 	usleep_range(8000, 12000);
+	{
+		int hw_ocv = y1_read_hw_ocv_mv_locked(b);
+		int live_vbat = y1_read_vbat_mv_locked(b);
+		if (hw_ocv > 0 && abs(hw_ocv - live_vbat) <= 250) {
+			b->smooth_ocv_mv = hw_ocv;
+			b->soc_pct = y1_vbat_to_pct(hw_ocv);
+			b->last_sample_ms = ktime_to_ms(ktime_get_boottime());
+			b->last_soc_step_ms = b->last_sample_ms;
+		}
+	}
 	y1_charger_step_locked(b);
 	mutex_unlock(&b->lock);
 

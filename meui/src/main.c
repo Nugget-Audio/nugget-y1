@@ -1493,14 +1493,12 @@ static void enter_screen_off(void)
     player_get_status(&st);
     bool keep_awake = st.playing || player_is_rx_active() || inni_fm_is_powered();
     if (keep_awake) {
-        /* Keep audio playing smoothly when screen turns off; clamp wired playback to 390MHz single-core */
+        /* Keep audio playing smoothly when screen turns off; clamp CPU to single-core
+         * low OPP for both wired and BT playback (NEON SBC/AAC is tuned for 299MHz). */
         inni_power_set_idle_sleep(false);
         inni_audio_wake_lock(true);
-        bool bt_stream = inni_bt_a2dp_is_streaming();
-        inni_cpu_set_screen_off_clamp(!bt_stream);
+        inni_cpu_set_screen_off_clamp(true);
         invalidate_cpu_cache();
-        if (bt_stream)
-            update_cpu_power_state(false, true);
     } else {
         player_wait_audio_closed(500);
         inni_cpu_set_screen_off_clamp(true);
@@ -5332,7 +5330,7 @@ int main(void)
                              item_pill_any_active() || sw_anim_any_active() || gfx_wallpaper_is_fading() || gfx_marquee_needs_redraw());
 
         bool ui_burst = (!g_screen_off && (anim_pending || (tnow - g_last_activity_ms) < 1200));
-        if (!g_screen_off || (inni_bt_a2dp_is_streaming() && (st.playing || player_is_rx_active())))
+        if (!g_screen_off)
             update_cpu_power_state(ui_burst, inni_bt_a2dp_is_streaming());
 
         static uint64_t last_frame_start_ms = 0;

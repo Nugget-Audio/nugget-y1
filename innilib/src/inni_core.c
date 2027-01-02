@@ -179,20 +179,52 @@ void inni_logf(const char *fmt, ...)
     }
 }
 
+/* Calibrated MT6323 25 C Li-Po OCV-to-SOC fallback (used if capacity sysfs is absent) */
+static int inni_vbat_mv_to_pct(int mv)
+{
+    static const struct { int mv; int pct; } lut[] = {
+        { 4100, 100 }, { 4079, 95 }, { 4032, 90 }, { 3981, 85 },
+        { 3943, 80 },  { 3905, 75 }, { 3871, 70 }, { 3842, 65 },
+        { 3820, 60 },  { 3806, 55 }, { 3779, 50 }, { 3755, 45 },
+        { 3711, 40 },  { 3674, 35 }, { 3647, 30 }, { 3622, 25 },
+        { 3590, 20 },  { 3557, 15 }, { 3514, 10 }, { 3471, 5 },
+        { 3400, 0 },
+    };
+    if (mv >= lut[0].mv)
+        return 100;
+    for (size_t i = 0; i < sizeof(lut) / sizeof(lut[0]) - 1; i++) {
+        if (mv >= lut[i + 1].mv) {
+            int dv = lut[i].mv - lut[i + 1].mv;
+            int dp = lut[i].pct - lut[i + 1].pct;
+            return lut[i + 1].pct + ((mv - lut[i + 1].mv) * dp + dv / 2) / dv;
+        }
+    }
+    return 0;
+}
+
 int inni_battery_percent(void)
 {
     const struct inni_hal_backend *b = inni_backend_get();
     char path[128];
-    int level = 0;
+    int level = -1;
     if (b->battery_dir) {
         snprintf(path, sizeof(path), "%s/capacity", b->battery_dir);
         if (inni_sysfs_read_int(path, &level))
-            return level;
+            return level < 0 ? 0 : (level > 100 ? 100 : level);
     }
     if (inni_sysfs_read_int("/sys/class/power_supply/BAT0/capacity", &level))
-        return level;
-    inni_sysfs_read_int("/sys/class/power_supply/battery/capacity", &level);
-    return level;
+        return level < 0 ? 0 : (level > 100 ? 100 : level);
+    if (inni_sysfs_read_int("/sys/class/power_supply/battery/capacity", &level))
+        return level < 0 ? 0 : (level > 100 ? 100 : level);
+
+    /* Fallback to calibrated voltage-to-SOC curve if kernel lacks capacity node */
+    int mv = inni_battery_voltage_mv();
+    if (mv > 0) {
+        if (inni_battery_is_charging())
+            mv -= 75;
+        return inni_vbat_mv_to_pct(mv);
+    }
+    return 0;
 }
 
 int inni_battery_voltage_mv(void)
@@ -254,6 +286,9 @@ bool inni_battery_is_charging(void)
         snprintf(path, sizeof(path), "%s/status", b->battery_dir);
         if (inni_sysfs_read(path, buf, sizeof(buf)))
             return strncmp(buf, "Charging", 8) == 0;
+    }
+    if (inni_sysfs_read("/sys/class/power_supply/BAT0/status", buf, sizeof(buf))) {
+        return strncmp(buf, "Charging", 8) == 0;
     }
     if (inni_sysfs_read("/sys/class/power_supply/battery/status", buf, sizeof(buf))) {
         return strncmp(buf, "Charging", 8) == 0;

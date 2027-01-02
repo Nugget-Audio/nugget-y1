@@ -187,47 +187,13 @@ static bool ff_track_open(struct ff_track *t, const char *path)
         return true;
     }
 
-    /* Pre-load tracks <= 24 MB into RAM so MicroSD (msdc1) stays asleep
-     * for the entire song during screen-off playback. */
-    struct stat fst;
-    if (stat(path, &fst) == 0 && fst.st_size > 0 &&
-        (uint64_t)fst.st_size <= (uint64_t)MEUI_RAM_TRACK_MAX_BYTES) {
-        FILE *fp = fopen(path, "rb");
-        if (fp) {
-            size_t fsz = (size_t)fst.st_size;
-            uint8_t *buf = malloc(fsz);
-            struct mem_avio *mio = buf ? calloc(1, sizeof(*mio)) : NULL;
-            uint8_t *io_buf = mio ? (uint8_t *)av_malloc(32768) : NULL;
-            if (buf && mio && io_buf && fread(buf, 1, fsz, fp) == fsz) {
-                mio->data = buf;
-                mio->size = fsz;
-                mio->pos = 0;
-                AVIOContext *avio = avio_alloc_context(io_buf, 32768, 0, mio,
-                                                       mem_avio_read, NULL, mem_avio_seek);
-                AVFormatContext *fmt = avio ? avformat_alloc_context() : NULL;
-                if (avio && fmt) {
-                    fmt->pb = avio;
-                    fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
-                    t->mem_io = mio;
-                    t->avio = avio;
-                    t->fmt = fmt;
-                } else {
-                    if (avio) {
-                        av_freep(&avio->buffer);
-                        avio_context_free(&avio);
-                    } else {
-                        av_free(io_buf);
-                    }
-                    free(mio);
-                    free(buf);
-                }
-            } else {
-                if (io_buf) av_free(io_buf);
-                free(mio);
-                free(buf);
-            }
-            fclose(fp);
-        }
+    /* Open directly with bounded probe/analyze limits so track skips start in <50ms
+     * instead of synchronously reading up to 24 MB from MicroSD into RAM. */
+    t->fmt = avformat_alloc_context();
+    if (t->fmt) {
+        t->fmt->probesize = 65536;
+        t->fmt->max_analyze_duration = 500000;
+        t->fmt->flags |= AVFMT_FLAG_FAST_SEEK;
     }
 
     if (avformat_open_input(&t->fmt, path, NULL, NULL) < 0) {
@@ -243,6 +209,10 @@ static bool ff_track_open(struct ff_track *t, const char *path)
     if (si < 0) {
         ff_track_close(t);
         return false;
+    }
+    for (unsigned int i = 0; i < t->fmt->nb_streams; i++) {
+        if ((int)i != si)
+            t->fmt->streams[i]->discard = AVDISCARD_ALL;
     }
     t->stream_idx = si;
     AVStream *st = t->fmt->streams[si];
@@ -556,6 +526,8 @@ static bool            g_out_hw_open = false;
 static bool            g_out_force_close = false;
 static bool            g_rx_active = false;
 static int             g_out_vol = 70;
+static uint32_t        g_out_gen = 0;
+static bool            g_out_hw_flush_req = false;
 
 static int volume_pct_to_active_sw_q12(int vol_pct)
 {
@@ -602,7 +574,7 @@ void player_wait_audio_closed(int timeout_ms)
     pthread_mutex_unlock(&g_out_mtx);
 }
 
-static void out_ring_flush(bool playing, uint32_t sr, int vol)
+static void out_ring_flush_ex(bool playing, uint32_t sr, int vol, bool hw_flush)
 {
     pthread_mutex_lock(&g_out_mtx);
     if (g_rx_active) {
@@ -611,11 +583,33 @@ static void out_ring_flush(bool playing, uint32_t sr, int vol)
     }
     g_out_rd = 0;
     g_out_wr = 0;
+    g_out_gen++;
+    if (hw_flush)
+        g_out_hw_flush_req = true;
     g_out_drain_eof = false;
     g_out_playing = playing;
     if (playing) g_out_force_close = false;
     if (sr > 0) g_out_sr = sr;
     g_out_vol = vol;
+    pthread_cond_broadcast(&g_out_cond);
+    pthread_mutex_unlock(&g_out_mtx);
+}
+
+static void out_ring_flush(bool playing, uint32_t sr, int vol)
+{
+    out_ring_flush_ex(playing, sr, vol, true);
+}
+
+static void out_ring_flush_immediate_skip(void)
+{
+    pthread_mutex_lock(&g_out_mtx);
+    if (!g_rx_active) {
+        g_out_rd = 0;
+        g_out_wr = 0;
+        g_out_gen++;
+        g_out_hw_flush_req = true;
+        g_out_drain_eof = false;
+    }
     pthread_cond_broadcast(&g_out_cond);
     pthread_mutex_unlock(&g_out_mtx);
 }
@@ -742,10 +736,15 @@ static void pace_bt_a2dp_write(const int16_t *pcm, size_t frames, uint32_t sr)
         if (now >= g_bt_pace_ns)
             break;
         if (bt_wait_abort()) return;
-        uint64_t rem_us = (g_bt_pace_ns - now) / 1000ULL;
-        if (rem_us > 20000ULL) rem_us = 20000ULL;
-        if (rem_us < 1000ULL) rem_us = 1000ULL;
-        usleep((useconds_t)rem_us);
+        uint64_t rem_ms = (g_bt_pace_ns - now) / 1000000ULL;
+        if (rem_ms < 2ULL) rem_ms = 2ULL;
+        if (rem_ms > 120ULL) rem_ms = 120ULL;
+        struct timespec ts;
+        add_ms_to_ts(&ts, (int)rem_ms);
+        pthread_mutex_lock(&g_out_mtx);
+        if (g_running && g_out_playing && !g_out_hw_flush_req)
+            pthread_cond_timedwait(&g_out_cond, &g_out_mtx, &ts);
+        pthread_mutex_unlock(&g_out_mtx);
     }
 
     while (g_running && inni_bt_a2dp_is_streaming()) {
@@ -755,8 +754,33 @@ static void pace_bt_a2dp_write(const int16_t *pcm, size_t frames, uint32_t sr)
             return;
         }
         if (bt_wait_abort()) return;
-        usleep(20000);
+        struct timespec ts;
+        add_ms_to_ts(&ts, 40);
+        pthread_mutex_lock(&g_out_mtx);
+        if (g_running && g_out_playing && !g_out_hw_flush_req)
+            pthread_cond_timedwait(&g_out_cond, &g_out_mtx, &ts);
+        pthread_mutex_unlock(&g_out_mtx);
     }
+}
+
+static void write_smooth_fadeout_and_silence(int16_t last_l, int16_t last_r, uint32_t sr)
+{
+    /* 10 ms linear fade-out from last sample to 0 + 30 ms zero silence
+     * so DAC settles cleanly at 0x0000 before DMA stops (eliminates pause pop). */
+    size_t fade_frames = (sr > 0) ? (sr / 100U) : 441U;
+    size_t sil_frames  = (sr > 0) ? ((sr * 3U) / 100U) : 1323U;
+    if (fade_frames > 512) fade_frames = 512;
+    if (sil_frames > 1536) sil_frames = 1536;
+    size_t total = fade_frames + sil_frames;
+    int16_t ramp[2048 * 2];
+    for (size_t i = 0; i < fade_frames; i++) {
+        int32_t num = (int32_t)(fade_frames - 1 - i);
+        int32_t den = (int32_t)fade_frames;
+        ramp[i * 2 + 0] = (int16_t)(((int32_t)last_l * num) / den);
+        ramp[i * 2 + 1] = (int16_t)(((int32_t)last_r * num) / den);
+    }
+    memset(&ramp[fade_frames * 2], 0, sil_frames * 2 * sizeof(int16_t));
+    inni_audio_write_pcm(ramp, total * 4);
 }
 
 static void *audio_output_worker(void *arg)
@@ -766,11 +790,16 @@ static void *audio_output_worker(void *arg)
 
     int16_t chunk[4096 * 2];
     bool dma_active = false;
+    bool hw_dma_running = false;
+    bool need_fade_in = true;
+    int16_t last_l = 0, last_r = 0;
     uint32_t wired_sr = 0;
 
     while (g_running) {
         bool playing = false;
         bool drain_eof = false;
+        bool do_hw_flush = false;
+        uint32_t my_gen = 0;
         uint32_t sr = 44100;
         int vol = 70;
         size_t got = 0;
@@ -782,6 +811,9 @@ static void *audio_output_worker(void *arg)
         rx_mode = g_rx_active;
         playing = g_out_playing;
         drain_eof = g_out_drain_eof;
+        do_hw_flush = g_out_hw_flush_req;
+        g_out_hw_flush_req = false;
+        my_gen = g_out_gen;
         sr = g_out_sr;
         vol = g_out_vol;
         if (playing && (!bt_hold || rx_mode)) {
@@ -806,10 +838,26 @@ static void *audio_output_worker(void *arg)
         }
         pthread_mutex_unlock(&g_out_mtx);
 
+        if (do_hw_flush) {
+            g_bt_pace_ns = 0;
+            last_l = 0;
+            last_r = 0;
+            need_fade_in = true;
+            if (inni_audio_is_open() && !inni_fm_is_powered() && !inni_audio_get_transparency() && !inni_audio_rec_is_active()) {
+                /* Flush stale kernel DMA immediately and pause DMA until new track PCM arrives
+                 * so /dev/eac circular ring never replays old samples during track load. */
+                inni_audio_flush();
+                inni_audio_set_dma_running(false);
+                hw_dma_running = false;
+            }
+        }
+
         if (playing && bt_hold && !rx_mode) {
+            inni_bt_a2dp_request_resume();
             g_bt_pace_ns = 0;
             if (inni_audio_is_open()) {
                 inni_audio_set_dma_running(false);
+                hw_dma_running = false;
                 inni_audio_close();
                 wired_sr = 0;
                 pthread_mutex_lock(&g_out_mtx);
@@ -824,10 +872,15 @@ static void *audio_output_worker(void *arg)
         if (!playing || got == 0) {
             if (!playing) {
                 g_bt_pace_ns = 0;
-                /* Stop ALSA/EAC DMA immediately on pause so the ring buffer never
-                 * loops while keeping the DAC open for 30s to avoid pop/latency. */
-                if (inni_audio_is_open() && !inni_fm_is_powered() && !inni_audio_get_transparency() && !inni_audio_rec_is_active()) {
+                /* Smoothly ramp to zero and pad digital silence BEFORE stopping DMA
+                 * so DAC never sees an abrupt DC step (eliminates pause pop/glitch). */
+                if (hw_dma_running && inni_audio_is_open() && !inni_fm_is_powered() && !inni_audio_get_transparency() && !inni_audio_rec_is_active()) {
+                    write_smooth_fadeout_and_silence(last_l, last_r, wired_sr ? wired_sr : sr);
                     inni_audio_set_dma_running(false);
+                    hw_dma_running = false;
+                    last_l = 0;
+                    last_r = 0;
+                    need_fade_in = true;
                 }
                 /* Keep audio open for 30s after pause to accommodate keyclicks without DAC pop/latency,
                  * unless screen-off idle sleep requested an immediate close (g_out_force_close). */
@@ -845,6 +898,7 @@ static void *audio_output_worker(void *arg)
                 if (still_paused) {
                     if (inni_audio_is_open() && !inni_fm_is_powered() && !inni_audio_get_transparency() && !inni_audio_rec_is_active()) {
                         inni_audio_set_dma_running(false);
+                        hw_dma_running = false;
                         inni_audio_close();
                         wired_sr = 0;
                     }
@@ -866,12 +920,19 @@ static void *audio_output_worker(void *arg)
                 struct timespec ts;
                 add_ms_to_ts(&ts, 20);
                 pthread_mutex_lock(&g_out_mtx);
-                if (g_running && g_out_playing && ((g_out_wr - g_out_rd) & PCM_OUT_MASK) == 0)
+                if (g_running && g_out_playing && !g_out_hw_flush_req && ((g_out_wr - g_out_rd) & PCM_OUT_MASK) == 0)
                     pthread_cond_timedwait(&g_out_cond, &g_out_mtx, &ts);
                 pthread_mutex_unlock(&g_out_mtx);
             }
             continue;
         }
+
+        /* Discard stale in-flight chunk if a track skip/flush occurred after dequeue */
+        pthread_mutex_lock(&g_out_mtx);
+        bool stale = (my_gen != g_out_gen);
+        pthread_mutex_unlock(&g_out_mtx);
+        if (stale)
+            continue;
 
         if (!dma_active) {
             inni_audio_set_deep_idle(rx_mode ? false : true);
@@ -882,6 +943,7 @@ static void *audio_output_worker(void *arg)
         if (!rx_mode && (inni_bt_is_connected() || inni_bt_a2dp_is_streaming())) {
             if (inni_audio_is_open()) {
                 inni_audio_set_dma_running(false);
+                hw_dma_running = false;
                 inni_audio_close();
                 wired_sr = 0;
                 pthread_mutex_lock(&g_out_mtx);
@@ -902,18 +964,42 @@ static void *audio_output_worker(void *arg)
                     apply_hw_volume(vol);
                     wired_sr = sr;
                     inni_audio_set_dma_running(true);
+                    hw_dma_running = true;
+                    need_fade_in = true;
                     pthread_mutex_lock(&g_out_mtx);
                     g_out_hw_open = true;
                     pthread_mutex_unlock(&g_out_mtx);
                 }
-            } else if (wired_sr != sr) {
-                inni_audio_set_sample_rate(sr);
-                wired_sr = sr;
+            } else {
+                if (wired_sr != sr) {
+                    inni_audio_set_sample_rate(sr);
+                    wired_sr = sr;
+                    need_fade_in = true;
+                }
+                if (!hw_dma_running) {
+                    inni_audio_set_dma_running(true);
+                    hw_dma_running = true;
+                    need_fade_in = true;
+                }
             }
-            if (inni_audio_is_open())
+            if (need_fade_in && got > 0) {
+                size_t fi_len = (sr > 0) ? (sr / 200U) : 220U; /* 5 ms fade-in */
+                if (fi_len > got) fi_len = got;
+                for (size_t i = 0; i < fi_len; i++) {
+                    int32_t num = (int32_t)i;
+                    int32_t den = (int32_t)fi_len;
+                    chunk[i * 2 + 0] = (int16_t)(((int32_t)chunk[i * 2 + 0] * num) / den);
+                    chunk[i * 2 + 1] = (int16_t)(((int32_t)chunk[i * 2 + 1] * num) / den);
+                }
+                need_fade_in = false;
+            }
+            if (inni_audio_is_open()) {
+                last_l = chunk[(got - 1) * 2 + 0];
+                last_r = chunk[(got - 1) * 2 + 1];
                 inni_audio_write_pcm(chunk, got * 4);
-            else
+            } else {
                 usleep(20000);
+            }
         }
     }
 
@@ -1008,12 +1094,22 @@ static void *audio_worker(void *arg)
             if (tr_idx >= 0 && g_db && tr_idx < g_db->track_count) {
                 const struct ipod_track *tr = &g_db->tracks[tr_idx];
                 if (ff_track_open(&cur_tr, tr->fs_path)) {
+                    /* Coalesce rapid skips: if another skip arrived while opening, skip straight to it */
+                    bool superseded = false;
+                    pthread_mutex_lock(&g_mtx);
+                    if (g_reload_req || g_stop_req)
+                        superseded = true;
+                    pthread_mutex_unlock(&g_mtx);
+                    if (superseded) {
+                        ff_track_close(&cur_tr);
+                        continue;
+                    }
                     cur_open = true;
                     cur_sr = cur_tr.sample_rate;
                     snprintf(cur_rb_path, sizeof(cur_rb_path), "%s", tr->rb_path);
                     uint32_t dur = cur_tr.dur_ms ? cur_tr.dur_ms : tr->duration_ms;
 
-                    out_ring_flush(want_play, cur_sr, vol_pct);
+                    out_ring_flush_ex(want_play, cur_sr, vol_pct, false);
 
                     uint32_t init_pos = 0;
                     pthread_mutex_lock(&g_mtx);
@@ -1303,9 +1399,7 @@ void player_play_queue(const int *track_indices, int count, int start_pos)
     }
     pthread_cond_broadcast(&g_ctrl_cond);
     pthread_mutex_unlock(&g_mtx);
-    pthread_mutex_lock(&g_out_mtx);
-    pthread_cond_broadcast(&g_out_cond);
-    pthread_mutex_unlock(&g_out_mtx);
+    out_ring_flush_immediate_skip();
 }
 
 void player_prepare_resume(const int *track_indices, int count, int start_pos, uint32_t pos_ms, int vol_pct)
@@ -1396,9 +1490,7 @@ void player_jump_queue_pos(int pos)
     }
     pthread_cond_broadcast(&g_ctrl_cond);
     pthread_mutex_unlock(&g_mtx);
-    pthread_mutex_lock(&g_out_mtx);
-    pthread_cond_broadcast(&g_out_cond);
-    pthread_mutex_unlock(&g_out_mtx);
+    out_ring_flush_immediate_skip();
 }
 
 void player_remove_queue_pos(int pos)
@@ -1548,9 +1640,7 @@ void player_next(void)
     }
     pthread_cond_broadcast(&g_ctrl_cond);
     pthread_mutex_unlock(&g_mtx);
-    pthread_mutex_lock(&g_out_mtx);
-    pthread_cond_broadcast(&g_out_cond);
-    pthread_mutex_unlock(&g_out_mtx);
+    out_ring_flush_immediate_skip();
 }
 
 void player_prev(void)
@@ -1568,9 +1658,7 @@ void player_prev(void)
     }
     pthread_cond_broadcast(&g_ctrl_cond);
     pthread_mutex_unlock(&g_mtx);
-    pthread_mutex_lock(&g_out_mtx);
-    pthread_cond_broadcast(&g_out_cond);
-    pthread_mutex_unlock(&g_out_mtx);
+    out_ring_flush_immediate_skip();
 }
 
 void player_seek_delta_ms(int delta_ms)

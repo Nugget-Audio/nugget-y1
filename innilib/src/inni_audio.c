@@ -395,22 +395,32 @@ static int alsa_open_locked(unsigned long sample_rate)
         sample_rate = 44100;
 
     /* Enable Y2 CS43131 DAC VGP2 rail idle power-off for maximum battery life */
-    inni_sysfs_write("/sys/module/y2_cs43131/parameters/vgp2_idle_off", "Y\n");
+    static bool vgp2_inited = false;
+    if (!vgp2_inited) {
+        vgp2_inited = true;
+        inni_sysfs_write("/sys/module/y2_cs43131/parameters/vgp2_idle_off", "Y\n");
+    }
 
-    /* Honor ConfigApp audio_dma_kb (default 64 KB -> 4096 frames ~93 ms wakeups) */
+    /* Honor ConfigApp audio_dma_kb (cached by mtime to avoid SD I/O on every rate change) */
     {
-        FILE *cf = fopen("/mnt/sdcard/.system/configapp/settings.conf", "r");
-        if (cf) {
-            char line[128];
-            while (fgets(line, sizeof(line), cf)) {
-                int v = 0;
-                if (sscanf(line, "audio_dma_kb=%d", &v) == 1 &&
-                    (v == 32 || v == 64 || v == 128 || v == 256)) {
-                    inni_audio_dma_buf_kb_cfg = v;
-                    break;
+        static time_t last_cfg_mtime = 0;
+        struct stat cst;
+        if (stat("/mnt/sdcard/.system/configapp/settings.conf", &cst) == 0 &&
+            cst.st_mtime != last_cfg_mtime) {
+            last_cfg_mtime = cst.st_mtime;
+            FILE *cf = fopen("/mnt/sdcard/.system/configapp/settings.conf", "r");
+            if (cf) {
+                char line[128];
+                while (fgets(line, sizeof(line), cf)) {
+                    int v = 0;
+                    if (sscanf(line, "audio_dma_kb=%d", &v) == 1 &&
+                        (v == 32 || v == 64 || v == 128 || v == 256)) {
+                        inni_audio_dma_buf_kb_cfg = v;
+                        break;
+                    }
                 }
+                fclose(cf);
             }
-            fclose(cf);
         }
     }
     unsigned int min_period = 4096;
@@ -475,7 +485,7 @@ static int alsa_open_locked(unsigned long sample_rate)
     sw.tstamp_mode = SNDRV_PCM_TSTAMP_NONE;
     sw.period_step = 1;
     sw.avail_min = chosen_avail;
-    sw.start_threshold = chosen_avail;
+    sw.start_threshold = (chosen_avail > 1024U) ? 1024U : chosen_avail;
     sw.stop_threshold = 65536;
     sw.silence_threshold = 0;
     sw.silence_size = 0;
@@ -1356,10 +1366,47 @@ void inni_audio_set_dma_running(bool running)
         }
     }
     if (eac_fd >= 0 && changed) {
-        if (running)
+        if (running) {
             set_afereg(eac_fd, 0x10, (1 << 0) | (1 << 1), (1 << 0) | (1 << 1));
-        else
+            set_anareg(eac_fd, 0x4006, 0, 0xffff);
+            set_anareg(eac_fd, 0x4008, 0, 0xffff);
+        } else {
+            /* Soft-mute PMIC digital downlink before halting DL1 DMA to prevent DC pop */
+            set_anareg(eac_fd, 0x4006, 0xffff, 0xffff);
+            set_anareg(eac_fd, 0x4008, 0xffff, 0xffff);
+            usleep(2000);
             set_afereg(eac_fd, 0x10, 0, 1 << 1);
+        }
+    }
+    pthread_mutex_unlock(&audio_mtx);
+}
+
+void inni_audio_flush(void)
+{
+    pthread_mutex_lock(&audio_mtx);
+    if (alsa_active && alsa_fd >= 0) {
+        (void)ioctl(alsa_fd, SNDRV_PCM_IOCTL_DROP);
+        (void)ioctl(alsa_fd, SNDRV_PCM_IOCTL_PREPARE);
+        pthread_mutex_unlock(&audio_mtx);
+        return;
+    }
+    if (eac_fd >= 0) {
+        /* Soft-mute PMIC downlink, halt DL1, reset kernel DMA ring to 0, prefill silence */
+        set_anareg(eac_fd, 0x4006, 0xffff, 0xffff);
+        set_anareg(eac_fd, 0x4008, 0xffff, 0xffff);
+        usleep(1500);
+        set_afereg(eac_fd, 0x10, 0, 1 << 1);
+        ioctl(eac_fd, FREE_MEMIF_FP, 0);
+        ioctl(eac_fd, SET_MEMIF_FP, 0);
+        {
+            static const uint8_t zero_buf[1024] = { 0 };
+            (void)write(eac_fd, zero_buf, sizeof(zero_buf));
+        }
+        if (dma_is_running) {
+            set_afereg(eac_fd, 0x10, (1 << 0) | (1 << 1), (1 << 0) | (1 << 1));
+            set_anareg(eac_fd, 0x4006, 0, 0xffff);
+            set_anareg(eac_fd, 0x4008, 0, 0xffff);
+        }
     }
     pthread_mutex_unlock(&audio_mtx);
 }

@@ -85,6 +85,7 @@
 #define y1_battery_voltage_mv inni_battery_voltage_mv
 #define y1_bt_a2dp_get_ring_free inni_bt_a2dp_get_ring_free
 #define y1_bt_a2dp_is_streaming inni_bt_a2dp_is_streaming
+#define y1_bt_a2dp_request_resume inni_bt_a2dp_request_resume
 #define y1_bt_a2dp_write_pcm inni_bt_a2dp_write_pcm
 #define y1_bt_ble_connect inni_bt_ble_connect
 #define y1_bt_ble_device inni_bt_ble_device

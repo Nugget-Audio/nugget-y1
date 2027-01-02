@@ -25,10 +25,10 @@
 #include <linux/module.h>
 #include "conn.h"
 
-static bool enable;
+static bool enable = true;
 module_param(enable, bool, 0644);
-MODULE_PARM_DESC(enable, "STP power saving from the next connectivity start (default N)");
-static unsigned idle_ms = 5000;
+MODULE_PARM_DESC(enable, "STP power saving from the next connectivity start (default Y)");
+static unsigned idle_ms = 1500;
 static int idle_ms_set(const char *val, const struct kernel_param *kp)
 {
 	unsigned ms;

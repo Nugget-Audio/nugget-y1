@@ -1561,11 +1561,14 @@ void inni_display_enter_early_suspend(void)
         sw_backbuf_valid = true;
     }
 
-    /* Always blank backlight and disable raw 8-pad wheel polling before suspend.
-     * Keep /proc/tpd_keys_enable=1 so 3.1.2 mtk-tpd does not lock out physical
-     * clickwheel buttons (e.g. double-click MENU to unhold) during suspend. */
+    /* Always blank backlight and stop touch/wheel polling before suspend.
+     * On Nugget 6.18, disable touch scanning BEFORE disabling pad_mode so
+     * apt32f-wheel stops poll_work before falling back to evdev KEY_UP/DOWN.
+     * On Legacy 3.4, keep /proc/tpd_keys_enable=1 so physical buttons work. */
     inni_backlight_set_raw(0);
     g_pads_restore_on_wake = inni_wheel_pads_is_enabled();
+    if (inni_kernel_is_nugget())
+        inni_input_set_touch_scanning(false);
     inni_wheel_pads_set_enabled(false);
 
     /* On Nugget Linux 6.18 kernels, there is no Android early_suspend: writing
@@ -1582,7 +1585,6 @@ void inni_display_enter_early_suspend(void)
             inni_sysfs_write("/sys/module/spm/parameters/pwrap_gate", "1\n");
             inni_sysfs_write("/sys/module/spm/parameters/dormant_budget", "-1\n");
         }
-        inni_input_set_touch_scanning(false);
         inni_sysfs_write("/proc/y1_keypad_enable", "0\n");
         inni_wifi_set_power_save(true);
         inni_cpu_set_screen_off_clamp(true);

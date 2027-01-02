@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# make_dist.sh - Package Innioasis Y1 GitHub Release Distribution
-# Assembles boot_nugget.img, rockbox_sdcard.zip, liby1-sdk.zip, and sha256sums.txt.
+# make_dist.sh - Package Innioasis Y1/Y2 GitHub Release Distribution
+# Assembles boot_nugget.img, SD card archives, InniLib SDK archives, and sha256sums.txt.
 
 set -Eeuo pipefail
 
@@ -101,26 +101,44 @@ if [[ "${BUILD_VPOD:-1}" -eq 1 && -f "$VPOD_DIR/tools/package-nugget-y1.sh" ]]; 
     sh "$VPOD_DIR/tools/package-nugget-y1.sh" --nugget-dir "$SCRIPT_DIR" --copy-to-nugget
 fi
 
-# 4. Package standalone InniLib (+ liby1 compat) SDK archive
+# 4. Package standalone InniLib SDK archive (+ liby1 compat)
 if [[ "${DIST_INCLUDE_SDK:-1}" -eq 1 ]]; then
     echo "[*] Assembling innilib-sdk.zip (and liby1-sdk.zip compat) for developers..."
     SDK_STAGE="$(mktemp -d "$DIST_DIR/.sdk-stage.XXXXXX")"
-    mkdir -p "$SDK_STAGE/innilib/include" "$SDK_STAGE/innilib/lib" "$SDK_STAGE/innilib/examples"
+    SDK_ROOT="$SDK_STAGE/innilib"
+    mkdir -p "$SDK_ROOT/include" "$SDK_ROOT/lib" "$SDK_ROOT/examples" "$SDK_ROOT/bin"
 
-    cp "$SCRIPT_DIR/innilib/include/innilib.h" "$SDK_STAGE/innilib/include/"
-    cp "$SCRIPT_DIR/innilib/include/liby1.h" "$SDK_STAGE/innilib/include/"
-    cp "$SCRIPT_DIR/docs/INNILIB_GUIDE.md" "$SDK_STAGE/innilib/README.md" 2>/dev/null || true
-    cp "$SCRIPT_DIR/docs/kr/INNILIB_GUIDE.md" "$SDK_STAGE/innilib/krREADME.md" 2>/dev/null || true
-    cp "$SCRIPT_DIR/innilib/Makefile" "$SDK_STAGE/innilib/"
-    cp "$SCRIPT_DIR/innilib/examples/hello_inni.c" "$SDK_STAGE/innilib/examples/" 2>/dev/null || true
+    # Public headers, docs and Makefile for the new kernel / InniLib 2.1
+    cp "$SCRIPT_DIR/innilib/include/"*.h "$SDK_ROOT/include/"
+    cp "$SCRIPT_DIR/docs/INNILIB_GUIDE.md" "$SDK_ROOT/README.md" 2>/dev/null || true
+    cp "$SCRIPT_DIR/docs/kr/INNILIB_GUIDE.md" "$SDK_ROOT/krREADME.md" 2>/dev/null || true
+    cp "$SCRIPT_DIR/innilib/Makefile" "$SDK_ROOT/"
 
+    # Full sources and bundled FDK-AAC so the SDK can be rebuilt offline
+    if [[ -d "$SCRIPT_DIR/innilib/src" ]]; then
+        cp -a "$SCRIPT_DIR/innilib/src" "$SDK_ROOT/"
+    fi
+    if [[ -d "$SCRIPT_DIR/innilib/third_party/fdk-aac" ]]; then
+        mkdir -p "$SDK_ROOT/third_party"
+        cp -a "$SCRIPT_DIR/innilib/third_party/fdk-aac" "$SDK_ROOT/third_party/"
+    fi
+    cp "$SCRIPT_DIR/innilib/examples/hello_inni.c" "$SDK_ROOT/examples/" 2>/dev/null || true
+
+    # Prebuilt libraries (InniLib, liby1 compat, FDK-AAC) and example binary
     if [[ -f "$SCRIPT_DIR/innilib/build/libinni.a" ]]; then
-        cp "$SCRIPT_DIR/innilib/build/libinni.a" "$SDK_STAGE/innilib/lib/libinni.a"
-        cp "$SCRIPT_DIR/innilib/build/libinni.a" "$SDK_STAGE/innilib/lib/liby1.a"
+        cp "$SCRIPT_DIR/innilib/build/libinni.a" "$SDK_ROOT/lib/libinni.a"
+        cp "$SCRIPT_DIR/innilib/build/libinni.a" "$SDK_ROOT/lib/liby1.a"
     fi
     if [[ -f "$SCRIPT_DIR/innilib/build/libinni.so" ]]; then
-        cp "$SCRIPT_DIR/innilib/build/libinni.so" "$SDK_STAGE/innilib/lib/libinni.so"
-        cp "$SCRIPT_DIR/innilib/build/libinni.so" "$SDK_STAGE/innilib/lib/liby1.so"
+        cp "$SCRIPT_DIR/innilib/build/libinni.so" "$SDK_ROOT/lib/libinni.so"
+        cp "$SCRIPT_DIR/innilib/build/libinni.so" "$SDK_ROOT/lib/liby1.so"
+    fi
+    if [[ -f "$SCRIPT_DIR/innilib/third_party/fdk-aac/lib/libfdk-aac.a" ]]; then
+        cp "$SCRIPT_DIR/innilib/third_party/fdk-aac/lib/libfdk-aac.a" "$SDK_ROOT/lib/libfdk-aac.a"
+    fi
+    if [[ -f "$SCRIPT_DIR/innilib/build/hello_inni" ]]; then
+        cp "$SCRIPT_DIR/innilib/build/hello_inni" "$SDK_ROOT/bin/hello_inni"
+        chmod +x "$SDK_ROOT/bin/hello_inni"
     fi
 
     (
@@ -129,6 +147,7 @@ if [[ "${DIST_INCLUDE_SDK:-1}" -eq 1 ]]; then
         cp -f "$DIST_DIR/innilib-sdk.zip" "$DIST_DIR/liby1-sdk.zip"
     )
     rm -rf "$SDK_STAGE"
+    echo "[+] Packaged $DIST_DIR/innilib-sdk.zip (+ liby1-sdk.zip compat)"
 fi
 
 if [[ "${BUILD_DIST_IUCE:-0}" -eq 1 ]]; then

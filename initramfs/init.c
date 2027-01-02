@@ -43,6 +43,7 @@
 #include <sys/statvfs.h>
 #include <sys/klog.h>
 #include <signal.h>
+#include <math.h>
 #include "charger_glyphs.h"
 
 #ifndef MTKFB_POWERON
@@ -2145,11 +2146,210 @@ static void optimize_power_and_battery(void)
 
 static char current_displayed_screen[32] = {0};
 
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+static pid_t boot_spinner_pid = -1;
+static volatile sig_atomic_t boot_spinner_stop_flag = 0;
+
+static void boot_spinner_on_sig(int sig)
+{
+    (void)sig;
+    boot_spinner_stop_flag = 1;
+}
+
+static void stop_boot_spinner(void)
+{
+    if (boot_spinner_pid <= 0)
+        return;
+    pid_t pid = boot_spinner_pid;
+    boot_spinner_pid = -1;
+    kill(pid, SIGTERM);
+    int status = 0;
+    for (int i = 0; i < 25; i++) {
+        pid_t r = waitpid(pid, &status, WNOHANG);
+        if (r == pid || (r < 0 && errno != EINTR))
+            return;
+        usleep(10000);
+    }
+    kill(pid, SIGKILL);
+    waitpid(pid, &status, 0);
+}
+
+/* Cubic-bezier(0.45, 0.0, 0.55, 1.0) ease matching splash-spinner.svg */
+static float spinner_ease_svg(float t)
+{
+    if (t <= 0.0f) return 0.0f;
+    if (t >= 1.0f) return 1.0f;
+    float lo = 0.0f, hi = 1.0f, u = t;
+    for (int i = 0; i < 10; i++) {
+        u = 0.5f * (lo + hi);
+        float om = 1.0f - u;
+        float x = 3.0f * om * om * u * 0.45f + 3.0f * om * u * u * 0.55f + u * u * u;
+        if (x < t) lo = u;
+        else hi = u;
+    }
+    return 3.0f * (1.0f - u) * u * u + u * u * u;
+}
+
+static float spinner_eval_grow(float p)
+{
+    if (p < 0.3333f) return 0.0f;
+    if (p < 0.5000f) return spinner_ease_svg((p - 0.3333f) / (0.5000f - 0.3333f));
+    if (p < 0.8333f) return 1.0f;
+    return 1.0f - spinner_ease_svg((p - 0.8333f) / (1.0000f - 0.8333f));
+}
+
+static float spinner_eval_spin_rad(float p)
+{
+    if (p < 0.3750f) return 0.0f;
+    if (p < 0.6250f) return (float)M_PI * spinner_ease_svg((p - 0.3750f) / (0.6250f - 0.3750f));
+    if (p < 0.8333f) return (float)M_PI;
+    return (float)M_PI * (1.0f + spinner_ease_svg((p - 0.8333f) / (1.0000f - 0.8333f)));
+}
+
+static void start_boot_spinner(const char *fb_dev, int w, int h, int stride, int bpp,
+                               const uint32_t *bg_patch, int box, int x0, int y0,
+                               uint8_t sp_r, uint8_t sp_g, uint8_t sp_b)
+{
+    if (!fb_dev || !bg_patch || box <= 0 || x0 < 0 || y0 < 0 || x0 + box > w || y0 + box > h)
+        return;
+
+    stop_boot_spinner();
+
+    pid_t pid = fork();
+    if (pid < 0)
+        return;
+    if (pid > 0) {
+        boot_spinner_pid = pid;
+        return;
+    }
+
+    /* Child process: animate splash-spinner.svg overlaid on boot splash */
+    boot_spinner_stop_flag = 0;
+    signal(SIGTERM, boot_spinner_on_sig);
+    signal(SIGINT, boot_spinner_on_sig);
+
+    int fd = open(fb_dev, O_RDWR | O_CLOEXEC);
+    if (fd < 0)
+        _exit(0);
+
+    struct fb_fix_screeninfo finfo;
+    struct fb_var_screeninfo vinfo;
+    memset(&finfo, 0, sizeof(finfo));
+    memset(&vinfo, 0, sizeof(vinfo));
+    ioctl(fd, FBIOGET_FSCREENINFO, &finfo);
+    ioctl(fd, FBIOGET_VSCREENINFO, &vinfo);
+
+    size_t map_len = finfo.smem_len ? finfo.smem_len : (size_t)(h * stride);
+    uint8_t *fb = (uint8_t *)mmap(NULL, map_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (fb == MAP_FAILED || fb == NULL) {
+        close(fd);
+        _exit(0);
+    }
+
+    struct timespec ts0;
+    clock_gettime(CLOCK_MONOTONIC, &ts0);
+    double t0 = (double)ts0.tv_sec + (double)ts0.tv_nsec * 1e-9;
+
+    const float scale = (float)box / 64.0f;
+    const float rad = 1.8f;
+    const float orbit = 18.5f;
+
+    while (!boot_spinner_stop_flag) {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        double t = ((double)ts.tv_sec + (double)ts.tv_nsec * 1e-9) - t0;
+
+        float outer = (float)(fmod(t, 2.1) / 2.1 * (2.0 * M_PI));
+        float p3    = (float)(fmod(t, 3.0) / 3.0);
+        float grow  = spinner_eval_grow(p3);
+        float spin  = spinner_eval_spin_rad(p3);
+        float half_len = 5.5f * grow;
+
+        float cx[8], cy[8], ax[8], ay[8];
+        for (int k = 0; k < 8; k++) {
+            float ang = outer + (float)k * ((float)M_PI * 0.25f);
+            float ca = cosf(ang), sa = sinf(ang);
+            cx[k] = 32.0f + orbit * ca;
+            cy[k] = 32.0f + orbit * sa;
+            float pang = ang + spin;
+            ax[k] = cosf(pang);
+            ay[k] = sinf(pang);
+        }
+
+        for (int py = 0; py < box; py++) {
+            float sy = ((float)py + 0.5f) / scale;
+            int fb_y = y0 + py;
+            for (int px = 0; px < box; px++) {
+                float sx = ((float)px + 0.5f) / scale;
+                float min_d = 1e9f;
+                for (int k = 0; k < 8; k++) {
+                    float dx = sx - cx[k];
+                    float dy = sy - cy[k];
+                    float proj = dx * ax[k] + dy * ay[k];
+                    if (proj < -half_len) proj = -half_len;
+                    else if (proj > half_len) proj = half_len;
+                    float rx = dx - proj * ax[k];
+                    float ry = dy - proj * ay[k];
+                    float d = sqrtf(rx * rx + ry * ry) - rad;
+                    if (d < min_d) min_d = d;
+                }
+
+                float cov = 0.5f - min_d * scale;
+                if (cov < 0.0f) cov = 0.0f;
+                else if (cov > 1.0f) cov = 1.0f;
+
+                uint32_t bg = bg_patch[py * box + px];
+                uint8_t bg_r = (uint8_t)((bg >> 16) & 0xFF);
+                uint8_t bg_g = (uint8_t)((bg >> 8) & 0xFF);
+                uint8_t bg_b = (uint8_t)(bg & 0xFF);
+
+                uint8_t out_r, out_g, out_b;
+                if (cov <= 0.0f) {
+                    out_r = bg_r; out_g = bg_g; out_b = bg_b;
+                } else if (cov >= 1.0f) {
+                    out_r = sp_r; out_g = sp_g; out_b = sp_b;
+                } else {
+                    float inv = 1.0f - cov;
+                    out_r = (uint8_t)(sp_r * cov + bg_r * inv + 0.5f);
+                    out_g = (uint8_t)(sp_g * cov + bg_g * inv + 0.5f);
+                    out_b = (uint8_t)(sp_b * cov + bg_b * inv + 0.5f);
+                }
+
+                int fb_x = x0 + px;
+                if (bpp == 32) {
+                    uint32_t *row = (uint32_t *)(fb + (size_t)fb_y * (size_t)stride);
+                    row[fb_x] = 0xFF000000u | ((uint32_t)out_r << 16) |
+                                ((uint32_t)out_g << 8) | (uint32_t)out_b;
+                } else if (bpp == 16) {
+                    uint16_t *row = (uint16_t *)(fb + (size_t)fb_y * (size_t)stride);
+                    row[fb_x] = (uint16_t)(((uint16_t)(out_r >> 3) << 11) |
+                                           ((uint16_t)(out_g >> 2) << 5) |
+                                           (uint16_t)(out_b >> 3));
+                }
+            }
+        }
+
+        vinfo.yoffset = 0;
+        vinfo.xoffset = 0;
+        ioctl(fd, FBIOPAN_DISPLAY, &vinfo);
+        usleep(33000);
+    }
+
+    munmap(fb, map_len);
+    close(fd);
+    _exit(0);
+}
+
 static void display_screen(const char *name)
 {
     if (name && current_displayed_screen[0] && strcmp(current_displayed_screen, name) == 0) {
         return; /* Already displaying this exact splash screen, skip redundant FB write! */
     }
+
+    stop_boot_spinner();
 
     char buf[128];
     const char *devs[] = {"/dev/graphics/fb0", "/dev/fb0", NULL};
@@ -2223,6 +2423,17 @@ static void display_screen(const char *name)
             img_fd = open(path, O_RDONLY | O_CLOEXEC);
         }
 
+        int is_boot = (name && strcmp(name, "boot") == 0);
+        const int sp_box = 72;
+        int sp_x0 = (w - sp_box) / 2;
+        int sp_y0 = (h - sp_box) / 2;
+        uint32_t *sp_bg = NULL;
+        uint8_t sp_r = 255, sp_g = 255, sp_b = 255;
+
+        if (is_boot && w >= sp_box && h >= sp_box) {
+            sp_bg = (uint32_t *)calloc((size_t)sp_box * (size_t)sp_box, sizeof(uint32_t));
+        }
+
         if (img_fd >= 0) {
             if (vinfo.bits_per_pixel == 32) {
                 if (stride == w * 4) {
@@ -2236,12 +2447,36 @@ static void display_screen(const char *name)
                         if (rb <= 0) break;
                     }
                 }
+                if (sp_bg) {
+                    /* Check 1x1 pixel on bottom-right of splash image for spinner color */
+                    uint32_t br_px = ((const uint32_t *)(fb + (size_t)(h - 1) * (size_t)stride))[w - 1];
+                    sp_r = (uint8_t)((br_px >> 16) & 0xFF);
+                    sp_g = (uint8_t)((br_px >> 8) & 0xFF);
+                    sp_b = (uint8_t)(br_px & 0xFF);
+                    for (int py = 0; py < sp_box; py++) {
+                        const uint32_t *src_row = (const uint32_t *)(fb + (size_t)(sp_y0 + py) * (size_t)stride);
+                        memcpy(sp_bg + (size_t)py * (size_t)sp_box, src_row + sp_x0,
+                               (size_t)sp_box * sizeof(uint32_t));
+                    }
+                }
             } else {
                 /* 16-bit RGB565 fallback: convert each 32-bit pixel */
                 uint32_t line_buf[480];
                 for (int r = 0; r < h; r++) {
                     ssize_t rb = read(img_fd, line_buf, sizeof(line_buf));
                     if (rb <= 0) break;
+                    if (sp_bg) {
+                        if (r >= sp_y0 && r < sp_y0 + sp_box && sp_x0 + sp_box <= 480) {
+                            memcpy(sp_bg + (size_t)(r - sp_y0) * (size_t)sp_box,
+                                   line_buf + sp_x0, (size_t)sp_box * sizeof(uint32_t));
+                        }
+                        if (r == h - 1 && w > 0 && w <= 480) {
+                            uint32_t br_px = line_buf[w - 1];
+                            sp_r = (uint8_t)((br_px >> 16) & 0xFF);
+                            sp_g = (uint8_t)((br_px >> 8) & 0xFF);
+                            sp_b = (uint8_t)(br_px & 0xFF);
+                        }
+                    }
                     uint16_t *row16 = (uint16_t *)(fb + r * stride);
                     for (int c = 0; c < w; c++) {
                         uint32_t px = line_buf[c];
@@ -2267,6 +2502,12 @@ static void display_screen(const char *name)
         vinfo.xoffset = 0;
         ioctl(fd, FBIOPAN_DISPLAY, &vinfo);
         munmap(fb, map_len);
+
+        if (sp_bg) {
+            start_boot_spinner(used_dev, w, h, stride, vinfo.bits_per_pixel,
+                               sp_bg, sp_box, sp_x0, sp_y0, sp_r, sp_g, sp_b);
+            free(sp_bg);
+        }
     } else {
         log_line("ERROR: mmap framebuffer failed during display screen!\n");
     }
@@ -3584,6 +3825,7 @@ static void run_fallback_text_menu(int event_fds[16])
 
 static void run_bootloader_menu(void)
 {
+    stop_boot_spinner();
     log_line("Entering Bootloader Menu...\n");
 
     int event_fds[16];
@@ -5777,6 +6019,7 @@ int main(int argc, char *argv[])
             }
         }
 
+        stop_boot_spinner();
         log_line("Launching application from the MicroSD card...\n");
 
         sigset_t chld_set, old_set;
