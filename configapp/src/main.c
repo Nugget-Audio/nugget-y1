@@ -1681,6 +1681,9 @@ static void set_serial_active(int v)
             inni_sysfs_write("/sys/kernel/config/usb_gadget/nugget/UDC", "\n");
             unlink("/sys/kernel/config/usb_gadget/nugget/configs/c.1/mass_storage.usb0");
             unlink("/sys/kernel/config/usb_gadget/nugget/configs/c.1/acm.usb0");
+            unlink("/sys/kernel/config/usb_gadget/nugget/configs/c.2/mass_storage.usb0");
+            rmdir("/sys/kernel/config/usb_gadget/nugget/configs/c.2/strings/0x409");
+            rmdir("/sys/kernel/config/usb_gadget/nugget/configs/c.2");
             mkdir("/sys/kernel/config/usb_gadget/nugget/strings", 0755);
             mkdir("/sys/kernel/config/usb_gadget/nugget/strings/0x409", 0755);
             mkdir("/sys/kernel/config/usb_gadget/nugget/configs", 0755);
@@ -1824,6 +1827,9 @@ static void set_adb_active(int v)
             inni_sysfs_write("/sys/kernel/config/usb_gadget/nugget/UDC", "\n");
             unlink("/sys/kernel/config/usb_gadget/nugget/configs/c.1/mass_storage.usb0");
             unlink("/sys/kernel/config/usb_gadget/nugget/configs/c.1/ffs.adb");
+            unlink("/sys/kernel/config/usb_gadget/nugget/configs/c.2/mass_storage.usb0");
+            rmdir("/sys/kernel/config/usb_gadget/nugget/configs/c.2/strings/0x409");
+            rmdir("/sys/kernel/config/usb_gadget/nugget/configs/c.2");
             mkdir("/sys/kernel/config/usb_gadget/nugget/strings", 0755);
             mkdir("/sys/kernel/config/usb_gadget/nugget/strings/0x409", 0755);
             inni_sysfs_write("/sys/kernel/config/usb_gadget/nugget/strings/0x409/manufacturer", "Innioasis\n");

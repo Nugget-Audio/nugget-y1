@@ -3504,6 +3504,9 @@ static void run_fallback_text_menu(int event_fds[16])
                                 write_sysfs("/sys/kernel/config/usb_gadget/nugget/UDC", "\n");
                                 unlink("/sys/kernel/config/usb_gadget/nugget/configs/c.1/mass_storage.usb0");
                                 unlink("/sys/kernel/config/usb_gadget/nugget/configs/c.1/acm.usb0");
+                                unlink("/sys/kernel/config/usb_gadget/nugget/configs/c.2/mass_storage.usb0");
+                                rmdir("/sys/kernel/config/usb_gadget/nugget/configs/c.2/strings/0x409");
+                                rmdir("/sys/kernel/config/usb_gadget/nugget/configs/c.2");
                                 mkdir("/sys/kernel/config/usb_gadget/nugget/strings", 0755);
                                 mkdir("/sys/kernel/config/usb_gadget/nugget/strings/0x409", 0755);
                                 mkdir("/sys/kernel/config/usb_gadget/nugget/configs", 0755);
@@ -4282,6 +4285,9 @@ static void setup_usb_gadget_configfs(const char *sd_dev, const char *ext_dev, i
     write_sysfs("/sys/kernel/config/usb_gadget/nugget/UDC", "\n");
     unlink("/sys/kernel/config/usb_gadget/nugget/configs/c.1/mass_storage.usb0");
     unlink("/sys/kernel/config/usb_gadget/nugget/configs/c.1/acm.usb0");
+    unlink("/sys/kernel/config/usb_gadget/nugget/configs/c.2/mass_storage.usb0");
+    rmdir("/sys/kernel/config/usb_gadget/nugget/configs/c.2/strings/0x409");
+    rmdir("/sys/kernel/config/usb_gadget/nugget/configs/c.2");
 
     mkdir("/sys/kernel/config/usb_gadget/nugget/strings", 0755);
     mkdir("/sys/kernel/config/usb_gadget/nugget/strings/0x409", 0755);
@@ -4296,6 +4302,7 @@ static void setup_usb_gadget_configfs(const char *sd_dev, const char *ext_dev, i
     write_sysfs("/sys/kernel/config/usb_gadget/nugget/bDeviceClass", "0x00\n");
     write_sysfs("/sys/kernel/config/usb_gadget/nugget/bDeviceSubClass", "0x00\n");
     write_sysfs("/sys/kernel/config/usb_gadget/nugget/bDeviceProtocol", "0x00\n");
+    write_sysfs("/sys/kernel/config/usb_gadget/nugget/configs/c.1/bmAttributes", ipod_mode ? "0xc0\n" : "0x80\n");
     write_sysfs("/sys/kernel/config/usb_gadget/nugget/configs/c.1/MaxPower", "500\n");
 
     const char *inq = "Innioasis Y1 Player     0100";
@@ -4398,6 +4405,19 @@ static void setup_usb_gadget_configfs(const char *sd_dev, const char *ext_dev, i
 
     (void)symlink("/sys/kernel/config/usb_gadget/nugget/functions/mass_storage.usb0",
                   "/sys/kernel/config/usb_gadget/nugget/configs/c.1/mass_storage.usb0");
+
+    /* Authentic iPod 5.5G exposes 2 USB configurations (bNumConfigurations = 2).
+     * macOS AMPDevicesAgent ITIPodValidateUSBConfiguration asserts (numConfigurations == 2). */
+    if (ipod_mode) {
+        mkdir("/sys/kernel/config/usb_gadget/nugget/configs/c.2", 0755);
+        mkdir("/sys/kernel/config/usb_gadget/nugget/configs/c.2/strings", 0755);
+        mkdir("/sys/kernel/config/usb_gadget/nugget/configs/c.2/strings/0x409", 0755);
+        write_sysfs("/sys/kernel/config/usb_gadget/nugget/configs/c.2/bmAttributes", "0xc0\n");
+        write_sysfs("/sys/kernel/config/usb_gadget/nugget/configs/c.2/MaxPower", "500\n");
+        write_sysfs("/sys/kernel/config/usb_gadget/nugget/configs/c.2/strings/0x409/configuration", "iPod Mass Storage\n");
+        (void)symlink("/sys/kernel/config/usb_gadget/nugget/functions/mass_storage.usb0",
+                      "/sys/kernel/config/usb_gadget/nugget/configs/c.2/mass_storage.usb0");
+    }
 
     char ubuf[140];
     snprintf(ubuf, sizeof(ubuf), "%s\n", udc);

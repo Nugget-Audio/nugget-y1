@@ -472,6 +472,9 @@ static bool attach_mass_storage_configfs(const char *target, bool ipod_mode)
     unlink(INNI_CFGFS_GADGET "/configs/c.1/mass_storage.usb0");
     unlink(INNI_CFGFS_GADGET "/configs/c.1/acm.usb0");
     unlink(INNI_CFGFS_GADGET "/configs/c.1/ffs.adb");
+    unlink(INNI_CFGFS_GADGET "/configs/c.2/mass_storage.usb0");
+    rmdir(INNI_CFGFS_GADGET "/configs/c.2/strings/0x409");
+    rmdir(INNI_CFGFS_GADGET "/configs/c.2");
 
     mkdir(INNI_CFGFS_GADGET "/strings", 0755);
     mkdir(INNI_CFGFS_GADGET "/strings/0x409", 0755);
@@ -594,6 +597,20 @@ static bool attach_mass_storage_configfs(const char *target, bool ipod_mode)
 
     (void)symlink(INNI_CFGFS_GADGET "/functions/mass_storage.usb0",
                   INNI_CFGFS_GADGET "/configs/c.1/mass_storage.usb0");
+
+    /* Authentic iPod 5.5G exposes 2 USB configurations (bNumConfigurations = 2).
+     * macOS AMPDevicesAgent ITIPodValidateUSBConfiguration asserts (numConfigurations == 2)
+     * and rejects single-configuration gadgets with RegisterIPodDevice failed (1137). */
+    if (ipod_mode) {
+        mkdir(INNI_CFGFS_GADGET "/configs/c.2", 0755);
+        mkdir(INNI_CFGFS_GADGET "/configs/c.2/strings", 0755);
+        mkdir(INNI_CFGFS_GADGET "/configs/c.2/strings/0x409", 0755);
+        cfgfs_write_str(INNI_CFGFS_GADGET "/configs/c.2/bmAttributes", "0xc0\n");
+        cfgfs_write_str(INNI_CFGFS_GADGET "/configs/c.2/MaxPower", "500\n");
+        cfgfs_write_str(INNI_CFGFS_GADGET "/configs/c.2/strings/0x409/configuration", "iPod Mass Storage\n");
+        (void)symlink(INNI_CFGFS_GADGET "/functions/mass_storage.usb0",
+                      INNI_CFGFS_GADGET "/configs/c.2/mass_storage.usb0");
+    }
 
     g_pre_usb_sys_hash = compute_sys_tree_hash();
     g_pre_usb_sys_valid = true;
