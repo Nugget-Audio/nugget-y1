@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <poll.h>
+#include <pthread.h>
 #include <time.h>
 #include <sys/ioctl.h>
 #include <linux/input.h>
@@ -70,6 +71,16 @@ static int      g_pads_fast_travel4096 = 0;/* Cumulative fast angular travel (40
 static int      g_pads_last_mult = 1;      /* Active accel multiplier from last poll */
 static uint32_t g_pads_touch_gen = 0;      /* Incremented on each new finger touch-down */
 static uint32_t g_suppressed_btn_mask = 0; /* Wheel buttons whose press was blocked by touch_for_btn */
+
+static pthread_mutex_t g_pads_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_pads_cond = PTHREAD_COND_INITIALIZER;
+static pthread_t       g_pads_thread;
+static bool            g_pads_thread_running = false;
+static bool            g_pads_thread_stop = false;
+static int             g_pads_cur_mask = 0;
+
+static void pads_sampler_ensure_started(void);
+static void pads_sampler_stop(void);
 
 static struct inni_wheel_config g_wheel_cfg = {
     .smooth_enabled = 0,
@@ -211,6 +222,7 @@ void inni_wheel_pads_set_enabled(bool enable)
     if (!g_wheel_cfg_loaded)
         inni_wheel_reload_config();
 
+    pthread_mutex_lock(&g_pads_lock);
     g_pads_raw_angle4096 = -1;
     g_pads_smooth_fp = 0;
     g_pads_accum_fp = 0;
@@ -220,6 +232,7 @@ void inni_wheel_pads_set_enabled(bool enable)
     g_pads_coast_vel_fp = 0;
     g_pads_coast_accum_fp = 0;
     g_pads_last_mask = 0;
+    g_pads_cur_mask = 0;
     g_pads_last_touch_ms = 0;
     g_pads_last_emit_ms = 0;
     g_pads_flick_streak = 0;
@@ -236,8 +249,20 @@ void inni_wheel_pads_set_enabled(bool enable)
             close(g_pads_fd);
             g_pads_fd = -1;
         }
+        pthread_cond_broadcast(&g_pads_cond);
+        pthread_mutex_unlock(&g_pads_lock);
         return;
     }
+
+    if (!enable) {
+        g_pads_enabled = false;
+        if (g_pads_fd >= 0) {
+            close(g_pads_fd);
+            g_pads_fd = -1;
+        }
+        pthread_cond_broadcast(&g_pads_cond);
+    }
+    pthread_mutex_unlock(&g_pads_lock);
 
     /* The kernel write can transiently fail (-EIO) if the touch I2C bus is busy.
      * A failed "off" write would leave the MCU in raw-pad mode (reg5 = 2), which
@@ -253,49 +278,35 @@ void inni_wheel_pads_set_enabled(bool enable)
         if (!wrote)
             usleep(4000);
     }
-    if (wrote)
-        g_pads_enabled = enable;
+    pthread_mutex_lock(&g_pads_lock);
+    if (wrote && enable)
+        g_pads_enabled = true;
     if (!wrote && !enable)
         inni_log("[liby1-input] WARNING: failed to power down wheel pads before suspend\n");
-    if (!enable) {
-        g_pads_enabled = false;
-        if (g_pads_fd >= 0) {
-            close(g_pads_fd);
-            g_pads_fd = -1;
-        }
-    }
+    pthread_cond_broadcast(&g_pads_cond);
+    pthread_mutex_unlock(&g_pads_lock);
+    if (enable && wrote)
+        pads_sampler_ensure_started();
 }
 
-static int pads_read_sample(uint8_t out_analog[8], bool *out_has_analog)
+static int pads_read_fd(int *pfd)
 {
-    if (out_has_analog) *out_has_analog = false;
-    if (!g_pads_enabled)
-        return -1;
-
-    if (g_pads_fd < 0)
-        g_pads_fd = open(wheel_pads_proc_path(), O_RDONLY | O_CLOEXEC);
-    if (g_pads_fd < 0)
+    if (*pfd < 0)
+        *pfd = open(wheel_pads_proc_path(), O_RDONLY | O_CLOEXEC);
+    if (*pfd < 0)
         return -1;
 
     char buf[64];
-    lseek(g_pads_fd, 0, SEEK_SET);
-    ssize_t n = read(g_pads_fd, buf, sizeof(buf) - 1);
+    lseek(*pfd, 0, SEEK_SET);
+    ssize_t n = read(*pfd, buf, sizeof(buf) - 1);
     if (n <= 0) {
-        close(g_pads_fd);
-        g_pads_fd = -1;
+        close(*pfd);
+        *pfd = -1;
         return -1;
     }
     buf[n] = '\0';
     unsigned int val = 0;
-    unsigned int a[8] = {0};
-    int parsed = sscanf(buf, "0x%x %u %u %u %u %u %u %u %u",
-                        &val, &a[0], &a[1], &a[2], &a[3], &a[4], &a[5], &a[6], &a[7]);
-    if (parsed >= 1) {
-        if (parsed == 9 && out_analog) {
-            for (int i = 0; i < 8; i++)
-                out_analog[i] = (uint8_t)(a[i] & 0xffU);
-            if (out_has_analog) *out_has_analog = true;
-        }
+    if (sscanf(buf, "0x%x", &val) == 1) {
         unsigned int pad_mask = (wheel_num_pads() == 12) ? 0x0fffU : 0x00ffU;
         return (int)(val & pad_mask);
     }
@@ -306,9 +317,22 @@ static bool g_pads_cur_touched = false;
 
 int inni_wheel_pads_read_mask(void)
 {
-    int m = pads_read_sample(NULL, NULL);
-    if (m >= 0)
+    pthread_mutex_lock(&g_pads_lock);
+    if (!g_pads_enabled) {
+        pthread_mutex_unlock(&g_pads_lock);
+        return -1;
+    }
+    if (g_pads_thread_running && g_tpd_state != 0) {
+        int m = g_pads_cur_mask;
+        pthread_mutex_unlock(&g_pads_lock);
+        return m;
+    }
+    int m = pads_read_fd(&g_pads_fd);
+    if (m >= 0) {
+        g_pads_cur_mask = m;
         g_pads_cur_touched = (m > 0);
+    }
+    pthread_mutex_unlock(&g_pads_lock);
     return m;
 }
 
@@ -394,35 +418,15 @@ static int pads_mask_to_angle256(int mask)
     return ((half_pos * 128) / npads) & 255;
 }
 
-int inni_wheel_pads_poll_delta(int *out_steps, int steps_per_rev)
+static int pads_process_mask_locked(int mask, uint64_t now)
 {
-    (void)steps_per_rev; /* Enforced system-wide via g_wheel_cfg */
-    if (out_steps) *out_steps = 0;
-    if (!g_pads_enabled)
-        return 0;
-    if (!g_wheel_cfg_loaded)
-        inni_wheel_reload_config();
-
     static const int speed_table[5] = { 8, 12, 16, 24, 32 };
     int sys_steps_per_rev = speed_table[clamp_int_range(g_wheel_cfg.speed, 1, 5) - 1];
 
-    /* Idle throttle: with no finger down and no inertia running, scan the pads at
-     * ~20 ms instead of every tick/poll. Each scan is two I2C reads that keep the
-     * touch MCU, I2C bus and CPU out of deep idle, so don't hammer it while idle. */
-    uint64_t now_idle = wheel_now_ms();
-    if (g_pads_raw_angle4096 < 0 && !g_pads_coasting && g_pads_coast_vel_fp == 0 &&
-        (now_idle - g_pads_last_touch_ms) > 150ULL) {
-        static uint64_t last_idle_scan_ms = 0;
-        if (last_idle_scan_ms != 0 && (now_idle - last_idle_scan_ms) < 35ULL)
-            return 0;
-        last_idle_scan_ms = now_idle;
-    }
-    uint8_t analog[8] = {0};
-    bool has_analog = false;
-    int mask = pads_read_sample(analog, &has_analog);
-    if (mask >= 0)
+    if (mask >= 0) {
+        g_pads_cur_mask = mask;
         g_pads_cur_touched = (mask > 0);
-    uint64_t now = wheel_now_ms();
+    }
     if (mask > 0) {
         g_pads_last_mask = mask;
         g_pads_last_touch_ms = now;
@@ -433,22 +437,18 @@ int inni_wheel_pads_poll_delta(int *out_steps, int steps_per_rev)
         }
     }
     bool used_analog = false;
-    int raw4096 = (mask >= 0) ? pads_sample_to_angle4096(mask, analog, has_analog, &used_analog) : -1;
+    int raw4096 = (mask >= 0) ? pads_sample_to_angle4096(mask, NULL, false, &used_analog) : -1;
 
     if (raw4096 < 0) {
-        /* Finger lifted: stop scrolling IMMEDIATELY unless inertia coasting is active. */
-        if (!g_pads_coasting) {
-            g_pads_pending_steps = 0;
-            g_pads_accum_fp = 0;
-            g_pads_raw_vel_u256_s = 0;
-            g_pads_raw_vel_streak = 0;
-            g_pads_fast_travel4096 = 0;
-            g_pads_last_mult = 1;
-        }
-        if (g_pads_raw_angle4096 >= 0 && (now - g_pads_last_touch_ms) >= 30ULL) {
+        /* Tolerate brief (<50ms) 0x0000 dropouts between pads (measured 20-40ms
+         * at pad 7 -> pad 0 during fast spins) without wiping velocity/angle. */
+        if (g_pads_raw_angle4096 >= 0 && (now - g_pads_last_touch_ms) >= 50ULL) {
+            if (!g_pads_coasting) {
+                g_pads_pending_steps = 0;
+                g_pads_accum_fp = 0;
+            }
             g_pads_raw_angle4096 = -1;
             g_pads_smooth_fp = 0;
-            g_pads_accum_fp = 0;
             g_pads_deadband_rem = 140;
             g_pads_last_dir = 0;
             g_pads_fast_streak = 0;
@@ -461,7 +461,7 @@ int inni_wheel_pads_poll_delta(int *out_steps, int steps_per_rev)
         /* Emit decaying inertia steps only after a confirmed finger lift (mask == 0) */
         if (mask == 0 && g_wheel_cfg.inertia > 0 && g_pads_coast_vel_fp != 0) {
             if (!g_pads_coasting) {
-                if ((now - g_pads_last_touch_ms) >= 35ULL) {
+                if ((now - g_pads_last_touch_ms) >= 50ULL) {
                     if ((now - g_pads_last_step_ms) > 120ULL) {
                         g_pads_coast_vel_fp = 0;
                         g_pads_coast_accum_fp = 0;
@@ -484,10 +484,8 @@ int inni_wheel_pads_poll_delta(int *out_steps, int steps_per_rev)
                     g_pads_coast_accum_fp = 0;
                     g_pads_coasting = false;
                 }
-                if (csteps != 0) {
-                    if (out_steps) *out_steps = csteps;
-                    return 1;
-                }
+                if (csteps != 0)
+                    return csteps;
             }
         }
         return 0;
@@ -512,8 +510,8 @@ int inni_wheel_pads_poll_delta(int *out_steps, int steps_per_rev)
 
     /* Shortest signed modular difference on 4096-unit ring (-2048..+2047) */
     int raw_delta = ((raw4096 - g_pads_raw_angle4096 + 6144) & 4095) - 2048;
-    if (raw_delta > 768 || raw_delta < -768) {
-        /* Reject abrupt finger jumps (> 3 half-pads in one poll) */
+    if (raw_delta > 1536 || raw_delta < -1536) {
+        /* Reject only true opposite-side jumps (> 135 deg in one poll) */
         g_pads_raw_angle4096 = raw4096;
         g_pads_smooth_fp = raw4096;
         g_pads_accum_fp = 0;
@@ -645,6 +643,111 @@ int inni_wheel_pads_poll_delta(int *out_steps, int steps_per_rev)
         g_pads_coast_last_ms = now;
     }
 
+    return emit;
+}
+
+static void *pads_sampler_thread(void *arg)
+{
+    (void)arg;
+    int local_fd = -1;
+
+    for (;;) {
+        pthread_mutex_lock(&g_pads_lock);
+        while (!g_pads_thread_stop && (!g_pads_enabled || g_tpd_state == 0)) {
+            if (local_fd >= 0) {
+                close(local_fd);
+                local_fd = -1;
+            }
+            pthread_cond_wait(&g_pads_cond, &g_pads_lock);
+        }
+        if (g_pads_thread_stop) {
+            pthread_mutex_unlock(&g_pads_lock);
+            break;
+        }
+        pthread_mutex_unlock(&g_pads_lock);
+
+        int mask = pads_read_fd(&local_fd);
+        uint64_t now = wheel_now_ms();
+
+        pthread_mutex_lock(&g_pads_lock);
+        bool active = (g_pads_enabled && g_tpd_state != 0 && !g_pads_thread_stop);
+        int sleep_us = 35000;
+        if (active) {
+            int emit = pads_process_mask_locked(mask, now);
+            if (emit != 0) {
+                int next_pending = g_pads_pending_steps + emit;
+                if (next_pending > 12) next_pending = 12;
+                if (next_pending < -12) next_pending = -12;
+                g_pads_pending_steps = next_pending;
+            }
+            if (g_pads_raw_angle4096 >= 0 || g_pads_coasting || g_pads_coast_vel_fp != 0 ||
+                (now - g_pads_last_touch_ms) <= 150ULL)
+                sleep_us = 10000;
+        }
+        pthread_mutex_unlock(&g_pads_lock);
+
+        if (active)
+            usleep((useconds_t)sleep_us);
+    }
+
+    if (local_fd >= 0)
+        close(local_fd);
+    return NULL;
+}
+
+static void pads_sampler_ensure_started(void)
+{
+    pthread_mutex_lock(&g_pads_lock);
+    if (!g_pads_thread_running) {
+        g_pads_thread_stop = false;
+        if (pthread_create(&g_pads_thread, NULL, pads_sampler_thread, NULL) == 0)
+            g_pads_thread_running = true;
+    } else {
+        pthread_cond_broadcast(&g_pads_cond);
+    }
+    pthread_mutex_unlock(&g_pads_lock);
+}
+
+static void pads_sampler_stop(void)
+{
+    pthread_mutex_lock(&g_pads_lock);
+    if (!g_pads_thread_running) {
+        pthread_mutex_unlock(&g_pads_lock);
+        return;
+    }
+    g_pads_thread_stop = true;
+    pthread_cond_broadcast(&g_pads_cond);
+    pthread_mutex_unlock(&g_pads_lock);
+
+    pthread_join(g_pads_thread, NULL);
+
+    pthread_mutex_lock(&g_pads_lock);
+    g_pads_thread_running = false;
+    g_pads_thread_stop = false;
+    pthread_mutex_unlock(&g_pads_lock);
+}
+
+int inni_wheel_pads_poll_delta(int *out_steps, int steps_per_rev)
+{
+    (void)steps_per_rev; /* Enforced system-wide via g_wheel_cfg */
+    if (out_steps) *out_steps = 0;
+    if (!g_pads_enabled)
+        return 0;
+    if (!g_wheel_cfg_loaded)
+        inni_wheel_reload_config();
+
+    pthread_mutex_lock(&g_pads_lock);
+    if (g_pads_thread_running) {
+        int steps = g_pads_pending_steps;
+        g_pads_pending_steps = 0;
+        pthread_mutex_unlock(&g_pads_lock);
+        if (out_steps) *out_steps = steps;
+        return steps != 0 ? 1 : 0;
+    }
+    int mask = pads_read_fd(&g_pads_fd);
+    int emit = pads_process_mask_locked(mask, wheel_now_ms());
+    pthread_mutex_unlock(&g_pads_lock);
+
     if (out_steps) *out_steps = emit;
     return emit != 0 ? 1 : 0;
 }
@@ -693,11 +796,13 @@ uint32_t inni_wheel_pads_get_touch_gen(void)
 
 void inni_wheel_pads_flush_pending(void)
 {
+    pthread_mutex_lock(&g_pads_lock);
     g_pads_pending_steps = 0;
     g_pads_accum_fp = 0;
     g_pads_coast_vel_fp = 0;
     g_pads_coast_accum_fp = 0;
     g_pads_coasting = false;
+    pthread_mutex_unlock(&g_pads_lock);
 }
 
 int inni_wheel_pads_abc_step_divider(void)
@@ -712,18 +817,39 @@ static int pads_try_emit_event(struct inni_input_event *out_ev, bool nonblock_dr
     if (!g_pads_enabled || g_tpd_state == 0)
         return 0;
 
+    uint64_t now = wheel_now_ms();
+    pthread_mutex_lock(&g_pads_lock);
+    if (g_pads_thread_running) {
+        if (g_pads_pending_steps != 0 &&
+            (!nonblock_drain || g_pads_last_emit_ms == 0 || (now - g_pads_last_emit_ms) >= 12ULL)) {
+            int step = (g_pads_pending_steps > 0) ? 1 : -1;
+            g_pads_pending_steps -= step;
+            g_pads_last_emit_ms = now;
+            pthread_mutex_unlock(&g_pads_lock);
+            if (out_ev) {
+                out_ev->keycode = (step > 0) ? KEY_DOWN : KEY_UP;
+                out_ev->value = 1;
+                out_ev->is_accdet = false;
+                out_ev->button = (step > 0) ? INNI_BTN_SCROLL_FWD : INNI_BTN_SCROLL_BACK;
+            }
+            return 1;
+        }
+        pthread_mutex_unlock(&g_pads_lock);
+        return 0;
+    }
+    pthread_mutex_unlock(&g_pads_lock);
+
     if (nonblock_drain) {
-        uint64_t now = wheel_now_ms();
         if (g_pads_last_poll_ms != 0 && (now - g_pads_last_poll_ms) < 8ULL)
             return 0;
     }
 
-    g_pads_last_poll_ms = wheel_now_ms();
+    g_pads_last_poll_ms = now;
     int psteps = 0;
     if (inni_wheel_pads_poll_delta(&psteps, 16) && psteps != 0) {
         int step = (psteps > 0) ? 1 : -1;
         g_pads_pending_steps += (psteps - step);
-        g_pads_last_emit_ms = wheel_now_ms();
+        g_pads_last_emit_ms = now;
         if (out_ev) {
             out_ev->keycode = (step > 0) ? KEY_DOWN : KEY_UP;
             out_ev->value = 1;
@@ -804,6 +930,7 @@ int inni_input_init(void)
 
 void inni_input_close(void)
 {
+    pads_sampler_stop();
     for (int i = 0; i < INNI_MAX_EVENT_DEVS; i++) {
         if (g_event_fds[i] >= 0) {
             close(g_event_fds[i]);
@@ -897,18 +1024,15 @@ int inni_input_poll(struct inni_input_event *out_ev, int timeout_ms)
     if (!g_input_inited)
         inni_input_init();
 
-    if (g_pads_enabled && g_pads_pending_steps != 0) {
+    if (g_pads_enabled && g_tpd_state != 0) {
         uint64_t now = wheel_now_ms();
-        /* Immediately drop queued steps if finger lifted or stopped (unless inertia coasting). */
-        if (!g_pads_coasting &&
-            ((g_pads_last_step_ms != 0 && (now - g_pads_last_step_ms) >= 25ULL) ||
-             inni_wheel_pads_read_mask() == 0)) {
-            g_pads_pending_steps = 0;
-            g_pads_accum_fp = 0;
-        } else if (timeout_ms != 0 || g_pads_last_emit_ms == 0 || (now - g_pads_last_emit_ms) >= 6ULL) {
+        pthread_mutex_lock(&g_pads_lock);
+        if (g_pads_pending_steps != 0 &&
+            (timeout_ms != 0 || g_pads_last_emit_ms == 0 || (now - g_pads_last_emit_ms) >= 12ULL)) {
             int step = (g_pads_pending_steps > 0) ? 1 : -1;
             g_pads_pending_steps -= step;
             g_pads_last_emit_ms = now;
+            pthread_mutex_unlock(&g_pads_lock);
             if (out_ev) {
                 out_ev->keycode = (step > 0) ? KEY_DOWN : KEY_UP;
                 out_ev->value = 1;
@@ -918,6 +1042,7 @@ int inni_input_poll(struct inni_input_event *out_ev, int timeout_ms)
             inni_display_notify_activity();
             return 1;
         }
+        pthread_mutex_unlock(&g_pads_lock);
     }
 
     struct pollfd pfds[INNI_MAX_EVENT_DEVS];
@@ -1020,8 +1145,9 @@ void inni_input_set_touch_scanning(bool enabled)
     int target = enabled ? 1 : 0;
     if (!enabled && g_tpd_state == target)
         return;
-    g_tpd_state = target;
 
+    pthread_mutex_lock(&g_pads_lock);
+    g_tpd_state = target;
     if (!enabled) {
         g_pads_raw_angle4096 = -1;
         g_pads_smooth_fp = 0;
@@ -1032,16 +1158,25 @@ void inni_input_set_touch_scanning(bool enabled)
         g_pads_coast_vel_fp = 0;
         g_pads_coast_accum_fp = 0;
         g_pads_last_mask = 0;
+        g_pads_cur_mask = 0;
+        g_pads_cur_touched = false;
         g_pads_last_touch_ms = 0;
         g_pads_last_emit_ms = 0;
         g_pads_flick_streak = 0;
         g_pads_coasting = false;
-        if (g_pads_enabled && inni_wheel_pads_available()) {
-            int pfd = open(INNI_WHEEL_PADS_PROC, O_WRONLY | O_CLOEXEC);
-            if (pfd >= 0) {
-                (void)!write(pfd, "0\n", 2);
-                close(pfd);
-            }
+        g_pads_raw_vel_u256_s = 0;
+        g_pads_raw_vel_streak = 0;
+        g_pads_fast_travel4096 = 0;
+        g_pads_last_mult = 1;
+        pthread_cond_broadcast(&g_pads_cond);
+    }
+    pthread_mutex_unlock(&g_pads_lock);
+
+    if (!enabled && g_pads_enabled && inni_wheel_pads_available()) {
+        int pfd = open(wheel_pads_proc_path(), O_WRONLY | O_CLOEXEC);
+        if (pfd >= 0) {
+            (void)!write(pfd, "0\n", 2);
+            close(pfd);
         }
     }
 
@@ -1060,10 +1195,14 @@ void inni_input_set_touch_scanning(bool enabled)
             (void)!write(pfd, "1\n", 2);
             close(pfd);
         }
+        pthread_mutex_lock(&g_pads_lock);
         g_pads_raw_angle4096 = -1;
         g_pads_smooth_fp = 0;
         g_pads_accum_fp = 0;
         g_pads_deadband_rem = 16;
+        pthread_cond_broadcast(&g_pads_cond);
+        pthread_mutex_unlock(&g_pads_lock);
+        pads_sampler_ensure_started();
     }
 }
 

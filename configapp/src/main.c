@@ -5227,9 +5227,28 @@ static void handle_button(uint32_t btn)
             static uint64_t s_abc_ignore_until_ms = 0;
             if (!g_abc_active || !same_dir) s_abc_div = 0;
             int abc_thresh = 20;
-            if (total_rows >= 8 &&
+            bool want_abc = total_rows >= 8 &&
                 (g_abc_active ||
-                 (smooth ? fast_by_velocity : g_scroll_fast_streak >= abc_thresh))) {
+                 (smooth ? fast_by_velocity : g_scroll_fast_streak >= abc_thresh));
+            if (want_abc && !g_abc_active) {
+                int step = (total_rows > 64) ? (total_rows / 64) : 1;
+                int prev = -1, transitions = 0, inversions = 0, distinct = 0;
+                char tmp_l[8];
+                for (int i = 0; i < total_rows; i += step) {
+                    int b = cfg_abc_bucket(cfg_row_label(pg, i), tmp_l, sizeof(tmp_l));
+                    if (prev >= 0 && b != prev) {
+                        transitions++;
+                        if (b < prev) inversions++;
+                        else distinct++;
+                    } else if (prev < 0) {
+                        distinct = 1;
+                    }
+                    prev = b;
+                }
+                if (distinct < 3 || (inversions > 1 && inversions * 10 > transitions))
+                    want_abc = false;
+            }
+            if (want_abc) {
                 bool was_active = g_abc_active;
                 g_abc_active = true;
                 g_abc_until_ms = tnow + 500;

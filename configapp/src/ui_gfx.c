@@ -2026,7 +2026,6 @@ void gfx_draw_loading_overlay(const char *title, const char *subtitle, uint64_t 
     uint32_t card_a = (uint32_t)(alpha * 245.0f + 0.5f);
     if (card_a > 255) card_a = 255;
     gfx_fill_round_rect(cx, cy, cw, ch, 28, (card_a << 24) | (COL_MODAL_BG & 0x00FFFFFFU));
-    gfx_stroke_round_rect(cx, cy, cw, ch, 28, 2, (card_a << 24) | (COL_MODAL_BORDER & 0x00FFFFFFU));
 
     gfx_draw_spinner(UI_W / 2, cy + 50, 52, COL_TEXT, now_ms, alpha);
 

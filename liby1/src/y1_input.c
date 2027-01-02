@@ -492,8 +492,8 @@ int y1_wheel_pads_poll_delta(int *out_steps, int steps_per_rev)
 
     /* Shortest signed modular difference on 4096-unit ring (-2048..+2047) */
     int raw_delta = ((raw4096 - g_pads_raw_angle4096 + 6144) & 4095) - 2048;
-    if (raw_delta > 768 || raw_delta < -768) {
-        /* Reject abrupt finger jumps (> 3 half-pads in one poll) */
+    if (raw_delta > 1536 || raw_delta < -1536) {
+        /* Reject only true opposite-side jumps (> 135 deg in one poll) */
         g_pads_raw_angle4096 = raw4096;
         g_pads_smooth_fp = raw4096;
         g_pads_accum_fp = 0;
@@ -874,13 +874,13 @@ int y1_input_poll(struct y1_input_event *out_ev, int timeout_ms)
 
     if (g_pads_enabled && g_pads_pending_steps != 0) {
         uint64_t now = wheel_now_ms();
-        /* Immediately drop queued steps if finger lifted or stopped (unless inertia coasting). */
-        if (!g_pads_coasting &&
-            ((g_pads_last_step_ms != 0 && (now - g_pads_last_step_ms) >= 25ULL) ||
-             y1_wheel_pads_read_mask() == 0)) {
+        /* Only drop queued steps if the finger actually lifted (unless inertia coasting).
+         * Do NOT drop on frame render time >= 25ms, or heavy screens like Cover Flow
+         * and ABC scroll silently discard accelerated wheel steps. */
+        if (!g_pads_coasting && timeout_ms != 0 && y1_wheel_pads_read_mask() == 0) {
             g_pads_pending_steps = 0;
             g_pads_accum_fp = 0;
-        } else if (timeout_ms != 0 || g_pads_last_emit_ms == 0 || (now - g_pads_last_emit_ms) >= 6ULL) {
+        } else {
             int step = (g_pads_pending_steps > 0) ? 1 : -1;
             g_pads_pending_steps -= step;
             g_pads_last_emit_ms = now;
