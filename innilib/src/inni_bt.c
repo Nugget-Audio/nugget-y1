@@ -1430,6 +1430,46 @@ static bool avdtp_request_next_sink_capabilities(void)
     return true;
 }
 
+static void avdtp_reset_stream_state(bool reset_sig)
+{
+    if (!reset_sig && cid_avdtp_med_remote != 0 && acl_handle != 0xFFFF) {
+        uint8_t dreq[4] = {
+            (uint8_t)(cid_avdtp_med_remote & 0xFF), (uint8_t)(cid_avdtp_med_remote >> 8),
+            (uint8_t)(CID_AVDTP_MED_LOCAL & 0xFF),  (uint8_t)(CID_AVDTP_MED_LOCAL >> 8)
+        };
+        l2cap_send_sig(L2CAP_DISCONN_REQ, l2cap_ident++, dreq, 4);
+    }
+    a2dp_streaming = false;
+    avdtp_start_sent = false;
+    avdtp_start_retries = 0;
+    avdtp_start_ms = 0;
+    avdtp_endpoint_configured = false;
+    avdtp_discover_sent = false;
+    avdtp_discover_retries = 0;
+    avdtp_discover_ms = 0;
+    avdtp_cap_query_ms = 0;
+    avdtp_open_ms = 0;
+    avdtp_opening_media = false;
+    cid_avdtp_med_remote = 0;
+    avdtp_med_local_conf_done = false;
+    avdtp_med_remote_conf_done = false;
+    if (reset_sig) {
+        cid_avdtp_sig_remote = 0;
+        avdtp_sig_conn_requested = false;
+        avdtp_sig_conn_retries = 0;
+        avdtp_sig_local_conf_done = false;
+        avdtp_sig_remote_conf_done = false;
+        avdtp_sig_ready_ms = 0;
+        acl_connect_ms = bt_monotonic_ms();
+    } else {
+        avdtp_sig_ready_ms = bt_monotonic_ms();
+    }
+    if (acl_handle != 0xFFFF)
+        bt_state = INNI_BT_STATE_CONNECTED;
+    if (bt_receiver_mode)
+        inni_audio_receiver_set_active(false, a2dp_sample_rate());
+}
+
 static void handle_avdtp_sig_pdu(const uint8_t *pdu, uint16_t len)
 {
     if (len < 2)
@@ -1535,6 +1575,7 @@ static void handle_avdtp_sig_pdu(const uint8_t *pdu, uint16_t len)
                 reinit_a2dp_encoder();
                 avdtp_send_accept(hdr, sig_id, NULL, 0);
                 a2dp_streaming = true;
+                avdtp_start_retries = 0;
                 bt_state = INNI_BT_STATE_STREAMING;
                 bt_log("A2DP STREAMING STARTED (remote initiated)\n");
                 bt_enter_streaming_power_save();
@@ -1549,19 +1590,18 @@ static void handle_avdtp_sig_pdu(const uint8_t *pdu, uint16_t len)
                 avdtp_send_accept(hdr, sig_id, NULL, 0);
                 a2dp_streaming = false;
                 avdtp_start_sent = false;
+                avdtp_start_retries = 0;
+                avdtp_start_ms = bt_monotonic_ms();
                 bt_state = INNI_BT_STATE_CONNECTED;
+                bt_log("A2DP SUSPENDED by remote; will auto-recover AVDTP_START\n");
                 if (bt_receiver_mode)
                     inni_audio_receiver_set_active(false, a2dp_sample_rate());
                 break;
             case AVDTP_CLOSE:
             case AVDTP_ABORT:
                 avdtp_send_accept(hdr, sig_id, NULL, 0);
-                a2dp_streaming = false;
-                avdtp_start_sent = false;
-                avdtp_open_ms = 0;
-                cid_avdtp_med_remote = 0;
-                if (bt_receiver_mode)
-                    inni_audio_receiver_set_active(false, a2dp_sample_rate());
+                bt_log("A2DP CLOSED/ABORTED by remote; resetting stream state for recovery\n");
+                avdtp_reset_stream_state(false);
                 break;
             case AVDTP_DELAYREPORT:
                 avdtp_send_accept(hdr, sig_id, NULL, 0);
@@ -1672,6 +1712,7 @@ static void handle_avdtp_sig_pdu(const uint8_t *pdu, uint16_t len)
                 }
                 reinit_a2dp_encoder();
                 a2dp_streaming = true;
+                avdtp_start_retries = 0;
                 bt_state = INNI_BT_STATE_STREAMING;
                 bt_log("A2DP STREAMING STARTED (local initiated)\n");
                 bt_enter_streaming_power_save();
@@ -1692,9 +1733,18 @@ static void handle_avdtp_sig_pdu(const uint8_t *pdu, uint16_t len)
             avdtp_sig_ready_ms = bt_monotonic_ms();
         } else if (sig_id == AVDTP_OPEN) {
             bt_log("AVDTP_OPEN rejected by remote; resetting endpoint discovery\n");
-            avdtp_endpoint_configured = false;
-            avdtp_discover_sent = false;
-            avdtp_sig_ready_ms = bt_monotonic_ms();
+            avdtp_reset_stream_state(false);
+        } else if (sig_id == AVDTP_START) {
+            uint8_t err = (len >= 3) ? pdu[2] : 0;
+            char msg[128];
+            snprintf(msg, sizeof(msg), "AVDTP_START rejected by remote (err=0x%02X, retries=%d)\n",
+                     err, avdtp_start_retries);
+            bt_log(msg);
+            if (err == 0x31 || err == 0x13 || avdtp_start_retries >= 3) {
+                /* BAD_STATE / SEP_NOT_IN_USE (common after TWS earbud role switch):
+                 * tear down stale media CID if needed and re-negotiate the stream. */
+                avdtp_reset_stream_state(false);
+            }
         } else if (sig_id == AVDTP_GET_ALL_CAPABILITIES && remote_seid != 0) {
             uint8_t param[1] = { (uint8_t)(remote_seid << 2) };
             avdtp_send_cmd(AVDTP_GET_CAPABILITIES, param, sizeof(param));
@@ -2861,18 +2911,13 @@ static void handle_l2cap_sig(const uint8_t *sig, uint16_t len)
                     l2cap_send_sig(L2CAP_DISCONN_RSP, ident, rsp, 4);
                     if (dcid == CID_SDP_LOCAL || scid == cid_sdp_remote) cid_sdp_remote = 0;
                     if (dcid == CID_AVDTP_MED_LOCAL || scid == cid_avdtp_med_remote) {
+                        bt_log("A2DP media channel disconnected by remote; scheduling stream recovery\n");
                         cid_avdtp_med_remote = 0;
-                        a2dp_streaming = false;
-                        if (bt_receiver_mode)
-                            inni_audio_receiver_set_active(false,
-                                                          a2dp_sample_rate());
+                        avdtp_reset_stream_state(false);
                     }
                     if (dcid == CID_AVDTP_SIG_LOCAL || scid == cid_avdtp_sig_remote) {
-                        cid_avdtp_sig_remote = 0;
-                        a2dp_streaming = false;
-                        if (bt_receiver_mode)
-                            inni_audio_receiver_set_active(false,
-                                                          a2dp_sample_rate());
+                        bt_log("A2DP signaling channel disconnected by remote; scheduling full AVDTP recovery\n");
+                        avdtp_reset_stream_state(true);
                     }
                     if (dcid == CID_BIP_LOCAL || scid == cid_bip_remote) {
                         cid_bip_remote = 0;
@@ -4991,14 +5036,22 @@ static void *bt_worker_thread(void *arg)
                 l2cap_send_conn_req(PSM_AVDTP, CID_AVDTP_MED_LOCAL);
                 bt_log("Opening A2DP media channel after remote AVDTP_OPEN\n");
             } else if (avdtp_endpoint_configured && cid_avdtp_med_remote != 0 &&
-                       avdtp_med_local_conf_done && avdtp_med_remote_conf_done &&
-                       avdtp_start_retries < 3 &&
-                       (avdtp_start_ms == 0 || now_ms - avdtp_start_ms >= 2000)) {
-                avdtp_start_retries++;
-                avdtp_start_ms = now_ms;
-                uint8_t start_param[1] = { (uint8_t)(remote_seid << 2) };
-                avdtp_send_cmd(AVDTP_START, start_param, 1);
-                bt_log("Retrying AVDTP_START on open media channel\n");
+                       avdtp_med_local_conf_done && avdtp_med_remote_conf_done) {
+                uint32_t retry_interval = (avdtp_start_retries < 3) ? 2000U : 4000U;
+                if (avdtp_start_ms == 0 || now_ms - avdtp_start_ms >= retry_interval) {
+                    avdtp_start_retries++;
+                    avdtp_start_ms = now_ms;
+                    if (avdtp_start_retries >= 6) {
+                        /* Persistent failure to restart on existing media channel
+                         * (e.g. TWS primary/secondary handover): re-discover & re-open. */
+                        bt_log("AVDTP_START stalled after retries; resetting stream for re-negotiation\n");
+                        avdtp_reset_stream_state(false);
+                    } else {
+                        uint8_t start_param[1] = { (uint8_t)(remote_seid << 2) };
+                        avdtp_send_cmd(AVDTP_START, start_param, 1);
+                        bt_log("Retrying AVDTP_START on open media channel\n");
+                    }
+                }
             }
         }
 
