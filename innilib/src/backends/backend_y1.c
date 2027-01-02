@@ -22,6 +22,8 @@ void inni_backend_fill_y1(struct inni_hal_backend *b, enum inni_kernel_kind kkin
     b->legacy_eac_dev = "/dev/eac";
     b->speaker_ctl_name = nugget ? "Speaker Playback Switch" : NULL;
     b->legacy_usb_dir = "/sys/class/android_usb/android0";
+    b->video_dev      = "/dev/Vcodec";
+    b->video_helper   = "/mnt/sdcard/.system/mtk_bionic/bin/y1_vdec_hw";
     b->wheel_pads_proc  = "/proc/y1_wheel_pads";
     b->refresh_proc     = "/proc/y1_refresh";
     b->eco_mode_proc    = "/proc/dispsys/eco_mode";
@@ -57,4 +59,12 @@ void inni_backend_fill_y1(struct inni_hal_backend *b, enum inni_kernel_kind kkin
     snprintf(b->caps.sdcard_root,   sizeof(b->caps.sdcard_root),   "/mnt/sdcard");
     b->caps.internal_root[0] = '\0';
     snprintf(b->caps.system_dir,    sizeof(b->caps.system_dir),    "/mnt/sdcard/.system");
+
+    b->caps.has_hw_video     = true;
+    b->caps.video_codec_mask = INNI_VIDEO_CODEC_MASK_H264;
+    b->caps.video_backend    = INNI_VIDEO_BACKEND_Y1_MTK;
+    b->caps.video_max_width  = 1280;
+    b->caps.video_max_height = 720;
+    b->caps.video_max_refs   = 16;
+    b->caps.video_max_frames = 16;
 }

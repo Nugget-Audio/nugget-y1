@@ -44,6 +44,7 @@ extern long  write(int fd, const void *buf, size_t count);
 extern int   ftruncate(int fd, long length);
 extern void *mmap(void *addr, size_t length, int prot, int flags, int fd, long offset);
 extern int   munmap(void *addr, size_t length);
+extern int   ioctl(int fd, unsigned long request, ...);
 extern void  _exit(int status);
 extern void *dlopen(const char *filename, int flag);
 extern void *dlsym(void *handle, const char *symbol);
@@ -56,6 +57,7 @@ extern int   symlink(const char *target, const char *linkpath);
 #define O_RDWR     2
 #define O_CREAT    0100
 #define O_APPEND   02000
+#define O_TRUNC    01000
 #define PROT_READ  1
 #define PROT_WRITE 2
 #define MAP_SHARED 1
@@ -95,6 +97,148 @@ static void klog_str_int(const char *prefix, int val)
     klog_str(buf);
 }
 
+static void klog_str_hex(const char *prefix, unsigned int val)
+{
+    char buf[96];
+    size_t p = 0;
+    const char *hex = "0123456789abcdef";
+    while (prefix[p] && p < 64) { buf[p] = prefix[p]; p++; }
+    buf[p++] = '0'; buf[p++] = 'x';
+    for (int i = 7; i >= 0; i--) buf[p++] = hex[(val >> (i * 4)) & 0xf];
+    buf[p++] = '\n'; buf[p] = '\0';
+    klog_str(buf);
+}
+
+static void dump_maps(void)
+{
+    int fd = open("/proc/self/maps", 0 /* O_RDONLY */, 0);
+    int lfd = open("/mnt/sdcard/.system/y1_vdec_maps.log", O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    char buf[1024];
+    long r;
+    if (fd >= 0 && lfd >= 0) {
+        while ((r = read(fd, buf, sizeof(buf))) > 0)
+            write(lfd, buf, (size_t)r);
+    }
+    if (fd >= 0) close(fd);
+    if (lfd >= 0) close(lfd);
+}
+
+struct y1_k_sigaction {
+    void (*handler)(int, void *, void *);
+    unsigned long flags;
+    void (*restorer)(void);
+    unsigned long mask[2];
+};
+
+__attribute__((naked)) static void y1_sig_restorer(void)
+{
+    __asm__ volatile("mov r7, #173\n" "svc #0\n");
+}
+
+static void dump_maps(void);
+
+static void y1_sig_handler(int sig, void *info, void *uc)
+{
+    volatile unsigned long *u = (volatile unsigned long *)uc;
+    unsigned long sp = u[21];
+    unsigned long lr = u[22];
+    unsigned long pc = u[23];
+    unsigned long fault = u[25];
+    dump_maps();
+    klog_str_int("[y1_vdec_hw] fatal signal=", sig);
+    if (info) {
+        /* siginfo_t si_addr is at offset 12 on ARM */
+        unsigned long addr = ((volatile unsigned long *)info)[3];
+        klog_str_hex("[y1_vdec_hw] si_addr=", (unsigned int)addr);
+    }
+    klog_str_hex("[y1_vdec_hw] fault=", (unsigned int)fault);
+    klog_str_hex("[y1_vdec_hw] pc=", (unsigned int)pc);
+    klog_str_hex("[y1_vdec_hw] lr=", (unsigned int)lr);
+    klog_str_hex("[y1_vdec_hw] sp=", (unsigned int)sp);
+    if (sp >= 0x1000) {
+        volatile unsigned long *st = (volatile unsigned long *)sp;
+        for (int i = 0; i < 12; i++)
+            klog_str_hex("[y1_vdec_hw] stack=", (unsigned int)st[i]);
+    }
+    _exit(99);
+}
+
+static void install_sig_handlers(void)
+{
+    static struct y1_k_sigaction sa;
+    static const int sigs[] = { 11, 7, 4, 8, 6 };
+    sa.handler = y1_sig_handler;
+    sa.flags = 4; /* SA_SIGINFO */
+    sa.restorer = y1_sig_restorer;
+    sa.mask[0] = 0; sa.mask[1] = 0;
+    for (unsigned int i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) {
+        register long r0 __asm__("r0") = sigs[i];
+        register long r1 __asm__("r1") = (long)&sa;
+        register long r2 __asm__("r2") = 0;
+        register long r3 __asm__("r3") = 8;
+        register long r7 __asm__("r7") = 174; /* __NR_rt_sigaction */
+        __asm__ volatile("svc #0" : "+r"(r0) : "r"(r1), "r"(r2), "r"(r3), "r"(r7) : "memory");
+    }
+}
+
+/* Capture MediaTek xlog messages from the stock Bionic libraries. */
+int __xlog_buf_printf(int level, const char *fmt, ...);
+int __xlog_buf_printf(int level, const char *fmt, ...)
+{
+    __builtin_va_list ap;
+    char buf[640];
+    size_t p = 0;
+    const char *s = fmt ? fmt : "(null)";
+    const char *pfx = "[xlog] ";
+    (void)level;
+
+    while (*pfx && p < 600) buf[p++] = *pfx++;
+    __builtin_va_start(ap, fmt);
+    while (*s && p < 600) {
+        if (*s != '%') { buf[p++] = *s++; continue; }
+        s++;
+        if (*s == '%') { buf[p++] = '%'; s++; continue; }
+        while (*s && (*s == '-' || *s == '+' || *s == ' ' || *s == '#' ||
+                      *s == '0' || (*s >= '1' && *s <= '9') || *s == '.' ||
+                      *s == 'l' || *s == 'z')) s++;
+        if (!*s) break;
+        if (*s == 's') {
+            const char *a = __builtin_va_arg(ap, const char *);
+            if (!a) a = "(null)";
+            while (*a && p < 600) buf[p++] = *a++;
+        } else if (*s == 'c') {
+            buf[p++] = (char)__builtin_va_arg(ap, int);
+        } else if (*s == 'd' || *s == 'i') {
+            int v = __builtin_va_arg(ap, int);
+            unsigned int u;
+            char tmp[16];
+            int tp = 0;
+            if (v < 0) { buf[p++] = '-'; u = (unsigned int)(-(long long)v); }
+            else u = (unsigned int)v;
+            if (!u) tmp[tp++] = '0';
+            while (u && tp < 15) { tmp[tp++] = (char)('0' + (u % 10)); u /= 10; }
+            while (tp > 0 && p < 600) buf[p++] = tmp[--tp];
+        } else if (*s == 'u' || *s == 'x' || *s == 'X' || *s == 'p') {
+            unsigned int u = (unsigned int)__builtin_va_arg(ap, unsigned int);
+            char tmp[16];
+            int tp = 0;
+            const char *hex = (*s == 'X') ? "0123456789ABCDEF" : "0123456789abcdef";
+            if (*s == 'p') { buf[p++] = '0'; buf[p++] = 'x'; }
+            if (!u) tmp[tp++] = '0';
+            while (u && tp < 15) { tmp[tp++] = hex[u & 0xf]; u >>= 4; }
+            while (tp > 0 && p < 600) buf[p++] = tmp[--tp];
+        } else {
+            buf[p++] = '%'; if (p < 600) buf[p++] = *s;
+        }
+        s++;
+    }
+    __builtin_va_end(ap);
+    if (p < 600) buf[p++] = '\n';
+    buf[p] = '\0';
+    klog_str(buf);
+    return 0;
+}
+
 /* =========================================================================
  * MT6572 MediaTek VDEC Driver ABI (disassembled & verified from libvcodecdrv.so
  * and libvcodec_utility.so)
@@ -131,6 +275,114 @@ typedef struct {
     uint32_t pvReserved;     /* +0x20: VcodecM4u handle */
     uint32_t u4ReservedSize; /* +0x24 */
 } VAL_MEMORY_T;
+
+/* Custom /dev/Vcodec CMA allocator ioctls (see kernels/y1/platform/y1_vdec.c).
+ * Exported with -Wl,--export-dynamic so these override the M4U-based
+ * eVideoMemAlloc/eVideoMemFree from libvcodec_utility.so for libvcodecdrv. */
+#define Y1_VDEC_IOC_ALLOC 0xC0105901UL
+#define Y1_VDEC_IOC_FREE  0xC0105902UL
+
+struct y1_vdec_alloc_req {
+    uint32_t size;
+    uint32_t align;
+    uint32_t pa;
+    uint32_t size_out;
+};
+
+static int g_y1_mem_fd = -1;
+
+static int y1_mem_alloc(uint32_t size, uint32_t align, uint32_t *pa_out,
+                        uint32_t *va_out, uint32_t *size_out)
+{
+    struct y1_vdec_alloc_req req;
+    void *va;
+    uint32_t len;
+
+    if (align > 4096)
+        return -1;
+    if (align == 0)
+        align = 1;
+    if (g_y1_mem_fd < 0)
+        g_y1_mem_fd = open("/dev/Vcodec", O_RDWR, 0);
+    if (g_y1_mem_fd < 0) {
+        klog_str_int("[y1_vdec_hw] open /dev/Vcodec failed fd=", g_y1_mem_fd);
+        return -1;
+    }
+
+    memset(&req, 0, sizeof(req));
+    req.size = size;
+    req.align = align;
+    {
+        int irc = ioctl(g_y1_mem_fd, Y1_VDEC_IOC_ALLOC, &req);
+        if (irc != 0 || !req.pa) {
+            klog_str_int("[y1_vdec_hw] alloc ioctl rc=", irc);
+            klog_str_int("[y1_vdec_hw] alloc size=", (int)size);
+            klog_str_int("[y1_vdec_hw] alloc pa=", (int)req.pa);
+            klog_str_int("[y1_vdec_hw] alloc size_out=", (int)req.size_out);
+            return -1;
+        }
+    }
+    len = req.size_out ? req.size_out : ((size + 4095U) & ~4095U);
+    va = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, g_y1_mem_fd, (long)req.pa);
+    if (va == MAP_FAILED) {
+        klog_str_int("[y1_vdec_hw] alloc mmap failed pa=", (int)req.pa);
+        struct y1_vdec_alloc_req free_req;
+        memset(&free_req, 0, sizeof(free_req));
+        free_req.pa = req.pa;
+        ioctl(g_y1_mem_fd, Y1_VDEC_IOC_FREE, &free_req);
+        return -1;
+    }
+    *pa_out = req.pa;
+    *va_out = (uint32_t)(uintptr_t)va;
+    *size_out = len;
+    return 0;
+}
+
+int eVideoMemAlloc(VAL_MEMORY_T *prParam, uint32_t u4ParamSize)
+{
+    uint32_t pa = 0, va = 0, sz = 0;
+
+    (void)u4ParamSize;
+    if (!prParam || !prParam->u4MemSize)
+        return 1;
+    if (y1_mem_alloc(prParam->u4MemSize, prParam->u4Alignment,
+                     &pa, &va, &sz) != 0) {
+        klog_str("[y1_vdec_hw] eVideoMemAlloc failed\n");
+        return 1;
+    }
+    prParam->pvMemVa = va;
+    prParam->pvMemPa = pa;
+    prParam->pvAlignMemVa = va;
+    prParam->pvAlignMemPa = pa;
+    prParam->u4MemSize = sz;
+    prParam->pvReserved = 0;
+    prParam->u4ReservedSize = 0;
+    klog_str_int("[y1_vdec_hw] alloc ok size=", (int)sz);
+    klog_str_int("[y1_vdec_hw] alloc ok pa=", (int)pa);
+    return VAL_RESULT_NO_ERROR;
+}
+
+int eVideoMemFree(VAL_MEMORY_T *prParam, uint32_t u4ParamSize)
+{
+    uint32_t pa, va, len;
+
+    (void)u4ParamSize;
+    if (!prParam)
+        return VAL_RESULT_NO_ERROR;
+    pa = prParam->pvAlignMemPa ? prParam->pvAlignMemPa : prParam->pvMemPa;
+    va = prParam->pvAlignMemVa ? prParam->pvAlignMemVa : prParam->pvMemVa;
+    len = (prParam->u4MemSize + 4095U) & ~4095U;
+    if (va && len)
+        munmap((void *)(uintptr_t)va, len);
+    if (g_y1_mem_fd >= 0 && pa) {
+        struct y1_vdec_alloc_req req;
+        memset(&req, 0, sizeof(req));
+        req.pa = pa;
+        ioctl(g_y1_mem_fd, Y1_VDEC_IOC_FREE, &req);
+    }
+    memset(prParam, 0, sizeof(*prParam));
+    return VAL_RESULT_NO_ERROR;
+}
 
 /* Verified from eVDecDrvDecode (libvcodecdrv.so @ 0x47b2):
  * rBase.u4VA (+0), rBase.u4PA (+4), rBase.u4Size (+8), u4Read (+12), u4Write (+16) */
@@ -252,6 +504,7 @@ static int write_full(int fd, const void *buf, size_t n)
 int main(int argc, char **argv)
 {
     klog_str("[y1_vdec_hw] main entered\n");
+    install_sig_handlers();
     if (argc < 2)
         _exit(2);
 
@@ -282,10 +535,6 @@ int main(int argc, char **argv)
         _exit(5);
     }
 
-    void *h_util = dlopen("libvcodec_utility.so", RTLD_LAZY);
-    fn_eVideoMemAlloc pMemAlloc = h_util ? (fn_eVideoMemAlloc)dlsym(h_util, "eVideoMemAlloc") : NULL;
-    fn_eVideoMemFree  pMemFree  = h_util ? (fn_eVideoMemFree)dlsym(h_util, "eVideoMemFree") : NULL;
-
     fn_eVDecDrvCreate   pCreate   = (fn_eVDecDrvCreate)dlsym(h_drv, "eVDecDrvCreate");
     fn_eVDecDrvInit     pInit     = (fn_eVDecDrvInit)dlsym(h_drv, "eVDecDrvInit");
     fn_eVDecDrvDecode   pDecode   = (fn_eVDecDrvDecode)dlsym(h_drv, "eVDecDrvDecode");
@@ -293,10 +542,24 @@ int main(int argc, char **argv)
     fn_eVDecDrvDeInit   pDeInit   = (fn_eVDecDrvDeInit)dlsym(h_drv, "eVDecDrvDeInit");
     fn_eVDecDrvRelease  pRelease  = (fn_eVDecDrvRelease)dlsym(h_drv, "eVDecDrvRelease");
 
+    /* Open /dev/Vcodec early through the stock utility so its allocator can
+     * use the VCODEC_ALLOC_NON_CACHE_BUFFER ioctl for all buffers. */
+    {
+        void *h_util = dlopen("libvcodec_utility.so", RTLD_NOW);
+        int (*pValInit)(void *) = h_util ? (int (*)(void *))dlsym(h_util, "eValInit") : NULL;
+        if (pValInit) {
+            uint8_t vp[32];
+            memset(vp, 0, sizeof(vp));
+            int vr = pValInit(vp);
+            klog_str_int("[y1_vdec_hw] early eValInit rc=", vr);
+        } else {
+            klog_str("[y1_vdec_hw] early eValInit missing\n");
+        }
+    }
+
     if (!pCreate || !pInit || !pDecode || !pGetParam || !pDeInit || !pRelease) {
         klog_str("[y1_vdec_hw] missing eVDecDrv symbols\n");
         dlclose(h_drv);
-        if (h_util) dlclose(h_util);
         _exit(6);
     }
 
@@ -305,7 +568,6 @@ int main(int argc, char **argv)
     if (cr != VAL_RESULT_NO_ERROR || !h_dec) {
         klog_str_int("[y1_vdec_hw] eVDecDrvCreate(H264) failed rc=", cr);
         dlclose(h_drv);
-        if (h_util) dlclose(h_util);
         _exit(7);
     }
 
@@ -367,11 +629,11 @@ int main(int argc, char **argv)
 
             /* Allocate M4U-mapped bitstream buffer BEFORE eVDecDrvInit so we
              * never pass a raw userspace malloc VA as a physical/MVA address. */
-            if (!bs_mem_m4u && pMemAlloc) {
+            if (!bs_mem_m4u) {
                 bs_mem.u4MemType   = VAL_MEM_TYPE_FOR_HW_CACHEABLE;
                 bs_mem.u4MemSize   = VDEC_SHM_MAX_PKT;
                 bs_mem.u4Alignment = 64;
-                if (pMemAlloc(&bs_mem, sizeof(bs_mem)) == VAL_RESULT_NO_ERROR &&
+                if (eVideoMemAlloc(&bs_mem, sizeof(bs_mem)) == VAL_RESULT_NO_ERROR &&
                     bs_mem.pvAlignMemVa != 0 && bs_mem.pvAlignMemPa != 0) {
                     bs_mem_m4u = 1;
                 }
@@ -393,7 +655,9 @@ int main(int argc, char **argv)
             rb.u4Read       = rb.rBase.u4VA;
             rb.u4Write      = rb.rBase.u4VA + sz;
 
+            klog_str("[y1_vdec_hw] calling eVDecDrvInit\n");
             VAL_RESULT_T ir = pInit(h_dec, &rb, &seq);
+            klog_str_int("[y1_vdec_hw] eVDecDrvInit rc=", ir);
             if (ir == VAL_RESULT_NO_ERROR) {
                 inited = 1;
                 uint32_t pw = seq.u4PicWidth ? seq.u4PicWidth : 1280;
@@ -413,8 +677,7 @@ int main(int argc, char **argv)
                         dpb_mem[i].u4MemType   = VAL_MEM_TYPE_FOR_HW_CACHEABLE;
                         dpb_mem[i].u4MemSize   = (uint32_t)dpb_frame_sz;
                         dpb_mem[i].u4Alignment = 64;
-                        if (pMemAlloc &&
-                            pMemAlloc(&dpb_mem[i], sizeof(dpb_mem[i])) == VAL_RESULT_NO_ERROR &&
+                        if (eVideoMemAlloc(&dpb_mem[i], sizeof(dpb_mem[i])) == VAL_RESULT_NO_ERROR &&
                             dpb_mem[i].pvAlignMemVa != 0 && dpb_mem[i].pvAlignMemPa != 0) {
                             dpb_m4u[i]     = 1;
                             dpb[i].u4VA    = dpb_mem[i].pvAlignMemVa;
@@ -534,25 +797,13 @@ int main(int argc, char **argv)
         }
     }
 
-    if (inited)
-        pDeInit(h_dec);
-    pRelease(h_dec);
-
-    for (int i = 0; i < MAX_DPB_BUFS; i++) {
-        if (dpb_m4u[i] && pMemFree) {
-            pMemFree(&dpb_mem[i], sizeof(dpb_mem[i]));
-        } else if (dpb_mem[i].pvMemVa) {
-            free((void *)(uintptr_t)dpb_mem[i].pvMemVa);
-        }
-    }
-    if (bs_mem_m4u && pMemFree)
-        pMemFree(&bs_mem, sizeof(bs_mem));
-    if (bs_init_buf)
-        free(bs_init_buf);
-
-    dlclose(h_drv);
-    if (h_util) dlclose(h_util);
-    munmap(shm, VDEC_SHM_TOTAL_SZ);
+    /* Stock eVDecDrvRelease frees the decoder instance buffer before
+     * eValDeInit dereferences it. CMA mappings are unmapped immediately, so
+     * calling it would fault. Exiting closes /dev/Vcodec and lets the driver
+     * free all CMA buffers owned by this process. */
+    (void)inited;
+    (void)pDeInit;
+    (void)pRelease;
     _exit(0);
 }
 

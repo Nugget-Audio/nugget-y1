@@ -1564,3 +1564,49 @@ const char *const * y1_kbd_row_keys_lang(int layout, int lang_id, int page, int 
 {
     return inni_kbd_row_keys_lang(layout, lang_id, page, shift_state, row, out_count);
 }
+
+bool y1_video_available(void)
+{
+    return inni_video_available();
+}
+
+bool y1_video_codec_supported(enum inni_video_codec codec)
+{
+    return inni_video_codec_supported(codec);
+}
+
+enum inni_video_backend y1_video_backend(void)
+{
+    return inni_video_backend();
+}
+
+const char * y1_video_backend_name(void)
+{
+    return inni_video_backend_name();
+}
+
+inni_video_decoder * y1_video_open(const struct inni_video_config *cfg)
+{
+    return inni_video_open(cfg);
+}
+
+int y1_video_decode(inni_video_decoder *dec, const uint8_t *au, size_t au_size,
+                    int64_t pts_ms, struct inni_video_frame *out_frame)
+{
+    return inni_video_decode(dec, au, au_size, pts_ms, out_frame);
+}
+
+int y1_video_flush(inni_video_decoder *dec)
+{
+    return inni_video_flush(dec);
+}
+
+void y1_video_close(inni_video_decoder *dec)
+{
+    inni_video_close(dec);
+}
+
+const char * y1_video_strerror(int rc)
+{
+    return inni_video_strerror(rc);
+}

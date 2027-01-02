@@ -1164,6 +1164,7 @@ if [[ "$BUILD_VIDEO_LIB" -eq 1 ]]; then
     "${CC[@]}" -O3 -mfpu=neon -mfloat-abi=hard -fPIC -shared \
         -I"$SCRIPT_DIR/video" \
         -I"$SCRIPT_DIR/video/include" \
+        -I"$SCRIPT_DIR/innilib/include" \
         -Wl,-rpath,/mnt/sdcard/.system/lib:/mnt/sdcard/.rockbox/lib \
         "$SCRIPT_DIR/video/liby1video.c" \
         "$SCRIPT_DIR"/video/h264_objs/libavcodec/*.o \
@@ -1186,6 +1187,7 @@ if [[ "$BUILD_VIDEO_LIB" -eq 1 ]]; then
             -Wl,-dynamic-linker,/mnt/sdcard/.system/mtk_bionic/bin/linker \
             -Wl,-rpath,/mnt/sdcard/.system/mtk_bionic/lib \
             -Wl,--entry=_start \
+            -Wl,--export-dynamic \
             "$SCRIPT_DIR/video/y1_vdec_hw.c" \
             "$SCRIPT_DIR/video/mtk_bionic/lib/libc.so" \
             "$SCRIPT_DIR/video/mtk_bionic/lib/libdl.so" \
@@ -1214,15 +1216,9 @@ if [[ "$PACKAGE_SDCARD" -eq 1 ]]; then
         "$SD_STAGE/.system/video_cache" \
         "$SD_STAGE/Videos"
 
-    # Set default player (auto-select meui when Rockbox is disabled)
+    # Set default player (default to configapp unless explicitly overridden)
     if [[ -z "$DEFAULT_PLAYER" ]]; then
-        if [[ "$BUILD_ROCKBOX" -eq 1 ]]; then
-            DEFAULT_PLAYER="rockbox"
-        elif [[ "$BUILD_MEUI" -eq 1 ]]; then
-            DEFAULT_PLAYER="meui"
-        else
-            DEFAULT_PLAYER="configapp"
-        fi
+        DEFAULT_PLAYER="configapp"
     fi
     echo "$DEFAULT_PLAYER" > "$SD_STAGE/.system/default_player"
 

@@ -5944,7 +5944,7 @@ int main(int argc, char *argv[])
             }
 
             /* If issues resolved and not currently connected to PC, continue operation! */
-            if (rb_avail && !usb_to_pc) {
+            if (rb_avail && !usb_to_pc && !crashed) {
                 log_line("Issues resolved! Continuing operation...\n");
                 write_sysfs("/sys/class/android_usb/android0/enable", "0\n");
                 write_sysfs("/sys/kernel/config/usb_gadget/nugget/UDC", "\n");

@@ -76,7 +76,13 @@ static enum inni_device_model detect_device_model(void)
         return INNI_MODEL_Y1;
     }
 
-    /* 2. Sysfs hardware heuristics */
+    /* 2. Kernel cmdline / release override (e.g. QEMU -M virt full-system emulation) */
+    if (file_contains("/proc/cmdline", "nugget.device=y2"))
+        return INNI_MODEL_Y2;
+    if (file_contains("/proc/cmdline", "nugget.device=y1"))
+        return INNI_MODEL_Y1;
+
+    /* 3. Sysfs hardware heuristics */
     if (path_exists("/sys/class/backlight/y2-backlight") ||
         path_exists("/sys/class/power_supply/y2-usb-presence") ||
         path_exists("/sys/class/power_supply/BAT0")) {
@@ -156,6 +162,14 @@ static void probe_common_paths(struct inni_hal_backend *b)
         b->legacy_eac_dev = "/dev/eac";
     if (path_exists("/sys/class/android_usb/android0"))
         b->legacy_usb_dir = "/sys/class/android_usb/android0";
+
+    /* Resolve the device node if the backend default is not present. */
+    if (b->caps.video_backend == INNI_VIDEO_BACKEND_Y1_MTK &&
+        (!b->video_dev || !path_exists(b->video_dev)) && path_exists("/dev/Vcodec"))
+        b->video_dev = "/dev/Vcodec";
+    if (b->caps.video_backend == INNI_VIDEO_BACKEND_Y2_VDEC &&
+        (!b->video_dev || !path_exists(b->video_dev)) && path_exists("/dev/y2-vdec"))
+        b->video_dev = "/dev/y2-vdec";
 
     /* Update live CPU core count from sysconf if valid */
     long ncpu = sysconf(_SC_NPROCESSORS_CONF);

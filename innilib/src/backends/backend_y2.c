@@ -19,6 +19,8 @@ void inni_backend_fill_y2(struct inni_hal_backend *b, enum inni_kernel_kind kkin
     b->legacy_eac_dev = NULL;
     b->speaker_ctl_name = "Speaker Playback Switch";
     b->legacy_usb_dir = NULL;
+    b->video_dev      = "/dev/y2-vdec";
+    b->video_helper   = NULL;
     b->wheel_pads_proc  = "/proc/y1_wheel_pads";
     b->refresh_proc     = NULL;
     b->eco_mode_proc    = NULL;
@@ -54,4 +56,12 @@ void inni_backend_fill_y2(struct inni_hal_backend *b, enum inni_kernel_kind kkin
     snprintf(b->caps.sdcard_root,   sizeof(b->caps.sdcard_root),   "/mnt/sdcard");
     snprintf(b->caps.internal_root, sizeof(b->caps.internal_root), "/mnt/internal");
     snprintf(b->caps.system_dir,    sizeof(b->caps.system_dir),    "/mnt/sdcard/.system");
+
+    b->caps.has_hw_video     = true;
+    b->caps.video_codec_mask = INNI_VIDEO_CODEC_MASK_H264 | INNI_VIDEO_CODEC_MASK_MPEG4;
+    b->caps.video_backend    = INNI_VIDEO_BACKEND_Y2_VDEC;
+    b->caps.video_max_width  = 1920;
+    b->caps.video_max_height = 1088;
+    b->caps.video_max_refs   = 16;
+    b->caps.video_max_frames = 24;
 }

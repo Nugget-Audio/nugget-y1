@@ -15,6 +15,7 @@
 #include <linux/input.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -83,6 +84,7 @@ struct y1_pmic_keys {
 	bool headset_mic_present;
 	bool mfb_pressed;
 	int jack_state; /* 0=unplugged, 1=headset_with_mic, 2=headphone_no_mic */
+	unsigned long next_irq_check_jiffies;
 	u32 log_count;
 };
 
@@ -194,19 +196,25 @@ static void y1_pmic_keys_poll(struct work_struct *work)
 
 	/* mt6397 MFD probes right after us and clears INT_CON0/CON1; re-arm PWRKEY
 	 * (never CHRDET while awake — CHRDET is level-high while VBUS is present
-	 * and would storm EINT16 at 34 kHz!). */
-	if (pk->irq > 0 && regmap_read(pk->map, MT6323_INT_CON0, &con0) == 0 &&
-	    ((con0 & MT6323_INT0_PWRKEY) != MT6323_INT0_PWRKEY ||
-	     (con0 & MT6323_INT0_CHRDET))) {
-		if (con0 & MT6323_INT0_CHRDET)
-			regmap_write(pk->map, MT6323_INT_CON0_CLR, MT6323_INT0_CHRDET);
-		regmap_write(pk->map, MT6323_INT_CON0_SET, MT6323_INT0_PWRKEY);
-		regmap_write(pk->map, MT6323_INT_CON1_SET, MT6323_INT1_FCHRKEY);
-		regmap_write(pk->map, MT6323_INT_STATUS0, 0xffff);
-		regmap_write(pk->map, MT6323_INT_STATUS1, 0xffff);
-		if (pk->eint_base) {
-			writel(pk->eint_bit, pk->eint_base + MT6572_EINT_INTACK);
-			writel(pk->eint_bit, pk->eint_base + MT6572_EINT_MASK_CLR);
+	 * and would storm EINT16 at 34 kHz!). Rate-limit this PWRAP read to once
+	 * every 10s once verified so fast headset polling avoids redundant traffic. */
+	if (pk->irq > 0 && time_after_eq(jiffies, pk->next_irq_check_jiffies)) {
+		pk->next_irq_check_jiffies = jiffies + 10 * HZ;
+		if (regmap_read(pk->map, MT6323_INT_CON0, &con0) == 0 &&
+		    ((con0 & MT6323_INT0_PWRKEY) != MT6323_INT0_PWRKEY ||
+		     (con0 & MT6323_INT0_CHRDET))) {
+			if (con0 & MT6323_INT0_CHRDET)
+				regmap_write(pk->map, MT6323_INT_CON0_CLR, MT6323_INT0_CHRDET);
+			regmap_write(pk->map, MT6323_INT_CON0_SET, MT6323_INT0_PWRKEY);
+			regmap_write(pk->map, MT6323_INT_CON1_SET, MT6323_INT1_FCHRKEY);
+			regmap_write(pk->map, MT6323_INT_STATUS0, 0xffff);
+			regmap_write(pk->map, MT6323_INT_STATUS1, 0xffff);
+			if (pk->eint_base) {
+				writel(pk->eint_bit, pk->eint_base + MT6572_EINT_INTACK);
+				writel(pk->eint_bit, pk->eint_base + MT6572_EINT_MASK_CLR);
+			}
+			/* Re-verify sooner if mt6397 just overwrote INT_CON0 */
+			pk->next_irq_check_jiffies = jiffies + HZ;
 		}
 	}
 
@@ -218,6 +226,7 @@ static void y1_pmic_keys_poll(struct work_struct *work)
 	y1_pmic_accdet_sample(pk);
 	{
 		unsigned int next_ms;
+		unsigned long delay;
 
 		if (pk->pressed)
 			next_ms = 20;
@@ -226,8 +235,11 @@ static void y1_pmic_keys_poll(struct work_struct *work)
 		else if (pk->headset_mic_present)
 			next_ms = 120;
 		else
-			next_ms = 1000;
-		schedule_delayed_work(&pk->poll_work, msecs_to_jiffies(next_ms));
+			next_ms = 2000;
+		delay = msecs_to_jiffies(next_ms);
+		if (next_ms >= 1000)
+			delay = round_jiffies_relative(delay);
+		queue_delayed_work(system_power_efficient_wq, &pk->poll_work, delay);
 	}
 }
 
@@ -400,8 +412,10 @@ static int y1_pmic_keys_probe(struct platform_device *pdev)
 		}
 	}
 
+	pk->next_irq_check_jiffies = jiffies;
 	INIT_DELAYED_WORK(&pk->poll_work, y1_pmic_keys_poll);
-	schedule_delayed_work(&pk->poll_work, msecs_to_jiffies(20));
+	queue_delayed_work(system_power_efficient_wq, &pk->poll_work,
+			   msecs_to_jiffies(20));
 	platform_set_drvdata(pdev, pk);
 
 	dev_info(dev, "MT6323 center select key ready (CHRSTATUS=0x%04x)\n", val);
@@ -516,7 +530,9 @@ static int y1_pmic_keys_resume(struct device *dev)
 	dev_info(dev, "resumed from sleep (irq=%d key=%d chrdet=%d pressed=%d)\n",
 		 woke_irq ? 1 : 0, woke_key ? 1 : 0, woke_chrdet ? 1 : 0,
 		 pk->pressed ? 1 : 0);
-	schedule_delayed_work(&pk->poll_work, msecs_to_jiffies(20));
+	pk->next_irq_check_jiffies = jiffies;
+	queue_delayed_work(system_power_efficient_wq, &pk->poll_work,
+			   msecs_to_jiffies(20));
 	return 0;
 }
 

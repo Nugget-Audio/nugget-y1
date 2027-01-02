@@ -24,7 +24,13 @@ BACKEND_SRCS := src/backends/inni_backend.c \
 HW_MODS := inni_display.c inni_cpu.c inni_input.c inni_audio.c inni_tuner.c inni_usb.c inni_bt.c inni_wifi.c
 HW_SRCS := $(foreach f,$(HW_MODS),$(if $(wildcard src/platform/$(DEVICE)/$(f)),src/platform/$(DEVICE)/$(f),src/$(f)))
 
+VIDEO_SRCS := src/inni_video.c \
+              src/inni_video_y1.c \
+              src/inni_video_y2.c \
+              src/inni_video_y2_h264.c
+
 COMMON_SRCS := src/inni_core.c \
+               $(VIDEO_SRCS) \
                src/inni_ipod_sync.c \
                src/inni_modules.c \
                src/inni_a11y.c \

@@ -19,6 +19,8 @@ void inni_backend_fill_generic(struct inni_hal_backend *b, enum inni_kernel_kind
     b->legacy_eac_dev = NULL;
     b->speaker_ctl_name = NULL;
     b->legacy_usb_dir = NULL;
+    b->video_dev      = NULL;
+    b->video_helper   = NULL;
     b->wheel_pads_proc  = "/proc/y1_wheel_pads";
     b->refresh_proc     = NULL;
     b->eco_mode_proc    = NULL;
@@ -54,4 +56,12 @@ void inni_backend_fill_generic(struct inni_hal_backend *b, enum inni_kernel_kind
     snprintf(b->caps.sdcard_root,   sizeof(b->caps.sdcard_root),   "/mnt/sdcard");
     b->caps.internal_root[0] = '\0';
     snprintf(b->caps.system_dir,    sizeof(b->caps.system_dir),    "/mnt/sdcard/.system");
+
+    b->caps.has_hw_video     = false;
+    b->caps.video_codec_mask = 0;
+    b->caps.video_backend    = INNI_VIDEO_BACKEND_NONE;
+    b->caps.video_max_width  = 0;
+    b->caps.video_max_height = 0;
+    b->caps.video_max_refs   = 0;
+    b->caps.video_max_frames = 0;
 }

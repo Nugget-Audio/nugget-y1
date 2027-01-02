@@ -25,6 +25,8 @@ struct inni_hal_backend {
     const char *speaker_ctl_name;   /* ALSA mixer switch name (e.g. "Speaker Playback Switch") or NULL */
     const char *usb_configfs_dir;   /* "/sys/kernel/config/usb_gadget/nugget" or ".../g1" or NULL */
     const char *legacy_usb_dir;     /* "/sys/class/android_usb/android0" or NULL */
+    const char *video_dev;          /* "/dev/Vcodec" (Y1), "/dev/y2-vdec" (Y2) or NULL */
+    const char *video_helper;       /* Y1 Bionic helper binary or NULL */
 
     /* Unified HAL proc/control paths & clickwheel geometry */
     const char *wheel_pads_proc;    /* "/proc/y1_wheel_pads" */
@@ -51,5 +53,24 @@ void inni_backend_fill_generic(struct inni_hal_backend *b, enum inni_kernel_kind
 /* Singleton runtime backend accessor (probes once on first call, thread-safe) */
 const struct inni_hal_backend *inni_backend_get(void);
 void inni_backend_set_speaker_cap(bool enabled);
+
+/* Hardware video backend implementations (runtime-selected by backend kind). */
+struct inni_video_decoder;
+struct inni_video_config;
+struct inni_video_frame;
+
+bool inni_video_y1_probe(void);
+int  inni_video_y1_open(struct inni_video_decoder *dec, const struct inni_video_config *cfg);
+int  inni_video_y1_decode(struct inni_video_decoder *dec, const uint8_t *au, size_t au_size,
+                          int64_t pts_ms, struct inni_video_frame *out_frame);
+int  inni_video_y1_flush(struct inni_video_decoder *dec);
+void inni_video_y1_close(struct inni_video_decoder *dec);
+
+bool inni_video_y2_probe(void);
+int  inni_video_y2_open(struct inni_video_decoder *dec, const struct inni_video_config *cfg);
+int  inni_video_y2_decode(struct inni_video_decoder *dec, const uint8_t *au, size_t au_size,
+                          int64_t pts_ms, struct inni_video_frame *out_frame);
+int  inni_video_y2_flush(struct inni_video_decoder *dec);
+void inni_video_y2_close(struct inni_video_decoder *dec);
 
 #endif /* INNI_BACKEND_H */

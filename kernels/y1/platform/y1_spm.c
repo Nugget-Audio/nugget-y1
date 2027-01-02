@@ -61,6 +61,7 @@ static const unsigned int y1_pmic_lp_regs[] = {
 #define SPM_PROJECT_CODE        (0x0b16U << 16)
 #define SPM_REGWR_CFG_KEY       (SPM_PROJECT_CODE | BIT(0))
 
+#define SPM_VDE_PWR_CON         0x0210
 #define SPM_MFG_PWR_CON         0x0214
 #define SPM_FC1_PWR_CON         0x0218
 #define SPM_PWR_STATUS          0x060c
@@ -72,9 +73,12 @@ static const unsigned int y1_pmic_lp_regs[] = {
 #define PWR_ON_S                BIT(3)
 #define PWR_CLK_DIS             BIT(4)
 #define SRAM_PDN                BIT(8)
+#define SRAM_PDN_MASK           (0xfu << 8)
 #define SRAM_PDN_ACK            BIT(12)
+#define VDE_SRAM_ACK            BIT(12)
 
 #define STA_MFG                 BIT(4)
+#define STA_VDEC                BIT(7)
 #define STA_CPU1                BIT(10)
 
 static void __iomem *g_spm;
@@ -147,6 +151,52 @@ int y1_spm_cpu_kill(unsigned int cpu)
 	writel(con, spm + SPM_FC1_PWR_CON);
 	spin_unlock_irqrestore(&g_spm_lock, flags);
 	return 1;
+}
+
+int y1_spm_vdec_power_on(void)
+{
+	void __iomem *spm = y1_spm_map();
+	unsigned long flags;
+	u32 con;
+	int tries, ret = 0;
+
+	if (!spm)
+		return -ENOMEM;
+	if ((readl(spm + SPM_PWR_STATUS) & STA_VDEC) &&
+	    (readl(spm + SPM_PWR_STATUS_S) & STA_VDEC))
+		return 0;
+
+	spin_lock_irqsave(&g_spm_lock, flags);
+	y1_spm_unlock(spm);
+	con = readl(spm + SPM_VDE_PWR_CON);
+	con |= PWR_ON;
+	writel(con, spm + SPM_VDE_PWR_CON);
+	udelay(1);
+	con |= PWR_ON_S;
+	writel(con, spm + SPM_VDE_PWR_CON);
+	udelay(1);
+	for (tries = 0; tries < 200; tries++) {
+		if ((readl(spm + SPM_PWR_STATUS) & STA_VDEC) &&
+		    (readl(spm + SPM_PWR_STATUS_S) & STA_VDEC))
+			break;
+		udelay(5);
+	}
+	con = readl(spm + SPM_VDE_PWR_CON);
+	con &= ~(PWR_CLK_DIS | PWR_ISO);
+	con |= PWR_RST_B;
+	writel(con, spm + SPM_VDE_PWR_CON);
+	con &= ~SRAM_PDN_MASK;
+	writel(con, spm + SPM_VDE_PWR_CON);
+	for (tries = 0; tries < 200; tries++) {
+		if (!(readl(spm + SPM_VDE_PWR_CON) & VDE_SRAM_ACK))
+			break;
+		udelay(5);
+	}
+	if (!(readl(spm + SPM_PWR_STATUS) & STA_VDEC) ||
+	    !(readl(spm + SPM_PWR_STATUS_S) & STA_VDEC))
+		ret = -ETIMEDOUT;
+	spin_unlock_irqrestore(&g_spm_lock, flags);
+	return ret;
 }
 
 int y1_spm_cpu_boot(unsigned int cpu, phys_addr_t entry_pa)
@@ -317,8 +367,8 @@ static struct cpuidle_driver y1_cpuidle_driver = {
 		},
 		{
 			.enter            = y1_cpuidle_enter_div,
-			.exit_latency     = 25,
-			.target_residency = 200,
+			.exit_latency     = 10,
+			.target_residency = 50,
 			.name             = "DCM-DIV4",
 			.desc             = "MT6572 single-core /4 WFI",
 		},

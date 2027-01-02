@@ -41,12 +41,12 @@
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
 
+#include "innilib.h"
+
 /* =========================================================================
  * MT6572 Hardware Video Decoder (/dev/Vcodec + Bionic y1_vdec_hw helper)
  * ========================================================================= */
 #define MTK_VCODEC_DEV      "/dev/Vcodec"
-#define MTK_M4U_DEV         "/dev/M4U_device"
-#define MTK_VCODEC_KO       "/mnt/sdcard/.system/mtk_bionic/vcodec_kernel_driver.ko"
 #define MTK_BIONIC_HELPER   "/mnt/sdcard/.system/mtk_bionic/bin/y1_vdec_hw"
 #define MTK_BIONIC_LINKER   "/mnt/sdcard/.system/mtk_bionic/bin/linker"
 #define MTK_BIONIC_LIBDIR   "/mnt/sdcard/.system/mtk_bionic/lib"
@@ -61,6 +61,83 @@
 #define VDEC_SHM_MAX_PKT    (512 * 1024)
 #define VDEC_SHM_MAX_YUV    (1280 * 736 * 3 / 2)
 #define VDEC_SHM_TOTAL_SZ   (VDEC_SHM_MAX_PKT + VDEC_SHM_MAX_YUV)
+
+#define NI_VQ_SLOTS 6
+#define NI_VQ_DEPTH 4
+
+struct ni_vqframe {
+    uint16_t *rgb;
+    int64_t   pts_ms;
+    bool      used;
+};
+
+/* =========================================================================
+ * Unified InniLib Hardware Video API (loaded from libinni.so at runtime)
+ * Supports Y1 MT6572 (/dev/Vcodec), Y2 MT6582 (/dev/y2-vdec) and future
+ * backends through the same interface. Falls back to the legacy helper or
+ * the built-in software decoder when libinni.so is absent or unsupported.
+ * ========================================================================= */
+struct ni_video_api {
+    bool (*available)(void);
+    bool (*codec_supported)(enum inni_video_codec codec);
+    enum inni_video_backend (*backend)(void);
+    inni_video_decoder *(*open)(const struct inni_video_config *cfg);
+    int (*decode)(inni_video_decoder *dec, const uint8_t *au, size_t au_size,
+                  int64_t pts_ms, struct inni_video_frame *out_frame);
+    int (*flush)(inni_video_decoder *dec);
+    void (*close)(inni_video_decoder *dec);
+};
+
+static struct ni_video_api g_ni;
+static void *g_ni_handle = NULL;
+static int g_ni_checked = 0;
+static int g_ni_ready = 0;
+
+static void *ni_sym(const char *name)
+{
+    return g_ni_handle ? dlsym(g_ni_handle, name) : NULL;
+}
+
+static int load_ni_video_api(void)
+{
+    if (g_ni_checked)
+        return g_ni_ready;
+    g_ni_checked = 1;
+
+    static const char *const paths[] = {
+        "/mnt/sdcard/.system/lib/libinni.so",
+        "/mnt/sdcard/.system/lib/liby1.so",
+        "/media/sd/.system/lib/libinni.so",
+        "/media/sd/.system/lib/liby1.so",
+        "/.system/lib/libinni.so",
+        "/.system/lib/liby1.so",
+        NULL
+    };
+    for (int i = 0; paths[i]; i++) {
+        g_ni_handle = dlopen(paths[i], RTLD_NOW | RTLD_LOCAL);
+        if (g_ni_handle) break;
+    }
+    if (!g_ni_handle)
+        return 0;
+
+    g_ni.available = (bool (*)(void))ni_sym("inni_video_available");
+    g_ni.codec_supported = (bool (*)(enum inni_video_codec))ni_sym("inni_video_codec_supported");
+    g_ni.backend = (enum inni_video_backend (*)(void))ni_sym("inni_video_backend");
+    g_ni.open = (inni_video_decoder *(*)(const struct inni_video_config *))ni_sym("inni_video_open");
+    g_ni.decode = (int (*)(inni_video_decoder *, const uint8_t *, size_t, int64_t,
+                           struct inni_video_frame *))ni_sym("inni_video_decode");
+    g_ni.flush = (int (*)(inni_video_decoder *))ni_sym("inni_video_flush");
+    g_ni.close = (void (*)(inni_video_decoder *))ni_sym("inni_video_close");
+
+    if (!g_ni.available || !g_ni.open || !g_ni.decode || !g_ni.close) {
+        dlclose(g_ni_handle);
+        g_ni_handle = NULL;
+        memset(&g_ni, 0, sizeof(g_ni));
+        return 0;
+    }
+    g_ni_ready = 1;
+    return 1;
+}
 
 struct vdec_ipc_req {
     uint32_t magic;
@@ -112,60 +189,12 @@ static void ensure_char_dev_from_proc(const char *dev_path, const char *proc_nam
     fclose(fp);
 }
 
-static void ensure_misc_dev_from_proc(const char *dev_path, const char *misc_name)
+static void ensure_mtk_vcodec_ready(void)
 {
-    if (access(dev_path, F_OK) == 0) {
-        (void)chmod(dev_path, 0666);
-        return;
-    }
-    FILE *fp = fopen("/proc/misc", "r");
-    if (!fp)
-        return;
-    char line[128];
-    while (fgets(line, sizeof(line), fp)) {
-        int min = 0;
-        char name[64] = {0};
-        if (sscanf(line, " %d %63s", &min, name) == 2 &&
-            strcasecmp(name, misc_name) == 0) {
-            (void)mknod(dev_path, S_IFCHR | 0666, makedev(10, (unsigned int)min));
-            (void)chmod(dev_path, 0666);
-            break;
-        }
-    }
-    fclose(fp);
-}
-
-static void ensure_mtk_vcodec_module_loaded(void)
-{
-    if (access(MTK_VCODEC_DEV, F_OK) != 0) {
-        int kofd = open(MTK_VCODEC_KO, O_RDONLY | O_CLOEXEC);
-        if (kofd >= 0) {
-            struct stat st;
-            if (fstat(kofd, &st) == 0 && st.st_size > 0 && st.st_size < (2 * 1024 * 1024)) {
-                void *buf = malloc((size_t)st.st_size);
-                if (buf) {
-                    ssize_t rd = read(kofd, buf, (size_t)st.st_size);
-                    if (rd == st.st_size) {
-                        (void)syscall(SYS_init_module, buf, (unsigned long)st.st_size, "");
-                    }
-                    free(buf);
-                }
-            }
-            close(kofd);
-        }
-    }
-
-    /* Create all required MT6572 HW video / M4U / SMI / Bionic device nodes
-     * dynamically from /proc/devices and /proc/misc (Nugget has no ueventd). */
+    /* Built-in Y1 kernel driver owns /dev/Vcodec; create the node from
+     * /proc/devices only if devtmpfs did not create it already. */
     ensure_char_dev_from_proc(MTK_VCODEC_DEV, "Vcodec");
-    ensure_char_dev_from_proc(MTK_M4U_DEV,    "M4U_device");
-    ensure_char_dev_from_proc("/dev/MTK_SMI", "MTK_SMI");
-    ensure_char_dev_from_proc("/dev/sched",   "sched");
-    ensure_misc_dev_from_proc("/dev/ashmem",  "ashmem");
-    ensure_misc_dev_from_proc("/dev/ion",     "ion");
-    ensure_misc_dev_from_proc("/dev/binder",  "binder");
-    ensure_misc_dev_from_proc("/dev/pmem_multimedia", "pmem_multimedia");
-    (void)chmod("/dev/devmap", 0666);
+    (void)chmod(MTK_VCODEC_DEV, 0666);
 
     /* Ensure Android Bionic ELF interpreter exists at /system/bin/linker so
      * execve(MTK_BIONIC_HELPER) succeeds on Nugget's minimal initramfs. */
@@ -179,17 +208,13 @@ static void ensure_mtk_vcodec_module_loaded(void)
 
 int y1vid_has_hw_vdec(void)
 {
-    /* MT6572 vcodec_kernel_driver.ko / y1_vdec_hw panics the kernel outside
-     * Android's MediaServer/SMI stack. Keep disabled by default (opt-in via
-     * Y1_ENABLE_HW_VDEC=1 for driver bring-up) and use the stable built-in
-     * FFmpeg H.264 + FAAD2 AAC decoder instead. */
-    const char *env = getenv("Y1_ENABLE_HW_VDEC");
-    if (!env || env[0] != '1')
+    const char *env = getenv("Y1_DISABLE_HW_VDEC");
+    if (env && env[0] == '1')
         return 0;
 
     if (!g_mtk_hw_vdec_checked) {
         g_mtk_hw_vdec_checked = 1;
-        ensure_mtk_vcodec_module_loaded();
+        ensure_mtk_vcodec_ready();
         int fd = open(MTK_VCODEC_DEV, O_RDWR | O_CLOEXEC);
         if (fd >= 0) {
             close(fd);
@@ -747,6 +772,11 @@ struct mp4_stts_entry {
     uint32_t delta;
 };
 
+struct mp4_ctts_entry {
+    uint32_t count;
+    int32_t  offset;
+};
+
 struct mp4_stsc_entry {
     uint32_t first_chunk;
     uint32_t samples_per_chunk;
@@ -777,6 +807,9 @@ struct mp4_track_table {
     uint32_t num_stts;
     struct mp4_stts_entry *stts;
 
+    uint32_t num_ctts;
+    struct mp4_ctts_entry *ctts;
+
     uint32_t num_stsc;
     struct mp4_stsc_entry *stsc;
 
@@ -795,6 +828,8 @@ struct mp4_track_table {
     uint64_t cur_dts_ticks;
     uint32_t cur_stts_idx;
     uint32_t sample_in_stts;
+    uint32_t cur_ctts_idx;
+    uint32_t sample_in_ctts;
 };
 
 static void free_mp4_track_table(struct mp4_track_table *t)
@@ -803,6 +838,7 @@ static void free_mp4_track_table(struct mp4_track_table *t)
     free(t->extradata);
     free(t->sample_sizes);
     free(t->stts);
+    free(t->ctts);
     free(t->stsc);
     free(t->chunk_offsets);
     free(t->stss);
@@ -1219,6 +1255,23 @@ static void parse_mp4_boxes(FILE *fp, int64_t start, int64_t end,
                     }
                 }
             }
+        } else if (type == FOURCC('c','t','t','s') && cur_trk && load_tables) {
+            uint8_t ctts_hdr[8];
+            if (fseeko(fp, body, SEEK_SET) == 0 && fread(ctts_hdr, 1, 8, fp) == 8) {
+                uint32_t cnt = read_be32(ctts_hdr + 4);
+                if (cnt > 0 && cnt <= 1000000) {
+                    cur_trk->ctts = malloc((size_t)cnt * sizeof(struct mp4_ctts_entry));
+                    if (cur_trk->ctts) {
+                        cur_trk->num_ctts = cnt;
+                        for (uint32_t i = 0; i < cnt; i++) {
+                            uint8_t raw[8];
+                            if (fread(raw, 1, 8, fp) != 8) { cur_trk->num_ctts = i; break; }
+                            cur_trk->ctts[i].count = read_be32(raw);
+                            cur_trk->ctts[i].offset = (int32_t)read_be32(raw + 4);
+                        }
+                    }
+                }
+            }
         } else if (type == FOURCC('s','t','s','c') && cur_trk && load_tables) {
             uint8_t stsc_hdr[8];
             if (fseeko(fp, body, SEEK_SET) == 0 && fread(stsc_hdr, 1, 8, fp) == 8) {
@@ -1362,6 +1415,19 @@ static int mp4_track_seek_sample(struct mp4_track_table *t, uint32_t target_idx)
         rem -= t->stts[i].count;
     }
     t->cur_dts_ticks = ticks;
+
+    /* Position presentation-decoding (ctts) cursor for target_idx */
+    t->cur_ctts_idx = t->num_ctts;
+    t->sample_in_ctts = 0;
+    uint32_t crem = target_idx;
+    for (uint32_t i = 0; i < t->num_ctts; i++) {
+        if (crem < t->ctts[i].count) {
+            t->cur_ctts_idx = i;
+            t->sample_in_ctts = crem;
+            break;
+        }
+        crem -= t->ctts[i].count;
+    }
     return 0;
 }
 
@@ -1395,7 +1461,8 @@ static uint32_t mp4_track_ms_to_sample(const struct mp4_track_table *t, int64_t 
 /* Pop next sample from MP4 track cursor in O(1) time */
 static int mp4_track_next_sample(struct mp4_track_table *t,
                                  uint64_t *offset_out, uint32_t *size_out,
-                                 int64_t *dts_ms_out, bool *is_keyframe_out)
+                                 int64_t *dts_ms_out, int64_t *pts_ms_out,
+                                 bool *is_keyframe_out)
 {
     if (!t || !t->valid || t->cur_sample >= t->sample_count)
         return 0;
@@ -1404,10 +1471,19 @@ static int mp4_track_next_sample(struct mp4_track_table *t,
     uint32_t sz  = mp4_track_sample_size(t, idx);
     *offset_out  = t->cur_offset;
     *size_out    = sz;
-    if (dts_ms_out) {
-        *dts_ms_out = t->timescale > 0
-                      ? (int64_t)((t->cur_dts_ticks * 1000ULL) / t->timescale)
-                      : (int64_t)idx * 33;
+    int64_t dts_ms = t->timescale > 0
+                     ? (int64_t)((t->cur_dts_ticks * 1000ULL) / t->timescale)
+                     : (int64_t)idx * 33;
+    if (dts_ms_out)
+        *dts_ms_out = dts_ms;
+    if (pts_ms_out) {
+        int64_t ctts_ms = 0;
+        if (t->ctts && t->cur_ctts_idx < t->num_ctts && t->timescale > 0) {
+            ctts_ms = (int64_t)(((int64_t)t->ctts[t->cur_ctts_idx].offset * 1000) /
+                                (int64_t)t->timescale);
+        }
+        *pts_ms_out = dts_ms + ctts_ms;
+        if (*pts_ms_out < 0) *pts_ms_out = 0;
     }
     if (is_keyframe_out)
         *is_keyframe_out = mp4_track_is_keyframe(t, idx);
@@ -1435,6 +1511,15 @@ static int mp4_track_next_sample(struct mp4_track_table *t,
         if (t->sample_in_stts >= t->stts[t->cur_stts_idx].count) {
             t->cur_stts_idx++;
             t->sample_in_stts = 0;
+        }
+    }
+
+    /* Advance presentation offset cursor */
+    if (t->ctts && t->cur_ctts_idx < t->num_ctts) {
+        t->sample_in_ctts++;
+        if (t->sample_in_ctts >= t->ctts[t->cur_ctts_idx].count) {
+            t->cur_ctts_idx++;
+            t->sample_in_ctts = 0;
         }
     }
     return 1;
@@ -1815,6 +1900,14 @@ struct y1vid_context {
     size_t   pkt_buf_cap;
 
     /* MT6572 Hardware Video Decoder (Bionic y1_vdec_hw child process) */
+    /* Unified InniLib Hardware Video API session (Y1/Y2) */
+    inni_video_decoder *ni_dec;
+    int      ni_y1_order;
+    struct ni_vqframe ni_q[NI_VQ_SLOTS];
+    int      ni_q_count;
+    int      ni_q_w;
+    int      ni_q_h;
+
     int      use_hw_vdec;
     pid_t    hw_pid;
     int      hw_to_child_fd;
@@ -2358,6 +2451,164 @@ static void blit_hw_yuv_frame(y1vid_ctx *ctx, uint16_t *rgb565_buf)
                                      ctx->scaled_w, ctx->scaled_h);
 }
 
+/* =========================================================================
+ * Unified InniLib Hardware Video API adapter for liby1video
+ * ========================================================================= */
+static void blit_ni_frame(y1vid_ctx *ctx, const struct inni_video_frame *f,
+                          uint16_t *rgb565_buf)
+{
+    if (!ctx || !f || !rgb565_buf || f->format != INNI_VIDEO_FMT_YUV420P)
+        return;
+    if (!f->y || !f->u || !f->v || f->width <= 0 || f->height <= 0)
+        return;
+
+    ctx->meta.width = f->width;
+    ctx->meta.height = f->height;
+    if (f->width != ctx->last_src_w || f->height != ctx->last_src_h) {
+        ctx->last_src_w = f->width;
+        ctx->last_src_h = f->height;
+        compute_scaling_rect(ctx, f->width, f->height, ctx->out_w, ctx->out_h,
+                             ctx->scale_mode, &ctx->dst_x, &ctx->dst_y,
+                             &ctx->scaled_w, &ctx->scaled_h);
+    }
+    fast_downscale_yuv420p_to_rgb565(ctx, f->y, f->u, f->v,
+                                     f->y_stride, f->u_stride, f->v_stride,
+                                     rgb565_buf, ctx->out_w, ctx->out_h,
+                                     ctx->dst_x, ctx->dst_y,
+                                     ctx->scaled_w, ctx->scaled_h);
+}
+
+static void ni_q_clear(y1vid_ctx *ctx)
+{
+    if (!ctx) return;
+    for (int i = 0; i < NI_VQ_SLOTS; i++)
+        ctx->ni_q[i].used = false;
+    ctx->ni_q_count = 0;
+}
+
+static void ni_q_free(y1vid_ctx *ctx)
+{
+    if (!ctx) return;
+    for (int i = 0; i < NI_VQ_SLOTS; i++) {
+        free(ctx->ni_q[i].rgb);
+        ctx->ni_q[i].rgb = NULL;
+        ctx->ni_q[i].used = false;
+    }
+    ctx->ni_q_count = 0;
+    ctx->ni_q_w = 0;
+    ctx->ni_q_h = 0;
+}
+
+static int ni_q_ensure_size(y1vid_ctx *ctx)
+{
+    if (!ctx) return -1;
+    int w = ctx->out_w > 0 ? ctx->out_w : 480;
+    int h = ctx->out_h > 0 ? ctx->out_h : 360;
+    if (ctx->ni_q_w == w && ctx->ni_q_h == h)
+        return 0;
+    ni_q_free(ctx);
+    ctx->ni_q_w = w;
+    ctx->ni_q_h = h;
+    return 0;
+}
+
+static int ni_q_push(y1vid_ctx *ctx, const struct inni_video_frame *f,
+                     int64_t pts_ms)
+{
+    if (ni_q_ensure_size(ctx) != 0) return -1;
+    for (int i = 0; i < NI_VQ_SLOTS; i++) {
+        if (ctx->ni_q[i].used) continue;
+        if (!ctx->ni_q[i].rgb) {
+            size_t bytes = (size_t)ctx->ni_q_w * (size_t)ctx->ni_q_h * sizeof(uint16_t);
+            ctx->ni_q[i].rgb = malloc(bytes);
+            if (!ctx->ni_q[i].rgb) return -1;
+        }
+        blit_ni_frame(ctx, f, ctx->ni_q[i].rgb);
+        ctx->ni_q[i].pts_ms = pts_ms;
+        ctx->ni_q[i].used = true;
+        ctx->ni_q_count++;
+        return 0;
+    }
+    return -1;
+}
+
+static int ni_q_pop(y1vid_ctx *ctx, uint16_t *rgb565_buf, int64_t *pts_ms,
+                    int do_blit)
+{
+    int best = -1;
+    for (int i = 0; i < NI_VQ_SLOTS; i++) {
+        if (!ctx->ni_q[i].used) continue;
+        if (best < 0 || ctx->ni_q[i].pts_ms < ctx->ni_q[best].pts_ms)
+            best = i;
+    }
+    if (best < 0) return 0;
+    if (pts_ms) *pts_ms = ctx->ni_q[best].pts_ms;
+    if (do_blit && rgb565_buf && ctx->ni_q[best].rgb) {
+        size_t bytes = (size_t)ctx->out_w * (size_t)ctx->out_h * sizeof(uint16_t);
+        memcpy(rgb565_buf, ctx->ni_q[best].rgb, bytes);
+    }
+    ctx->ni_q[best].used = false;
+    ctx->ni_q_count--;
+    return 1;
+}
+
+static int ni_vdec_open(y1vid_ctx *ctx, const uint8_t *extradata, int extradata_len)
+{
+    if (!ctx || !load_ni_video_api() || !g_ni.available)
+        return -1;
+    if (!g_ni.available())
+        return -1;
+    if (g_ni.codec_supported && !g_ni.codec_supported(INNI_VIDEO_CODEC_H264))
+        return -1;
+
+    struct inni_video_config cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.codec = INNI_VIDEO_CODEC_H264;
+    cfg.width = ctx->meta.width > 0 ? ctx->meta.width : 0;
+    cfg.height = ctx->meta.height > 0 ? ctx->meta.height : 0;
+    cfg.extradata = (extradata && extradata_len > 0) ? extradata : NULL;
+    cfg.extradata_size = (extradata && extradata_len > 0) ? (size_t)extradata_len : 0;
+    cfg.max_frames = 0;
+    cfg.flags = 0;
+
+    inni_video_decoder *dec = g_ni.open(&cfg);
+    if (!dec)
+        return -1;
+
+    ctx->ni_dec = dec;
+    ctx->ni_y1_order = (g_ni.backend && g_ni.backend() != INNI_VIDEO_BACKEND_Y2_VDEC) ? 1 : 0;
+    ctx->ni_q_w = 0;
+    ctx->ni_q_h = 0;
+    ctx->ni_q_count = 0;
+
+    char lbuf[160];
+    snprintf(lbuf, sizeof(lbuf),
+             "[liby1video] InniLib HW VDEC active (%s extract %dx%d)\n",
+             (g_ni.backend && g_ni.backend() == INNI_VIDEO_BACKEND_Y2_VDEC) ? "y2-vdec" :
+             (g_ni.backend && g_ni.backend() == INNI_VIDEO_BACKEND_Y1_MTK) ? "y1-mtk" : "generic",
+             ctx->meta.width, ctx->meta.height);
+    hw_vdec_log(lbuf);
+    return 0;
+}
+
+static void ni_vdec_close(y1vid_ctx *ctx)
+{
+    if (!ctx) return;
+    if (ctx->ni_dec && g_ni.close) {
+        g_ni.close(ctx->ni_dec);
+        ctx->ni_dec = NULL;
+    }
+    ni_q_free(ctx);
+}
+
+static void ni_vdec_flush(y1vid_ctx *ctx)
+{
+    if (!ctx) return;
+    if (ctx->ni_dec && g_ni.flush)
+        (void)g_ni.flush(ctx->ni_dec);
+    ni_q_clear(ctx);
+}
+
 static inline int16_t clip_s16(int32_t v)
 {
     if (v > 32767)  return 32767;
@@ -2502,7 +2753,7 @@ static void pump_mp4_audio(y1vid_ctx *ctx, int max_packets)
         uint64_t a_off = 0;
         uint32_t a_sz  = 0;
         int64_t  a_dts = 0;
-        if (!mp4_track_next_sample(&ctx->a_mp4, &a_off, &a_sz, &a_dts, NULL))
+        if (!mp4_track_next_sample(&ctx->a_mp4, &a_off, &a_sz, &a_dts, NULL, NULL))
             break;
         if (a_sz == 0 || a_sz > 16384)
             continue;
@@ -2918,9 +3169,10 @@ y1vid_ctx* y1vid_open(const char *path, int out_w, int out_h, int scale_mode, in
         avcodec_decode_video2(ctx->v_ctx, ctx->v_frame, &got_dummy, avpkt);
     }
 
-    /* Try opening MT6572 Hardware Video Decoder (Bionic y1_vdec_hw -> /dev/Vcodec);
-     * falls back cleanly to the already-initialized FFmpeg SW decoder if unavailable. */
-    (void)hw_vdec_open(ctx, v_ext, v_ext_len);
+    /* Try unified InniLib hardware video API first (Y1/Y2/future), then the
+     * legacy MT6572 helper, then the initialized FFmpeg SW decoder. */
+    if (ni_vdec_open(ctx, v_ext, v_ext_len) != 0)
+        (void)hw_vdec_open(ctx, v_ext, v_ext_len);
 
     /* Initialize Built-in FAAD2 AAC Audio Decoder when audio output is requested */
     if (ctx->out_audio_sampr > 0) {
@@ -2998,7 +3250,7 @@ int y1vid_decode_video(y1vid_ctx *ctx, uint16_t *rgb565_buf, int64_t *pts_ms, in
         return -1;
 
     if (drop_nonref == 4) {
-        if (!ctx->has_decoded_frame)
+        if (!ctx->has_decoded_frame || ctx->ni_dec)
             return -1;
         if (pts_ms) *pts_ms = ctx->cur_pos_ms;
         if (ctx->use_hw_vdec)
@@ -3022,15 +3274,17 @@ int y1vid_decode_video(y1vid_ctx *ctx, uint16_t *rgb565_buf, int64_t *pts_ms, in
     for (int tries = 0; tries < 96; tries++) {
         int pkt_size = 0;
         int64_t pkt_dts_ms = ctx->cur_pos_ms;
+        int64_t pkt_pts_ms = pkt_dts_ms;
         bool is_kf = false;
         int have_pkt = 0;
 
         if (ctx->is_mkv) {
             have_pkt = read_next_mkv_video_packet(ctx, &pkt_size, &pkt_dts_ms, &is_kf);
+            pkt_pts_ms = pkt_dts_ms;
         } else if (ctx->v_mp4.valid) {
             uint64_t s_off = 0;
             uint32_t s_sz  = 0;
-            if (mp4_track_next_sample(&ctx->v_mp4, &s_off, &s_sz, &pkt_dts_ms, &is_kf)) {
+            if (mp4_track_next_sample(&ctx->v_mp4, &s_off, &s_sz, &pkt_dts_ms, &pkt_pts_ms, &is_kf)) {
                 if (s_sz > 0 && s_sz < MAX_PACKET_SIZE) {
                     if (s_sz > ctx->raw_buf_cap) {
                         uint8_t *nb = realloc(ctx->raw_buf, s_sz);
@@ -3067,6 +3321,41 @@ int y1vid_decode_video(y1vid_ctx *ctx, uint16_t *rgb565_buf, int64_t *pts_ms, in
         }
 
         if (!have_pkt) {
+            if (ctx->ni_dec) {
+                if (ctx->ni_y1_order) {
+                    struct inni_video_frame nf;
+                    memset(&nf, 0, sizeof(nf));
+                    int rc = g_ni.decode(ctx->ni_dec, NULL, 0, ctx->cur_pos_ms, &nf);
+                    if (rc == 1) {
+                        int step_ms = ctx->meta.fps_x100 > 0 ? (100000 / ctx->meta.fps_x100) : 33;
+                        ctx->cur_pos_ms += step_ms;
+                        ctx->has_decoded_frame = 1;
+                        if (pts_ms) *pts_ms = ctx->cur_pos_ms;
+                        if (do_blit) blit_ni_frame(ctx, &nf, rgb565_buf);
+                        if (!ctx->is_mkv && ctx->a_mp4.valid)
+                            pump_mp4_audio(ctx, 16);
+                        return 1;
+                    }
+                    if (rc == 0 || rc == -ENODATA) {
+                        ctx->eof_reached = 1;
+                        return 0;
+                    }
+                    ni_vdec_close(ctx);
+                    ctx->need_sps_pps = 1;
+                } else {
+                    int64_t out_pts = 0;
+                    if (ni_q_pop(ctx, rgb565_buf, &out_pts, do_blit)) {
+                        ctx->cur_pos_ms = out_pts;
+                        ctx->has_decoded_frame = 1;
+                        if (pts_ms) *pts_ms = out_pts;
+                        if (!ctx->is_mkv && ctx->a_mp4.valid)
+                            pump_mp4_audio(ctx, 16);
+                        return 1;
+                    }
+                    ctx->eof_reached = 1;
+                    return 0;
+                }
+            }
             if (ctx->use_hw_vdec) {
                 struct vdec_ipc_req req;
                 memset(&req, 0, sizeof(req));
@@ -3123,7 +3412,67 @@ int y1vid_decode_video(y1vid_ctx *ctx, uint16_t *rgb565_buf, int64_t *pts_ms, in
             pump_mp4_audio(ctx, 16);
         }
 
-        /* Primary path: MT6572 Hardware Video Decoder (/dev/Vcodec via y1_vdec_hw) */
+        /* Primary path: unified InniLib hardware video API (Y1/Y2) */
+        if (ctx->ni_dec) {
+            struct inni_video_frame nf;
+            memset(&nf, 0, sizeof(nf));
+            int rc = g_ni.decode(ctx->ni_dec, ctx->pkt_buf, (size_t)pkt_size,
+                                 pkt_pts_ms, &nf);
+            if (rc == -ENODATA) {
+                ctx->need_sps_pps = 1;
+                continue;
+            }
+            if (rc == 0) {
+                if (!ctx->first_frame_out && ctx->reorder_packets < 3)
+                    ctx->reorder_packets++;
+                continue;
+            }
+            if (rc < 0) {
+                char lbuf[128];
+                snprintf(lbuf, sizeof(lbuf),
+                         "[liby1video] InniLib HW decode failed rc=%d; using SW\n", rc);
+                hw_vdec_log(lbuf);
+                ni_vdec_close(ctx);
+                ctx->need_sps_pps = 1;
+            } else if (ctx->ni_y1_order) {
+                if (!ctx->first_frame_out) {
+                    int step_ms = ctx->meta.fps_x100 > 0 ? (100000 / ctx->meta.fps_x100) : 33;
+                    ctx->reorder_delay_ms = (int64_t)ctx->reorder_packets * step_ms;
+                    ctx->first_frame_out = 1;
+                }
+                int64_t adj_pts = pkt_dts_ms - ctx->reorder_delay_ms;
+                if (adj_pts < 0) adj_pts = 0;
+                ctx->cur_pos_ms = adj_pts;
+                ctx->has_decoded_frame = 1;
+                if (pts_ms) *pts_ms = ctx->cur_pos_ms;
+                if (do_blit) blit_ni_frame(ctx, &nf, rgb565_buf);
+                if (!ctx->is_mkv && ctx->a_mp4.valid)
+                    pump_mp4_audio(ctx, 16);
+                return 1;
+            } else {
+                if (!ctx->first_frame_out)
+                    ctx->first_frame_out = 1;
+                if (ni_q_push(ctx, &nf, pkt_pts_ms) != 0) {
+                    ni_vdec_close(ctx);
+                    ctx->need_sps_pps = 1;
+                } else {
+                    if (ctx->ni_q_count > NI_VQ_DEPTH) {
+                        int64_t out_pts = 0;
+                        if (ni_q_pop(ctx, rgb565_buf, &out_pts, do_blit)) {
+                            ctx->cur_pos_ms = out_pts;
+                            ctx->has_decoded_frame = 1;
+                            if (pts_ms) *pts_ms = out_pts;
+                            if (!ctx->is_mkv && ctx->a_mp4.valid)
+                                pump_mp4_audio(ctx, 16);
+                            return 1;
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+
+        /* Legacy path: MT6572 Hardware Video Decoder (/dev/Vcodec via y1_vdec_hw) */
         if (ctx->use_hw_vdec && pkt_size <= VDEC_SHM_MAX_PKT) {
             memcpy(ctx->hw_shm, ctx->pkt_buf, (size_t)pkt_size);
             struct vdec_ipc_req req;
@@ -3261,6 +3610,9 @@ int y1vid_seek(y1vid_ctx *ctx, int64_t target_ms)
     ctx->v_file_pos = UINT64_MAX;
     ctx->a_file_pos = UINT64_MAX;
 
+    if (ctx->ni_dec) {
+        ni_vdec_flush(ctx);
+    }
     if (ctx->use_hw_vdec) {
         hw_vdec_flush(ctx);
     }
@@ -3353,6 +3705,7 @@ void y1vid_close(y1vid_ctx *ctx)
 {
     if (!ctx) return;
 
+    ni_vdec_close(ctx);
     hw_vdec_close(ctx);
 
     if (ctx->v_ctx) {

@@ -1,8 +1,8 @@
-# InniLib 2.0 Developer Guide (`innilib/` — Nugget OS 3.0.0)
+# InniLib 2.1 Developer Guide (`innilib/` — Nugget OS 3.0.0)
 
 🌐 [한국어](kr/INNILIB_GUIDE.md) | **English**
 
-**InniLib 2.0** is Nugget OS 3.0.0's pure-C Hardware Abstraction Layer (HAL) — the unified successor to `liby1`. It provides a single portable C API (`innilib.h`, `libinni.a` / `libinni.so`) across **Innioasis Y1**, **Innioasis Y2**, and **future Innioasis models** so application developers write code once without device-specific `#ifdef`s.
+**InniLib 2.1** is Nugget OS 3.0.0's pure-C Hardware Abstraction Layer (HAL) — the unified successor to `liby1`. It provides a single portable C API (`innilib.h`, `libinni.a` / `libinni.so`) across **Innioasis Y1**, **Innioasis Y2**, and **future Innioasis models** so application developers write code once without device-specific `#ifdef`s.
 
 ---
 
@@ -60,6 +60,11 @@ int main(void)
 | `has_haptics` | `true` | `true` | Probed |
 | `has_clickwheel` | `true` | `true` | Probed |
 | `has_internal_storage` | `false` | `true` | Probed |
+| `has_hw_video` | `true` | `true` | `false` |
+| `video_codec_mask` | H.264 | H.264 + MPEG-4 Part 2 | `0` |
+| `video_backend` | `INNI_VIDEO_BACKEND_Y1_MTK` | `INNI_VIDEO_BACKEND_Y2_VDEC` | `INNI_VIDEO_BACKEND_NONE` |
+| `video_max_width` × `video_max_height` | `1280 × 720` | `1920 × 1088` | `0 × 0` |
+| `video_max_refs` / `video_max_frames` | `16` / `16` | `16` / `24` | `0` / `0` |
 
 ---
 
@@ -108,13 +113,37 @@ int main(void)
   - Safe detach on 6.18: excludes runtime log/state files from `.system` change detection and avoids unsafe `BLKFLSBUF` on mounted SD partitions.
 - **Y2038-Safe 64-Bit RTC**: `inni_rtc_get_time()`, `inni_rtc_set_time()`, `inni_usb_sync_clock_from_sdcard()`.
 
+### 3.7 Hardware Video Decoder (Y1, Y2 & Future Backends)
+- **Runtime API**: `inni_video_available()`, `inni_video_codec_supported()`, `inni_video_backend()`, `inni_video_backend_name()`, `inni_video_open()`, `inni_video_decode()`, `inni_video_flush()`, `inni_video_close()`, `inni_video_strerror()`.
+- **Y1 backend (`y1-mtk`)**: H.264 only, up to 1280×720, through `/dev/Vcodec` and the stock Bionic helper `/mnt/sdcard/.system/mtk_bionic/bin/y1_vdec_hw`. Pass Annex B SPS/PPS or an `avcC` box as `extradata`, or put SPS/PPS in the first access unit. Output is planar YUV420P in display order.
+- **Y2 backend (`y2-vdec`)**: H.264 and MPEG-4 Part 2 through `/dev/y2-vdec`, up to 1920×1088, direct planar YUV420P. InniLib parses SPS/PPS, picture order, reference marking and DPB state for H.264, and VOL/VOP headers and reference anchors for MPEG-4 Part 2. Unsupported stream features return `-ENOTSUP` so applications can fall back to software decoding.
+  - H.264 scope: progressive frame-only 4:2:0 8-bit, POC types 0 and 2. Field/MBAFF, scaling matrices, SP/SI and POC type 1 are rejected.
+  - MPEG-4 Part 2 scope: progressive rectangular 4:2:0 8-bit Simple/Advanced Simple, H.263/MPEG quantizers, B pictures. Interlaced, sprites/GMC, data partitioning and short headers are rejected.
+  - Y2 returns pictures in decode order (reorder B pictures in the application if needed); cropping is applied.
+- **Frame pointers** stay valid until the next decode, flush or close on the same decoder. Decode returns `1` with `out_frame` filled, `0` when more input is needed, and a negative errno on error.
+
+```c
+struct inni_video_config cfg = {
+    .codec = INNI_VIDEO_CODEC_H264,
+    .extradata = avcc, .extradata_size = avcc_size, /* or Annex B SPS/PPS */
+};
+inni_video_decoder *dec = inni_video_open(&cfg);
+struct inni_video_frame frame;
+int rc = inni_video_decode(dec, au, au_size, pts_ms, &frame);
+if (rc == 1) render_yuv420p(frame.y, frame.u, frame.v,
+                           frame.y_stride, frame.u_stride, frame.v_stride,
+                           frame.width, frame.height);
+inni_video_close(dec);
+```
+
 ---
 
-## 4. Porting InniLib 2.0 to a New Device
+## 4. Porting InniLib 2.1 to a New Device
 
-1. Create `innilib/src/backends/backend_<model>.c` implementing `inni_backend_fill_<model>(struct inni_hal_backend *b, enum inni_kernel_kind kkind)` with device paths, `struct inni_device_caps`, and clickwheel pad masks.
-2. Register Device Tree / sysfs detection in `innilib/src/backends/inni_backend.c`.
-3. Add `devices/<model>/device.conf` and `kernels/<model>/` for `kernels/build_kernel.sh`.
+1. Create `innilib/src/backends/backend_<model>.c` implementing `inni_backend_fill_<model>(struct inni_hal_backend *b, enum inni_kernel_kind kkind)` with device paths, `struct inni_device_caps`, clickwheel pad masks and the `has_hw_video` / `video_codec_mask` / `video_backend` / `video_max_*` capability fields.
+2. Register Device Tree / sysfs detection and the video device node in `innilib/src/backends/inni_backend.c`.
+3. For a new hardware video decoder, add an `INNI_VIDEO_BACKEND_*` value in `innilib/include/innilib.h`, a `inni_video_<name>.c` backend, and dispatch in `innilib/src/inni_video.c` and `innilib/Makefile` (`VIDEO_SRCS`).
+4. Add `devices/<model>/device.conf` and `kernels/<model>/` for `kernels/build_kernel.sh`.
 
 ---
 

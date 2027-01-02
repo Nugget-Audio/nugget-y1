@@ -10,6 +10,7 @@
 #include <linux/bitops.h>
 #include <linux/input.h>
 #include <linux/io.h>
+#include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
@@ -19,14 +20,18 @@
 #include <linux/uaccess.h>
 #include <linux/workqueue.h>
 
-#define MT6572_KP_MEM1  0x04
-#define MT6572_KP_EN    0x24
+#define MT6572_KP_MEM1        0x04
+#define MT6572_KP_EN          0x24
+#define Y1_KP_POLL_ACTIVE_MS  50
+#define Y1_KP_POLL_IDLE_MS    100
+#define Y1_KP_ACTIVE_HOLD_MS  500
 
 struct y1_keypad {
 	void __iomem *base;
 	struct input_dev *input;
 	struct delayed_work poll_work;
 	struct mutex lock;
+	unsigned long last_event_jiffies;
 	u16 idle_state[5];
 	bool vdn_down;
 	bool vup_down;
@@ -82,11 +87,19 @@ static void y1_keypad_poll(struct work_struct *work)
 		input_report_key(kp->input, KEY_ENTER, other ? 1 : 0);
 		sync = true;
 	}
-	if (sync)
+	if (sync) {
+		kp->last_event_jiffies = jiffies;
 		input_sync(kp->input);
+	}
 
-	if (READ_ONCE(kp->enabled))
-		schedule_delayed_work(&kp->poll_work, msecs_to_jiffies(50));
+	if (READ_ONCE(kp->enabled)) {
+		bool active = kp->vdn_down || kp->vup_down || kp->enter_down ||
+			      time_before(jiffies, kp->last_event_jiffies +
+					  msecs_to_jiffies(Y1_KP_ACTIVE_HOLD_MS));
+		queue_delayed_work(system_power_efficient_wq, &kp->poll_work,
+				   msecs_to_jiffies(active ? Y1_KP_POLL_ACTIVE_MS :
+							     Y1_KP_POLL_IDLE_MS));
+	}
 }
 
 static ssize_t y1_keypad_enable_read(struct file *f, char __user *buf, size_t count, loff_t *ppos)
@@ -112,7 +125,8 @@ static ssize_t y1_keypad_enable_write(struct file *f, const char __user *buf, si
 	mutex_lock(&g_y1_kp->lock);
 	WRITE_ONCE(g_y1_kp->enabled, en);
 	if (en)
-		schedule_delayed_work(&g_y1_kp->poll_work, msecs_to_jiffies(50));
+		queue_delayed_work(system_power_efficient_wq, &g_y1_kp->poll_work,
+				   msecs_to_jiffies(Y1_KP_POLL_ACTIVE_MS));
 	else
 		cancel_delayed_work_sync(&g_y1_kp->poll_work);
 	mutex_unlock(&g_y1_kp->lock);
@@ -137,7 +151,8 @@ static int y1_keypad_resume(struct device *dev)
 	struct y1_keypad *kp = dev_get_drvdata(dev);
 
 	if (READ_ONCE(kp->enabled))
-		schedule_delayed_work(&kp->poll_work, msecs_to_jiffies(50));
+		queue_delayed_work(system_power_efficient_wq, &kp->poll_work,
+				   msecs_to_jiffies(Y1_KP_POLL_ACTIVE_MS));
 	return 0;
 }
 
@@ -178,7 +193,8 @@ static int y1_keypad_probe(struct platform_device *pdev)
 	y1_keypad_read_all(kp, kp->idle_state);
 
 	INIT_DELAYED_WORK(&kp->poll_work, y1_keypad_poll);
-	schedule_delayed_work(&kp->poll_work, msecs_to_jiffies(50));
+	queue_delayed_work(system_power_efficient_wq, &kp->poll_work,
+			   msecs_to_jiffies(Y1_KP_POLL_IDLE_MS));
 	platform_set_drvdata(pdev, kp);
 	g_y1_kp = kp;
 	proc_create("y1_keypad_enable", 0666, NULL, &y1_keypad_enable_fops);

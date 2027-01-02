@@ -193,6 +193,12 @@ static int avrcp_vol_last_sent = -1;
 static uint32_t avrcp_vol_last_tx_ms = 0;
 static bool pending_switch_connect;
 static uint8_t pending_switch_bdaddr[6];
+static volatile bool req_connect_explicit = false;
+static bool acl_connect_pending = false;
+static uint8_t acl_connect_bdaddr[6];
+static bool pending_override_connect = false;
+static uint8_t pending_override_bdaddr[6];
+static uint32_t pending_override_ms = 0;
 
 static bool bt_is_target_enabled(void)
 {
@@ -739,6 +745,7 @@ static void reset_bt_session(void)
     avdtp_start_sent = false;
     avdtp_sig_conn_requested = false;
     acl_connect_ms = 0;
+    acl_connect_pending = false;
     avdtp_sig_ready_ms = 0;
     avdtp_discover_ms = 0;
     avdtp_discover_retries = 0;
@@ -1380,8 +1387,8 @@ static void avdtp_configure_best_endpoint(void)
     if (avdtp_endpoint_configured)
         return;
 
-    uint8_t preferred_codec = (uint8_t)inni_bt_get_device_codec(active_bdaddr);
-    if (preferred_codec == INNI_BT_CODEC_AAC && best_aac_seid != 0) {
+    /* Always prefer AAC, then SBC-XQ, then SBC; ignore the stored device preference. */
+    if (best_aac_seid != 0) {
         if (avdtp_send_aac_configuration(best_aac_seid, aac_remote_caps)) {
             avdtp_endpoint_configured = true;
             avdtp_cap_query_ms = 0;
@@ -1392,14 +1399,7 @@ static void avdtp_configure_best_endpoint(void)
         avdtp_endpoint_configured = true;
         avdtp_cap_query_ms = 0;
         avdtp_send_sbc_configuration(best_sbc_seid, best_sbc_o0, best_sbc_o1,
-                                     best_sbc_min_bp, best_sbc_max_bp,
-                                     preferred_codec == INNI_BT_CODEC_SBC_XQ ||
-                                     preferred_codec == INNI_BT_CODEC_AAC);
-        return;
-    }
-    if (best_aac_seid != 0 && avdtp_send_aac_configuration(best_aac_seid, aac_remote_caps)) {
-        avdtp_endpoint_configured = true;
-        avdtp_cap_query_ms = 0;
+                                     best_sbc_min_bp, best_sbc_max_bp, true);
         return;
     }
     avdtp_cap_query_ms = 0;
@@ -1439,11 +1439,11 @@ static void handle_avdtp_sig_pdu(const uint8_t *pdu, uint16_t len)
                     uint8_t seps[2] = { (1 << 2), 0x08 }; /* SEID 1: SBC Sink */
                     avdtp_send_accept(hdr, sig_id, seps, 2);
                 } else {
-                    uint8_t pref = (uint8_t)inni_bt_get_device_codec(active_bdaddr);
+                    /* Always advertise AAC (SEID 2) first, then SBC (SEID 1). */
                     /* Advertise both AAC (SEID 2) and SBC (SEID 1) Source endpoints */
                     uint8_t seps[4] = {
-                        (uint8_t)((pref == INNI_BT_CODEC_AAC ? 2 : 1) << 2), 0x00,
-                        (uint8_t)((pref == INNI_BT_CODEC_AAC ? 1 : 2) << 2), 0x00
+                        (2 << 2), 0x00,
+                        (1 << 2), 0x00
                     };
                     avdtp_send_accept(hdr, sig_id, seps, sizeof(seps));
                 }
@@ -1632,9 +1632,8 @@ static void handle_avdtp_sig_pdu(const uint8_t *pdu, uint16_t len)
                     }
                     i += 2 + losc;
                 }
-                uint8_t preferred = (uint8_t)inni_bt_get_device_codec(active_bdaddr);
-                if ((preferred == INNI_BT_CODEC_AAC && best_aac_seid != 0) ||
-                    (preferred != INNI_BT_CODEC_AAC && best_sbc_seid != 0)) {
+                /* Query sinks until both AAC and the SBC fallback are known. */
+                if (best_aac_seid != 0 && best_sbc_seid != 0) {
                     avdtp_configure_best_endpoint();
                 } else {
                     avdtp_request_next_sink_capabilities();
@@ -1699,7 +1698,7 @@ static void handle_avdtp_sig_pdu(const uint8_t *pdu, uint16_t len)
             } else if (a2dp_active_codec == INNI_BT_CODEC_AAC && best_sbc_seid != 0) {
                 bt_log("Falling back from AAC to SBC\n");
                 avdtp_send_sbc_configuration(best_sbc_seid, best_sbc_o0, best_sbc_o1,
-                                             best_sbc_min_bp, best_sbc_max_bp, false);
+                                             best_sbc_min_bp, best_sbc_max_bp, true);
             } else if (sbc_is_xq && best_sbc_seid != 0) {
                 /* Remote rejected SBC XQ: fallback to standard SBC Joint Stereo */
                 bt_log("Falling back from SBC XQ to standard SBC (Joint Stereo)\n");
@@ -3553,6 +3552,7 @@ static void handle_hci_event(const uint8_t *pkt, size_t len)
                 }
                 if (status == 0x00) {
                     bool initiated = avdtp_initiator;
+                    acl_connect_pending = false;
                     reset_bt_session();
                     avdtp_initiator = initiated;
                     acl_handle = handle;
@@ -3585,6 +3585,35 @@ static void handle_hci_event(const uint8_t *pkt, size_t len)
                     snprintf(msg, sizeof(msg), "ACL Connected handle=0x%04X (%s)\n", acl_handle, connected_name);
                     bt_log(msg);
 
+                    if (pending_override_connect) {
+                        if (memcmp(active_bdaddr, pending_override_bdaddr,
+                                   sizeof(active_bdaddr)) == 0) {
+                            pending_override_connect = false;
+                            pending_override_ms = 0;
+                        } else if (bt_is_target_enabled()) {
+                            memcpy(pending_switch_bdaddr, pending_override_bdaddr,
+                                   sizeof(pending_switch_bdaddr));
+                            pending_switch_connect = true;
+                            pending_switch_ms = bt_monotonic_ms();
+                            connect_retry_count = 0;
+                            connect_retry_at_ms = 0;
+                            bt_autoconnect_attempted = true;
+                            bt_autoconnect_retries = 0;
+                            bt_autoconnect_retry_ms = 0;
+                            pending_override_connect = false;
+                            pending_override_ms = 0;
+                            uint8_t disc[3] = {
+                                (uint8_t)(acl_handle & 0xFF),
+                                (uint8_t)(acl_handle >> 8),
+                                0x13
+                            };
+                            hci_send_cmd(0x0406, disc, sizeof(disc));
+                            bt_state = INNI_BT_STATE_CONNECTING;
+                            bt_log("Connected to previous device; switching to selected Bluetooth device\n");
+                            break;
+                        }
+                    }
+
                     /* Request Remote Name if unknown */
                     if (is_placeholder_name(connected_name)) {
                         uint8_t rnr[10] = { bd[0], bd[1], bd[2], bd[3], bd[4], bd[5], 0x01, 0x00, 0x00, 0x00 };
@@ -3610,7 +3639,22 @@ static void handle_hci_event(const uint8_t *pkt, size_t len)
                     /* Never clobber an already-active ACL link (e.g. status 0x0B Already Exists
                      * when an incoming connection raced with our outgoing Create_Connection). */
                     if (acl_handle == 0xFFFF) {
-                        if (avdtp_initiator && connect_retry_count < 2 &&
+                        acl_connect_pending = false;
+                        if (pending_override_connect && bt_is_target_enabled()) {
+                            pending_override_connect = false;
+                            pending_override_ms = 0;
+                            connect_retry_count = 0;
+                            connect_retry_at_ms = 0;
+                            bt_autoconnect_attempted = true;
+                            bt_autoconnect_retries = 0;
+                            bt_autoconnect_retry_ms = 0;
+                            memcpy(req_connect_bdaddr, pending_override_bdaddr,
+                                   sizeof(req_connect_bdaddr));
+                            req_connect_explicit = true;
+                            req_connect = true;
+                            bt_state = INNI_BT_STATE_CONNECTING;
+                            bt_log("Starting connection to selected Bluetooth device\n");
+                        } else if (avdtp_initiator && connect_retry_count < 2 &&
                             (status == 0x04 || status == 0x08 || status == 0x0C || status == 0x10)) {
                             connect_retry_count++;
                             memcpy(connect_retry_bdaddr, bd, 6);
@@ -4535,6 +4579,8 @@ static void *bt_worker_thread(void *arg)
                 }
                 reset_bt_session();
                 pending_switch_connect = false;
+                pending_override_connect = false;
+                pending_override_ms = 0;
                 pthread_mutex_lock(&bt_mtx);
                 for (int i = 0; i < bt_num_devices; i++)
                     bt_devices[i].connected = false;
@@ -4569,6 +4615,9 @@ static void *bt_worker_thread(void *arg)
         if (bt_paired_devices_loaded &&
             !bt_autoconnect_attempted &&
             !req_connect &&
+            !req_connect_explicit &&
+            !acl_connect_pending &&
+            !pending_override_connect &&
             (!bt_receiver_mode || receiver_autoconnect))
         {
             uint8_t last_used[6];
@@ -4592,7 +4641,8 @@ static void *bt_worker_thread(void *arg)
         }
 
         if (bt_autoconnect_retry_ms != 0 && acl_handle == 0xFFFF &&
-            !req_connect && !req_scan && bt_state == INNI_BT_STATE_IDLE) {
+            !req_connect && !req_connect_explicit && !acl_connect_pending &&
+            !pending_override_connect && !req_scan && bt_state == INNI_BT_STATE_IDLE) {
             uint32_t now_ms = bt_monotonic_ms();
             if ((int32_t)(now_ms - bt_autoconnect_retry_ms) >= 0) {
                 bt_autoconnect_retry_ms = 0;
@@ -4605,7 +4655,10 @@ static void *bt_worker_thread(void *arg)
         if (req_disconnect) {
             req_disconnect = false;
             req_connect = false;
+            req_connect_explicit = false;
             pending_switch_connect = false;
+            pending_override_connect = false;
+            pending_override_ms = 0;
             if (acl_handle != 0xFFFF) {
                 uint8_t disc[3] = { (uint8_t)(acl_handle & 0xFF), (uint8_t)(acl_handle >> 8), 0x13 };
                 hci_send_cmd(0x0406, disc, 3); /* HCI_Disconnect */
@@ -4623,7 +4676,16 @@ static void *bt_worker_thread(void *arg)
         }
 
         if (req_connect) {
+            bool explicit_request = req_connect_explicit;
             req_connect = false;
+            req_connect_explicit = false;
+            if (explicit_request) {
+                bt_autoconnect_attempted = true;
+                bt_autoconnect_retries = 0;
+                bt_autoconnect_retry_ms = 0;
+                connect_retry_count = 0;
+                connect_retry_at_ms = 0;
+            }
             if (acl_handle != 0xFFFF &&
                 !pending_switch_connect &&
                 memcmp(active_bdaddr, req_connect_bdaddr, sizeof(active_bdaddr)) == 0)
@@ -4654,6 +4716,22 @@ static void *bt_worker_thread(void *arg)
                 continue;
             }
 
+            if (acl_connect_pending) {
+                if (memcmp(acl_connect_bdaddr, req_connect_bdaddr,
+                           sizeof(acl_connect_bdaddr)) != 0 ||
+                    pending_override_connect) {
+                    memcpy(pending_override_bdaddr, req_connect_bdaddr,
+                           sizeof(pending_override_bdaddr));
+                    pending_override_connect = true;
+                    if (pending_override_ms == 0) {
+                        pending_override_ms = bt_monotonic_ms();
+                        hci_send_cmd(0x0408, NULL, 0); /* HCI_Create_Connection_Cancel */
+                        bt_log("Cancelling current connection attempt for selected Bluetooth device\n");
+                    }
+                }
+                continue;
+            }
+
             if (bt_state == INNI_BT_STATE_SCANNING) {
                 hci_send_cmd(0x0402, NULL, 0); /* HCI_Inquiry_Cancel */
                 usleep(80000);
@@ -4677,6 +4755,8 @@ static void *bt_worker_thread(void *arg)
             cc[10] = 0x00; /* Clock_Offset lo */
             cc[11] = 0x00; /* Clock_Offset hi */
             cc[12] = 0x01; /* Allow_Role_Switch */
+            memcpy(acl_connect_bdaddr, req_connect_bdaddr, sizeof(acl_connect_bdaddr));
+            acl_connect_pending = true;
             hci_send_cmd(0x0405, cc, 13); /* HCI_Create_Connection */
         }
 
@@ -4746,6 +4826,25 @@ static void *bt_worker_thread(void *arg)
             reset_bt_session();
             memcpy(req_connect_bdaddr, pending_switch_bdaddr, sizeof(req_connect_bdaddr));
             req_connect = true;
+        }
+
+        /* Timeout fallback if HCI_Create_Connection_Cancel never completes */
+        if (pending_override_connect && pending_override_ms != 0 &&
+            (bt_monotonic_ms() - pending_override_ms) >= 11500) {
+            bt_log("Connection cancel timed out; forcing selected Bluetooth device\n");
+            pending_override_connect = false;
+            pending_override_ms = 0;
+            acl_connect_pending = false;
+            connect_retry_count = 0;
+            connect_retry_at_ms = 0;
+            bt_autoconnect_attempted = true;
+            bt_autoconnect_retries = 0;
+            bt_autoconnect_retry_ms = 0;
+            reset_bt_session();
+            memcpy(req_connect_bdaddr, pending_override_bdaddr, sizeof(req_connect_bdaddr));
+            req_connect_explicit = true;
+            req_connect = true;
+            bt_state = INNI_BT_STATE_CONNECTING;
         }
 
         /* If an incoming connection on first boot did not start A2DP signaling
@@ -4875,7 +4974,7 @@ static void *bt_worker_thread(void *arg)
          * - Disconnected / Idle: 150ms (drops idle poll from 40Hz to ~6.6Hz)
          * - Connected but waiting to enter sniff: 50ms */
         int timeout_ms;
-        if (req_connect || req_scan || resolving_names)
+        if (req_connect || req_scan || resolving_names || pending_override_connect)
             timeout_ms = 25;
         else if (a2dp_streaming) {
             uint64_t now_us = bt_monotonic_us();
@@ -5161,7 +5260,9 @@ int inni_bt_connect_device(const uint8_t bdaddr[6])
     if (!bt_is_target_enabled())
         inni_bt_set_enabled(true);
     memcpy(req_connect_bdaddr, bdaddr, 6);
+    req_connect_explicit = true;
     req_connect = true;
+    bt_wake_worker();
     return 0;
 }
 
@@ -5179,7 +5280,9 @@ int inni_bt_connect_device_with_pin(const uint8_t bdaddr[6], const char *pin)
     pthread_mutex_unlock(&bt_mtx);
 
     memcpy(req_connect_bdaddr, bdaddr, 6);
+    req_connect_explicit = true;
     req_connect = true;
+    bt_wake_worker();
     return 0;
 }
 

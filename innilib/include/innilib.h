@@ -13,6 +13,7 @@
  *   - MT6572 AFE (/dev/eac) + MT6323 PMIC DAC / Headphone Amp / Mic Audio
  *   - MT6627 FM Radio Tuner (/dev/fm)
  *   - Android USB Mass Storage Gadget (/sys/class/android_usb/android0)
+ *   - Hardware Video Decoder (Y1 MT6572 /dev/Vcodec, Y2 MT6582 /dev/y2-vdec, future backends)
  ****************************************************************************/
 
 #ifndef INNILIB_H
@@ -29,7 +30,7 @@ extern "C" {
 #endif
 
 #define INNILIB_VERSION_MAJOR 2
-#define INNILIB_VERSION_MINOR 0
+#define INNILIB_VERSION_MINOR 1
 #define INNILIB_VERSION_PATCH 0
 
 /* =========================================================================
@@ -75,6 +76,22 @@ enum inni_kernel_kind {
     INNI_KERNEL_NUGGET_618 = 2  /* Nugget Linux 6.18.56 kernel (Y1 & Y2 primary) */
 };
 
+/** Hardware video decoder backend selected at runtime. */
+enum inni_video_backend {
+    INNI_VIDEO_BACKEND_NONE    = 0, /* No hardware video decoder backend */
+    INNI_VIDEO_BACKEND_Y1_MTK  = 1, /* Y1 MT6572 /dev/Vcodec + stock Bionic helper */
+    INNI_VIDEO_BACKEND_Y2_VDEC = 2  /* Y2 MT6582 /dev/y2-vdec */
+};
+
+/** Video codecs understood by the unified hardware video API. */
+enum inni_video_codec {
+    INNI_VIDEO_CODEC_H264  = 0,
+    INNI_VIDEO_CODEC_MPEG4 = 1
+};
+
+#define INNI_VIDEO_CODEC_MASK_H264   (1u << INNI_VIDEO_CODEC_H264)
+#define INNI_VIDEO_CODEC_MASK_MPEG4  (1u << INNI_VIDEO_CODEC_MPEG4)
+
 /** Runtime hardware capability descriptor — query this instead of #ifdefs! */
 struct inni_device_caps {
     enum inni_device_model model;
@@ -97,6 +114,15 @@ struct inni_device_caps {
     char     sdcard_root[64];      /* "/mnt/sdcard" or "/media/sd" */
     char     internal_root[64];    /* "/mnt/internal" or "/media/internal" or "" */
     char     system_dir[64];       /* "/mnt/sdcard/.system" */
+
+    /* Hardware video decoder capabilities (appended for ABI compatibility). */
+    bool     has_hw_video;         /* SoC has a supported hardware video decoder */
+    uint32_t video_codec_mask;     /* INNI_VIDEO_CODEC_MASK_* bits */
+    enum inni_video_backend video_backend; /* Selected runtime backend */
+    int      video_max_width;      /* Maximum coded width */
+    int      video_max_height;     /* Maximum coded height */
+    int      video_max_refs;       /* Maximum reference frames kept by decoder */
+    int      video_max_frames;     /* Maximum frame slots available */
 };
 
 /** Query runtime device & kernel capabilities (safe before inni_init()). */
@@ -903,6 +929,82 @@ int         inni_kbd_next_enabled_lang(uint32_t mask, int cur_lang);
 /* page: 0 = typing (letters), 1 = symbols/numbers. shift_state: 0 = normal, 1/2 = shifted */
 const char *const *inni_kbd_row_keys_lang(int layout, int lang_id, int page, int shift_state,
                                         int row, int *out_count);
+
+/* =========================================================================
+ * 14. Hardware Video Decoder (Y1 MT6572, Y2 MT6582 & Future Backends)
+ *
+ * The decoder consumes one complete Annex B access unit per call and returns
+ * planar YUV420P frames. Codec headers are parsed by InniLib on Y2 (H.264
+ * SPS/PPS and MPEG-4 Part 2 VOL/VOP). On Y1, extradata (or the first packet)
+ * must carry Annex B SPS/PPS for the stock MT6572 H.264 helper.
+ *
+ * Frame order follows the backend: Y1 helper output is display order; Y2
+ * returns pictures in decode order (caller reorders B pictures if needed).
+ * Frame pointers stay valid until the next decode, flush or close on the same
+ * decoder. Buffers are visible-size planar YUV420P (cropping is applied).
+ * Functions return 0 or 1 on success and negative errno values on failure.
+ * ========================================================================= */
+
+/** Pixel layout of a decoded frame. */
+enum inni_video_format {
+    INNI_VIDEO_FMT_NONE    = 0,
+    INNI_VIDEO_FMT_YUV420P = 1
+};
+
+#define INNI_VIDEO_FRAME_CORRUPT  0x01u /* Hardware reported a partial/bad picture */
+#define INNI_VIDEO_FRAME_KEYFRAME 0x02u /* IDR / I picture */
+
+/** Decoder configuration passed to inni_video_open(). */
+struct inni_video_config {
+    enum inni_video_codec codec;
+    int      width;              /* Optional hint; Y2 parses coded size from headers */
+    int      height;             /* Optional hint */
+    const uint8_t *extradata;    /* Annex B SPS/PPS, avcC box, or MPEG-4 VOL */
+    size_t   extradata_size;
+    int      max_frames;         /* Frame slots (0 = backend default, Y2 4..24) */
+    unsigned flags;              /* Reserved, must be 0 */
+};
+
+/** One decoded picture in planar YUV420P layout. */
+struct inni_video_frame {
+    enum inni_video_format format;
+    const uint8_t *y;
+    const uint8_t *u;
+    const uint8_t *v;
+    int      y_stride;
+    int      u_stride;
+    int      v_stride;
+    int      width;              /* Visible width after cropping */
+    int      height;             /* Visible height after cropping */
+    int      coded_width;        /* Coded/aligned width (multiple of 16) */
+    int      coded_height;       /* Coded/aligned height (multiple of 16) */
+    int64_t  pts_ms;             /* Caller timestamp passed to decode */
+    uint32_t sequence;           /* Monotonic output counter */
+    uint32_t flags;              /* INNI_VIDEO_FRAME_* */
+};
+
+typedef struct inni_video_decoder inni_video_decoder;
+
+/** True when the runtime video backend and its device/helper are usable. */
+bool inni_video_available(void);
+/** True when the selected backend supports this codec. */
+bool inni_video_codec_supported(enum inni_video_codec codec);
+/** Selected runtime video backend, and its stable name ("y1-mtk", "y2-vdec", "none"). */
+enum inni_video_backend inni_video_backend(void);
+const char *inni_video_backend_name(void);
+
+/** Create a decoder session. Returns NULL on allocation failure or unsupported config. */
+inni_video_decoder *inni_video_open(const struct inni_video_config *cfg);
+/** Submit one access unit (or NULL/0 to poll/drain where supported).
+ *  Returns 1 when out_frame is filled, 0 when no picture is ready, <0 on error. */
+int inni_video_decode(inni_video_decoder *dec, const uint8_t *au, size_t au_size,
+                      int64_t pts_ms, struct inni_video_frame *out_frame);
+/** Reset decoder references (next picture should be a keyframe). */
+int inni_video_flush(inni_video_decoder *dec);
+/** Destroy a decoder session and release all resources. */
+void inni_video_close(inni_video_decoder *dec);
+/** Human-readable text for a negative return code. */
+const char *inni_video_strerror(int rc);
 
 #ifdef __cplusplus
 }

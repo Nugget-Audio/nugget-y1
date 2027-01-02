@@ -288,7 +288,7 @@ static int pads_read_sample(uint8_t out_analog[8], bool *out_has_analog)
     buf[n] = '\0';
     unsigned int val = 0;
     unsigned int a[8] = {0};
-    int parsed = sscanf(buf, "0x%x %x %x %x %x %x %x %x %x",
+    int parsed = sscanf(buf, "0x%x %u %u %u %u %u %u %u %u",
                         &val, &a[0], &a[1], &a[2], &a[3], &a[4], &a[5], &a[6], &a[7]);
     if (parsed >= 1) {
         if (parsed == 9 && out_analog) {
@@ -319,8 +319,8 @@ bool inni_wheel_pads_is_touched(void)
 
 static int pads_mask_to_angle256(int mask);
 
-/* Compute high-resolution circular centroid angle (0..4095) from the 8-pad analog
- * capacitance deltas when available, falling back to 16-position bitmask center. */
+/* Compute angle (0..4095) from the 16-position (Y1) / 24-position (Y2) pad bitmask.
+ * Matches the proven y1-3.4.5 smooth clickwheel behavior without analog centroid jitter. */
 static int pads_sample_to_angle4096(int mask, const uint8_t analog[8], bool has_analog,
                                     bool *out_used_analog)
 {
@@ -512,8 +512,8 @@ int inni_wheel_pads_poll_delta(int *out_steps, int steps_per_rev)
 
     /* Shortest signed modular difference on 4096-unit ring (-2048..+2047) */
     int raw_delta = ((raw4096 - g_pads_raw_angle4096 + 6144) & 4095) - 2048;
-    if (raw_delta > 1536 || raw_delta < -1536) {
-        /* Reject only true opposite-side jumps (> 135 deg in one poll) */
+    if (raw_delta > 768 || raw_delta < -768) {
+        /* Reject abrupt finger jumps (> 3 half-pads in one poll) */
         g_pads_raw_angle4096 = raw4096;
         g_pads_smooth_fp = raw4096;
         g_pads_accum_fp = 0;
@@ -523,9 +523,11 @@ int inni_wheel_pads_poll_delta(int *out_steps, int steps_per_rev)
     int abs_d = (raw_delta > 0) ? raw_delta : -raw_delta;
     int cand_dir = (raw_delta > 0) ? 1 : ((raw_delta < 0) ? -1 : 0);
     bool is_reversing = (g_pads_last_dir != 0 && cand_dir != 0 && cand_dir != g_pads_last_dir);
-    /* Require > 1 half-pad (260 units) ONLY when reversing direction so a held
-     * finger on a pad edge never bounces, without locking out genuine reversals. */
-    int jitter_thresh = is_reversing ? 260 : 16;
+    /* Pad-edge flicker between 1 pad and 2 pads is 256 ring units (1 half-pad = 22.5 deg).
+     * Require > 1 half-pad (320 units) ONLY when reversing direction so a held finger on
+     * a pad edge never bounces up/down, while every forward/same-direction half-pad
+     * registers cleanly (full 16 positions per rotation at any speed). */
+    int jitter_thresh = is_reversing ? 320 : 16;
     if (abs_d < jitter_thresh) {
         raw_delta = 0;
     } else {
@@ -560,14 +562,14 @@ int inni_wheel_pads_poll_delta(int *out_steps, int steps_per_rev)
 
         /* Track raw physical angular velocity (256 units/sec = 1 rev/sec),
          * completely independent of wheel_speed, wheel_accel, or total rotations. */
-        if (dir == g_pads_last_dir && g_pads_last_step_ms != 0 && dt <= 200ULL) {
+        if (dir == g_pads_last_dir && g_pads_last_step_ms != 0 && dt <= 140ULL) {
             int dt_eff = (dt < 8ULL) ? 8 : (int)dt;
             int inst_vel = (abs_d * 1000) / (dt_eff * 16);
             g_pads_raw_vel_u256_s = (g_pads_raw_vel_u256_s * 4 + inst_vel * 4) / 8;
             g_pads_raw_vel_streak++;
-            if (g_pads_raw_vel_u256_s >= 420)
+            if (g_pads_raw_vel_u256_s >= 720)
                 g_pads_fast_travel4096 += abs_d;
-            else if (g_pads_raw_vel_u256_s < 300)
+            else
                 g_pads_fast_travel4096 = 0;
         } else {
             g_pads_raw_vel_u256_s = 0;
@@ -675,13 +677,13 @@ bool inni_wheel_pads_is_fast_scroll(void)
 {
     if (!g_pads_enabled || g_tpd_state == 0)
         return false;
-    if (g_pads_raw_vel_streak < 4 || g_pads_last_step_ms == 0)
+    if (g_pads_raw_vel_streak < 5 || g_pads_last_step_ms == 0)
         return false;
-    if ((wheel_now_ms() - g_pads_last_step_ms) > 180ULL)
+    if ((wheel_now_ms() - g_pads_last_step_ms) > 120ULL)
         return false;
-    /* Require brisk physical angular velocity (>= 480 units/sec ~= 1.88 rev/sec)
-     * sustained over >= 1024 ring units (~90 deg) in the same direction. */
-    return g_pads_raw_vel_u256_s >= 480 && g_pads_fast_travel4096 >= 1024;
+    /* Require high physical angular velocity (>= 820 units/sec ~= 3.2 rev/sec)
+     * sustained over >= 1280 ring units (~112 deg) in the same direction. */
+    return g_pads_raw_vel_u256_s >= 820 && g_pads_fast_travel4096 >= 1280;
 }
 
 uint32_t inni_wheel_pads_get_touch_gen(void)
@@ -897,13 +899,13 @@ int inni_input_poll(struct inni_input_event *out_ev, int timeout_ms)
 
     if (g_pads_enabled && g_pads_pending_steps != 0) {
         uint64_t now = wheel_now_ms();
-        /* Only drop queued steps if the finger actually lifted (unless inertia coasting).
-         * Do NOT drop on frame render time >= 25ms, or heavy screens like Cover Flow
-         * silently discard accelerated wheel steps. */
-        if (!g_pads_coasting && timeout_ms != 0 && inni_wheel_pads_read_mask() == 0) {
+        /* Immediately drop queued steps if finger lifted or stopped (unless inertia coasting). */
+        if (!g_pads_coasting &&
+            ((g_pads_last_step_ms != 0 && (now - g_pads_last_step_ms) >= 25ULL) ||
+             inni_wheel_pads_read_mask() == 0)) {
             g_pads_pending_steps = 0;
             g_pads_accum_fp = 0;
-        } else {
+        } else if (timeout_ms != 0 || g_pads_last_emit_ms == 0 || (now - g_pads_last_emit_ms) >= 6ULL) {
             int step = (g_pads_pending_steps > 0) ? 1 : -1;
             g_pads_pending_steps -= step;
             g_pads_last_emit_ms = now;

@@ -13,6 +13,7 @@
 #
 # Options:
 #   --device <y1|y2|all>  Target device (default: y1)
+#   --qemu                Build QEMU -M virt compatible Nugget kernel (kernels/out/<dev>-qemu)
 #   --initramfs <path>    Embed external initramfs cpio/cpio.gz into kernel
 #   --out <dir>           Output directory (default: kernels/out/<dev>)
 #   --git                 Clone upstream Linux v6.18.56 via git instead of tarball
@@ -40,6 +41,7 @@ OUT_DIR=""
 USE_GIT=0
 CLEAN=0
 NUGGET_TRIM=0
+QEMU_MODE=0
 
 usage() {
     sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
@@ -69,6 +71,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --nugget-trim)
             NUGGET_TRIM=1
+            shift
+            ;;
+        --qemu)
+            QEMU_MODE=1
             shift
             ;;
         -j|--jobs)
@@ -138,6 +144,28 @@ EOF_RD
 build_y1_kernel() {
     local kdir="$SCRIPT_DIR/y1"
     local src_dir="$CACHE_DIR/src-y1-${LINUX_VER}"
+    if [[ "$QEMU_MODE" -eq 1 ]]; then
+        local qsrc="$CACHE_DIR/src-qemu-${LINUX_VER}"
+        local bld_dir="$CACHE_DIR/build-y1-qemu-${LINUX_VER}"
+        local out_dir="${OUT_DIR:-$SCRIPT_DIR/out/y1-qemu}"
+        mkdir -p "$out_dir" "$bld_dir"
+        if [[ "$CLEAN" -eq 1 ]]; then
+            rm -rf "$bld_dir"
+            mkdir -p "$bld_dir"
+        fi
+        fetch_upstream_linux "$qsrc"
+        local cfg_frag="$bld_dir/nugget-y1-qemu.allconfig"
+        cp -f "$kdir/config/nugget-y1.config" "$cfg_frag"
+        cat "$SCRIPT_DIR/common/nugget-qemu.config" >> "$cfg_frag"
+        echo "[*] Configuring & compiling Nugget Y1 QEMU Kernel (${LINUX_VER})..."
+        make -C "$qsrc" O="$bld_dir" ARCH=arm CROSS_COMPILE="$CROSS_COMPILE" \
+            KCONFIG_ALLCONFIG="$cfg_frag" allnoconfig
+        make -C "$qsrc" O="$bld_dir" ARCH=arm CROSS_COMPILE="$CROSS_COMPILE" \
+            -j"$JOBS" zImage
+        cp -f "$bld_dir/arch/arm/boot/zImage" "$out_dir/zImage"
+        echo "[+] Built Nugget Y1 QEMU kernel: $out_dir/zImage"
+        return 0
+    fi
     local bld_dir="$CACHE_DIR/build-y1-${LINUX_VER}"
     local out_dir="${OUT_DIR:-$SCRIPT_DIR/out/y1}"
     local stamp="$src_dir/.nugget_y1_patched"
@@ -244,6 +272,28 @@ EOF_Y1TRIM
 build_y2_kernel() {
     local kdir="$SCRIPT_DIR/y2"
     local src_dir="$CACHE_DIR/src-y2-${LINUX_VER}"
+    if [[ "$QEMU_MODE" -eq 1 ]]; then
+        local qsrc="$CACHE_DIR/src-qemu-${LINUX_VER}"
+        local bld_dir="$CACHE_DIR/build-y2-qemu-${LINUX_VER}"
+        local out_dir="${OUT_DIR:-$SCRIPT_DIR/out/y2-qemu}"
+        mkdir -p "$out_dir" "$bld_dir"
+        if [[ "$CLEAN" -eq 1 ]]; then
+            rm -rf "$bld_dir"
+            mkdir -p "$bld_dir"
+        fi
+        fetch_upstream_linux "$qsrc"
+        local cfg_frag="$bld_dir/nugget-y2-qemu.allconfig"
+        cp -f "$kdir/config/nugget-y2.config" "$cfg_frag"
+        cat "$SCRIPT_DIR/common/nugget-qemu.config" >> "$cfg_frag"
+        echo "[*] Configuring & compiling Nugget Y2 QEMU Kernel (${LINUX_VER})..."
+        make -C "$qsrc" O="$bld_dir" ARCH=arm CROSS_COMPILE="$CROSS_COMPILE" \
+            KCONFIG_ALLCONFIG="$cfg_frag" allnoconfig
+        make -C "$qsrc" O="$bld_dir" ARCH=arm CROSS_COMPILE="$CROSS_COMPILE" \
+            -j"$JOBS" zImage
+        cp -f "$bld_dir/arch/arm/boot/zImage" "$out_dir/zImage"
+        echo "[+] Built Nugget Y2 QEMU kernel: $out_dir/zImage"
+        return 0
+    fi
     local bld_dir="$CACHE_DIR/build-y2-${LINUX_VER}"
     local out_dir="${OUT_DIR:-$SCRIPT_DIR/out/y2}"
     local stamp="$src_dir/.nugget_y2_patched"

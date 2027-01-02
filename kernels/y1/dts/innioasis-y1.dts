@@ -442,6 +442,20 @@
 			status = "okay";
 		};
 
+		/* MT6572 VDEC/VENC video codec (0x14017000/0x14016000, IRQ 142/143) */
+		vdec: video-codec@14017000 {
+			compatible = "innioasis,y1-vdec";
+			reg = <0x14017000 0x1020>,
+			      <0x14016000 0x1000>,
+			      <0x14000000 0x1000>,
+			      <0x1000e000 0x1000>;
+			reg-names = "vdec", "venc", "mmsys", "smi-common-ao";
+			interrupts = <GIC_SPI 110 IRQ_TYPE_LEVEL_LOW>,
+				     <GIC_SPI 111 IRQ_TYPE_LEVEL_LOW>;
+			interrupt-names = "vdec", "venc";
+			status = "okay";
+		};
+
 		/* MT6572 CPUFreq DVFS (TOP_CKDIV1 + ARMPLL + MT6323 buck_vproc) */
 		y1_cpufreq: y1-cpufreq {
 			compatible = "innioasis,y1-cpufreq";

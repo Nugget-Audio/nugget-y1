@@ -10,6 +10,7 @@
  * CSDAC + CHR_EN, and 16s hardware charger watchdog petted every 2s).
  */
 #include <linux/delay.h>
+#include <linux/jiffies.h>
 #include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -53,7 +54,7 @@
 #define Y1_VBAT_RECHARGE_MV    4020
 #define Y1_VBAT_SAFETY_MV      4260
 #define Y1_POLL_MS             2000
-#define Y1_POLL_IDLE_MS        20000
+#define Y1_POLL_IDLE_MS        30000
 #define Y1_IR_COMP_450MA_MV    180
 
 extern void y1_usb_set_vbus_state(bool online) __weak;
@@ -379,9 +380,10 @@ static void y1_charger_work(struct work_struct *work)
 	mutex_unlock(&b->lock);
 
 	/* Pet MT6323 hardware charger watchdog every 2s while USB/charging;
-	 * relax to 20s on battery to cut idle PWRAP/AUXADC wakeups by 10x. */
-	schedule_delayed_work(&b->work,
-			      msecs_to_jiffies(online ? Y1_POLL_MS : Y1_POLL_IDLE_MS));
+	 * relax to 30s (timer-coalesced on power-efficient wq) on battery. */
+	queue_delayed_work(system_power_efficient_wq, &b->work,
+			   online ? msecs_to_jiffies(Y1_POLL_MS) :
+				    round_jiffies_relative(msecs_to_jiffies(Y1_POLL_IDLE_MS)));
 }
 
 static enum power_supply_property y1_bat_props[] = {
@@ -534,7 +536,8 @@ static int y1_battery_probe(struct platform_device *pdev)
 	y1_charger_step_locked(b);
 	mutex_unlock(&b->lock);
 
-	schedule_delayed_work(&b->work, msecs_to_jiffies(Y1_POLL_MS));
+	queue_delayed_work(system_power_efficient_wq, &b->work,
+			   msecs_to_jiffies(Y1_POLL_MS));
 	dev_info(dev, "MT6323 charger ready: %d mV (OCV %d mV, %d%%), usb=%d, active=%d\n",
 		 b->last_vbat_mv, b->smooth_ocv_mv, b->soc_pct, b->last_online, b->active);
 	return 0;
@@ -562,7 +565,8 @@ static int y1_battery_resume(struct device *dev)
 {
 	struct y1_battery *b = dev_get_drvdata(dev);
 
-	schedule_delayed_work(&b->work, msecs_to_jiffies(200));
+	queue_delayed_work(system_power_efficient_wq, &b->work,
+			   msecs_to_jiffies(200));
 	return 0;
 }
 
